@@ -11,7 +11,7 @@ UDP broadcast in virtualized environments (VMware, KVM, VirtualBox, Hyper-V) is 
 
 ### Beyond Lowering EPS: 10 Optimization Strategies
 
-> **First try UDP pacing.** Since 0.1.22, upstream can pace UDP sending with a
+> **First try UDP pacing.** Since 0.2.1, upstream can pace UDP sending with a
 > shared datagram/byte budget (`udpPacingDatagramsPerSecond`,
 > `udpPacingBytesPerSecond`, `udpPacingBurstDatagrams`), and
 > `upstream --calibrate` measures the highest loss-free rate for the link. In
