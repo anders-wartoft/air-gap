@@ -54,6 +54,7 @@ services:
       - downstream-leak-logs:/var/log/airgap
     environment:
       AIRGAP_CONFIG: /airgap/config/downstream-airgap-35-docker.properties
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     command: ["downstream"]
     restart: "no"
 

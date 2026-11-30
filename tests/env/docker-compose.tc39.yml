@@ -13,6 +13,7 @@ services:
     command: ["/airgap/work/downstream.properties"]
     environment:
       AIRGAP_LOG_REPEAT_INTERVAL: "0"
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     restart: "no"
 
   upstream:

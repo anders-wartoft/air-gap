@@ -7,9 +7,9 @@ package downstream
 // The protocol parsing remains the same for all transports
 // Handlers must copy message data they retain after returning.
 type TransportReceiver interface {
-	Listen(ip string, port int, rcvBufSize int, handler func([]byte), mtu uint16, stopChan <-chan struct{}, numReceivers int)
+	Listen(ip string, port int, rcvBufSize int, handler func([]byte), mtu uint16, stopChan <-chan struct{})
 	Close() error
-	Setup(mtu uint16, numReceivers int, channelBufferSize int, readBufferMultiplier uint16, enableRxqOvfl bool)
+	Setup(mtu uint16, numWorkers int, channelBufferSize int, readBufferMultiplier uint16, enableRxqOvfl bool)
 }
 
 // UDPReceiver is deprecated, use TransportReceiver instead

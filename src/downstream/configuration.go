@@ -59,36 +59,39 @@ type KeyInfo struct {
 
 // TransferConfiguration struct definition
 type TransferConfiguration struct {
-	id                    string            // unique id for this downstream
-	nic                   string            // network interface card to bind the listener to
-	targetIP              string            // local IP address to listen on
-	targetPort            int               // local port to listen on
-	bootstrapServers      string            // Kafka bootstrap servers to deliver to
-	topic                 string            // default Kafka topic when the message carries none
-	mtu                   uint16            // maximum transmission unit used to size the UDP read buffer
-	key                   []byte            // symmetric
-	keyInfos              []KeyInfo         // array of private keys
-	privateKeyGlob        string            // glob matching the private key files used to unwrap symmetric keys
-	target                string            // delivery target: kafka, file or console
-	transport             string            // Transport protocol: udp or tcp (default: udp)
-	logLevel              string            // log level: DEBUG, INFO, WARN, ERROR, FATAL
-	logFileName           string            // log file name, redirect logging to a file from the console
-	certFile              string            // Certificate to use to communicate with Kafka with TLS
-	keyFile               string            // Key file to use for TLS
-	caFile                string            // CA file to use for TLS
-	clientID              string            // Kafka client id reported to the broker
-	topicTranslations     string            // topic translations in JSON format
-	translations          map[string]string // map from input topic to output topic
-	logStatistics         int32             //  How often to log statistics in seconds. 0 means no logging
-	numReceivers          int               // Number of UDP receivers to start
-	channelBufferSize     int               // Size of the channel buffer between UDP receiver and Kafka writer
-	batchSize             int               // Number of messages to batch together
-	kafkaRetryInterval    int               // milliseconds between transient Kafka startup failures
-	producerCompression   string            // Kafka producer compression codec: none, gzip, snappy, lz4 or zstd
-	readBufferMultiplier  uint16            // Multiplier for the read buffer size
-	rcvBufSize            int               // Size of the OS receive buffer for UDP sockets
-	keyPasswordFile       string            // File containing the password to decrypt the key file
-	maximumDecompressSize int               // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
+	id                     string            // unique id for this downstream
+	nic                    string            // network interface card to bind the listener to
+	targetIP               string            // local IP address to listen on
+	targetPort             int               // local port to listen on
+	bootstrapServers       string            // Kafka bootstrap servers to deliver to
+	topic                  string            // default Kafka topic when the message carries none
+	mtu                    uint16            // maximum transmission unit used to size the UDP read buffer
+	key                    []byte            // symmetric
+	keyInfos               []KeyInfo         // array of private keys
+	privateKeyGlob         string            // glob matching the private key files used to unwrap symmetric keys
+	target                 string            // delivery target: kafka, file or console
+	transport              string            // Transport protocol: udp or tcp (default: udp)
+	logLevel               string            // log level: DEBUG, INFO, WARN, ERROR, FATAL
+	logFileName            string            // log file name, redirect logging to a file from the console
+	certFile               string            // Certificate to use to communicate with Kafka with TLS
+	keyFile                string            // Key file to use for TLS
+	caFile                 string            // CA file to use for TLS
+	clientID               string            // Kafka client id reported to the broker
+	topicTranslations      string            // topic translations in JSON format
+	translations           map[string]string // map from input topic to output topic
+	logStatistics          int32             //  How often to log statistics in seconds. 0 means no logging
+	numReceivers           int               // Deprecated worker-count fallback for existing configurations.
+	numReceiversConfigured bool
+	numWorkers             int    // UDP workers; zero uses the legacy fallback.
+	channelBufferSize      int    // Size of the channel buffer between UDP receiver and Kafka writer
+	memoryLimitBytes       int64  // Explicit memory budget; zero uses a finite cgroup limit.
+	batchSize              int    // Number of messages to batch together
+	kafkaRetryInterval     int    // milliseconds between transient Kafka startup failures
+	producerCompression    string // Kafka producer compression codec: none, gzip, snappy, lz4 or zstd
+	readBufferMultiplier   uint16 // Multiplier for the read buffer size
+	rcvBufSize             int    // Size of the OS receive buffer for UDP sockets
+	keyPasswordFile        string // File containing the password to decrypt the key file
+	maximumDecompressSize  int    // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
 	// Security limits - protect the downstream listening port from DoS
 	maxCacheEntries            int  // Maximum in-flight fragment-reassembly entries (OOM protection)
 	maxNrMessages              int  // Maximum nrMessages value accepted in a single packet
@@ -181,7 +184,19 @@ func (c *TransferConfiguration) SetLogStatistics(stat int32) *TransferConfigurat
 }
 func (c *TransferConfiguration) SetNumReceivers(n int) *TransferConfiguration {
 	c.numReceivers = n
+	c.numReceiversConfigured = true
 	return c
+}
+func (c *TransferConfiguration) SetNumWorkers(n int) *TransferConfiguration {
+	c.numWorkers = n
+	return c
+}
+
+func (c TransferConfiguration) udpWorkers() int {
+	if c.numWorkers > 0 {
+		return c.numWorkers
+	}
+	return max(1, c.numReceivers)
 }
 
 func defaultConfiguration() TransferConfiguration {
@@ -194,7 +209,7 @@ func defaultConfiguration() TransferConfiguration {
 	config.mtu = 0 // default auto
 	config.translations = make(map[string]string)
 	config.logStatistics = 0         // default no logging
-	config.numReceivers = 10         // default ten UDP receiver
+	config.numReceivers = 10         // legacy worker-count fallback
 	config.channelBufferSize = 16384 // default channel buffer size of 16384 bytes
 	config.batchSize = 32            // default batching of 32 messages
 	config.kafkaRetryInterval = 5000
@@ -349,14 +364,19 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 			}
 		case "numReceivers":
 			tmp, err := strconv.Atoi(value)
-			if err != nil {
-				return result, fmt.Errorf("Error in config numReceivers. Illegal value: %s. Legal values are positive integers", value)
-			} else if tmp < 1 {
-				return result, fmt.Errorf("Error in config numReceivers. Illegal value: %s. Legal values are positive integers", value)
+			if err != nil || tmp < 0 {
+				return result, fmt.Errorf("Error in config numReceivers. Illegal value: %s. Legal values are non-negative integers", value)
 			} else {
 				result.numReceivers = tmp
 			}
-			Logger.Infof(configInt(logging.EventConfigParse, "numReceivers", int64(result.numReceivers)), "numReceivers: %d", result.numReceivers)
+			result.numReceiversConfigured = true
+		case "numWorkers":
+			tmp, err := strconv.Atoi(value)
+			if err != nil || tmp < 1 {
+				return result, fmt.Errorf("Error in config numWorkers. Illegal value: %s. Legal values are positive integers", value)
+			}
+			result.numWorkers = tmp
+			Logger.Infof(configInt(logging.EventConfigParse, "numWorkers", int64(tmp)), "numWorkers: %d", tmp)
 		case "channelBufferSize":
 			tmp, err := strconv.Atoi(value)
 			if err != nil {
@@ -367,6 +387,13 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 				result.channelBufferSize = tmp
 			}
 			Logger.Infof(configInt(logging.EventConfigParse, "channelBufferSize", int64(result.channelBufferSize)), "channelBufferSize: %d", result.channelBufferSize)
+		case "memoryLimitBytes":
+			tmp, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || tmp < 0 {
+				return result, fmt.Errorf("Error in config memoryLimitBytes. Legal values are non-negative integers")
+			}
+			result.memoryLimitBytes = tmp
+			Logger.Infof(configInt(logging.EventConfigParse, "memoryLimitBytes", tmp), "memoryLimitBytes: %d", tmp)
 		case "kafkaRetryInterval":
 			interval, err := parseKafkaRetryInterval(value)
 			if err != nil {
@@ -656,13 +683,26 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	}
 	if numReceivers := os.Getenv(prefix + "NUM_RECEIVERS"); numReceivers != "" {
 		tmp, err := strconv.Atoi(numReceivers)
-		if err != nil {
-			Logger.Fatalf(configInvalid("numReceivers", numReceivers), "Error in config numReceivers. Illegal value: %s. Legal values are positive integers", numReceivers)
-		} else if tmp < 1 {
-			Logger.Fatalf(configInvalid("numReceivers", numReceivers), "Error in config numReceivers. Illegal value: %s. Legal values are positive integers", numReceivers)
+		if err != nil || tmp < 0 {
+			Logger.Fatalf(configInvalid("numReceivers", numReceivers), "Error in config numReceivers. Illegal value: %s. Legal values are non-negative integers", numReceivers)
 		} else {
 			config.numReceivers = tmp
+			config.numReceiversConfigured = true
 		}
+	}
+	if value := os.Getenv(prefix + "NUM_WORKERS"); value != "" {
+		tmp, err := strconv.Atoi(value)
+		if err != nil || tmp < 1 {
+			Logger.Fatalf(configInvalid("numWorkers", value), "Error in config numWorkers. Illegal value: %s. Legal values are positive integers", value)
+		}
+		config.numWorkers = tmp
+	}
+	if value := os.Getenv(prefix + "MEMORY_LIMIT_BYTES"); value != "" {
+		tmp, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || tmp < 0 {
+			Logger.Fatalf(configInvalid("memoryLimitBytes", value), "Error in config memoryLimitBytes. Legal values are non-negative integers")
+		}
+		config.memoryLimitBytes = tmp
 	}
 	if channelBufferSize := os.Getenv(prefix + "CHANNEL_BUFFER_SIZE"); channelBufferSize != "" {
 		tmp, err := strconv.Atoi(channelBufferSize)
@@ -897,8 +937,9 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configStr(logging.EventConfigApplied, "caFile", config.caFile), "  caFile: %s", config.caFile)
 	Logger.Infof(configStr(logging.EventConfigApplied, "topicTranslations", config.topicTranslations), "  topicTranslations: %s", config.topicTranslations)
 	Logger.Infof(configInt(logging.EventConfigApplied, "logStatistics", int64(config.logStatistics)), "  logStatistics: %d", config.logStatistics)
-	Logger.Infof(configInt(logging.EventConfigApplied, "numReceivers", int64(config.numReceivers)), "  numReceivers: %d", config.numReceivers)
+	Logger.Infof(configInt(logging.EventConfigApplied, "numWorkers", int64(config.udpWorkers())), "  numWorkers: %d", config.udpWorkers())
 	Logger.Infof(configInt(logging.EventConfigApplied, "channelBufferSize", int64(config.channelBufferSize)), "  channelBufferSize: %d", config.channelBufferSize)
+	Logger.Infof(configInt(logging.EventConfigApplied, "memoryLimitBytes", config.memoryLimitBytes), "  memoryLimitBytes: %d", config.memoryLimitBytes)
 	Logger.Infof(configInt(logging.EventConfigApplied, "batchSize", int64(config.batchSize)), "  batchSize: %d", config.batchSize)
 	Logger.Infof(configInt(logging.EventConfigApplied, "kafkaRetryInterval", int64(config.kafkaRetryInterval)), "  kafkaRetryInterval: %dms", config.kafkaRetryInterval)
 	Logger.Infof(configStr(logging.EventConfigApplied, "producerCompression", config.producerCompression), "  producerCompression: %s", config.producerCompression)
@@ -1025,16 +1066,29 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			config.logStatistics = int32(v) // Safe: bounds checked above [0, 60]
 		case "numReceivers":
 			v, err := strconv.Atoi(value)
-			if err != nil || v < 1 {
+			if err != nil || v < 0 {
 				Logger.Fatalf(configInvalid("numReceivers", value), "Error parsing --numReceivers: %s", value)
 			}
 			config.numReceivers = v
+			config.numReceiversConfigured = true
+		case "numWorkers":
+			v, err := strconv.Atoi(value)
+			if err != nil || v < 1 {
+				Logger.Fatalf(configInvalid("numWorkers", value), "Error parsing --numWorkers: %s", value)
+			}
+			config.numWorkers = v
 		case "channelBufferSize":
 			v, err := strconv.Atoi(value)
 			if err != nil || v < 1 {
 				Logger.Fatalf(configInvalid("channelBufferSize", value), "Error parsing --channelBufferSize: %s", value)
 			}
 			config.channelBufferSize = v
+		case "memoryLimitBytes":
+			v, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || v < 0 {
+				Logger.Fatalf(configInvalid("memoryLimitBytes", value), "Error parsing --memoryLimitBytes: %s", value)
+			}
+			config.memoryLimitBytes = v
 		case "kafkaRetryInterval":
 			interval, err := parseKafkaRetryInterval(value)
 			if err != nil {
@@ -1216,11 +1270,17 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("topicTranslations", result.topicTranslations).Merge(logging.Err(err)), "Error in config topicTranslations. Illegal value: %s. Legal values are JSON objects 'from': 'to', ...", result.topicTranslations)
 		}
 	}
-	if result.numReceivers < 1 {
-		Logger.Fatal(configInvalid("numReceivers", strconv.Itoa(result.numReceivers)), "Invalid configuration: numReceivers must be a positive integer")
+	if result.numReceivers < 0 {
+		Logger.Fatal(configInvalid("numReceivers", strconv.Itoa(result.numReceivers)), "Invalid configuration: numReceivers must be a non-negative integer")
+	}
+	if result.numWorkers < 0 {
+		Logger.Fatal(configInvalid("numWorkers", strconv.Itoa(result.numWorkers)), "Invalid configuration: numWorkers cannot be negative")
 	}
 	if result.channelBufferSize < 1 {
 		Logger.Fatal(configInvalid("channelBufferSize", strconv.Itoa(result.channelBufferSize)), "Invalid configuration: channelBufferSize must be a positive integer")
+	}
+	if result.memoryLimitBytes < 0 {
+		Logger.Fatal(configInvalid("memoryLimitBytes", strconv.FormatInt(result.memoryLimitBytes, 10)), "Invalid configuration: memoryLimitBytes must be non-negative")
 	}
 	if _, err := parseKafkaRetryInterval(strconv.Itoa(result.kafkaRetryInterval)); err != nil {
 		Logger.Fatal(configInvalid("kafkaRetryInterval", strconv.Itoa(result.kafkaRetryInterval)).Merge(logging.Err(err)), err)

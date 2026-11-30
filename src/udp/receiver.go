@@ -26,16 +26,23 @@ const receiveBatchSize = 64
 
 type UDPAdapterLinux struct {
 	addr                 string
-	connsMu              sync.Mutex
-	conns                []*net.UDPConn
+	connMu               sync.Mutex
+	conn                 *net.UDPConn
 	closed               atomic.Bool
 	closeOnce            sync.Once
 	done                 chan struct{}
-	numReceivers         int
+	numWorkers           int
 	channelBufferSize    int
 	mtu                  uint16
 	readBufferMultiplier uint16
 	enableRxqOvfl        bool
+	memoryPressure       atomic.Bool
+	memoryDrops          atomic.Uint64
+	pressureKeep         func([]byte) bool
+	queueMu              sync.Mutex
+	queue                chan *packetBatch
+	queueSpace           *semaphore.Weighted
+	freeBatches          chan *packetBatch
 }
 
 var Logger = logging.Logger
@@ -104,13 +111,13 @@ func recordRxqOverflow(last *uint32, count uint32) {
 
 func (u *UDPAdapterLinux) Setup(
 	mtu uint16,
-	numReceivers int,
+	numWorkers int,
 	channelBufferSize int,
 	readBufferMultiplier uint16,
 	enableRxqOvfl bool,
 ) {
 	u.mtu = mtu
-	u.numReceivers = numReceivers
+	u.numWorkers = numWorkers
 	u.channelBufferSize = channelBufferSize
 	u.readBufferMultiplier = readBufferMultiplier
 	u.enableRxqOvfl = enableRxqOvfl
@@ -119,12 +126,92 @@ func (u *UDPAdapterLinux) Setup(
 func NewUDPAdapterLinux(addr string) *UDPAdapterLinux {
 	return &UDPAdapterLinux{
 		addr:                 addr,
-		numReceivers:         8,
+		numWorkers:           8,
 		channelBufferSize:    8192,
 		mtu:                  1500,
 		readBufferMultiplier: 16,
 		done:                 make(chan struct{}),
 	}
+}
+
+// SetPressureFilter sets the packets that remain eligible during memory shedding.
+// It must be called before Listen.
+func (u *UDPAdapterLinux) SetPressureFilter(keep func([]byte) bool) {
+	u.pressureKeep = keep
+}
+
+// SetMemoryPressure discards queued data on entry and sheds subsequent data.
+func (u *UDPAdapterLinux) SetMemoryPressure(active bool) uint64 {
+	u.memoryPressure.Store(active)
+	if !active {
+		return 0
+	}
+	u.queueMu.Lock()
+	defer u.queueMu.Unlock()
+	var dropped uint64
+	var retained []*packetBatch
+	if u.queue != nil {
+		pending := len(u.queue)
+		for i := 0; i < pending; i++ {
+			select {
+			case batch, ok := <-u.queue:
+				if !ok {
+					goto restore
+				}
+				var keep [][]byte
+				for _, pkt := range batch.packets[:batch.count] {
+					if u.keepDuringPressure(pkt) {
+						keep = append(keep, append([]byte(nil), pkt...))
+					}
+				}
+				discarded := batch.count - len(keep)
+				if discarded > 0 {
+					u.queueSpace.Release(int64(discarded))
+					dropped += uint64(discarded)
+				}
+				batch.reset()
+				batch.data = nil
+				batch.packets = keep
+				batch.count = len(keep)
+				if batch.count > 0 {
+					retained = append(retained, batch)
+				}
+			default:
+				goto restore
+			}
+		}
+	}
+restore:
+	for _, batch := range retained {
+		select {
+		case u.queue <- batch:
+		default:
+			u.queueSpace.Release(int64(batch.count))
+			dropped += uint64(batch.count)
+		}
+	}
+	if u.freeBatches != nil {
+		for {
+			select {
+			case batch := <-u.freeBatches:
+				batch.data = nil
+				batch.packets = nil
+			default:
+				u.memoryDrops.Add(dropped)
+				return dropped
+			}
+		}
+	}
+	u.memoryDrops.Add(dropped)
+	return dropped
+}
+
+func (u *UDPAdapterLinux) MemoryDrops() uint64 {
+	return u.memoryDrops.Load()
+}
+
+func (u *UDPAdapterLinux) keepDuringPressure(packet []byte) bool {
+	return u.pressureKeep != nil && u.pressureKeep(packet)
 }
 
 func (u *UDPAdapterLinux) listenSocket(address string, rcvBufSize int) (*net.UDPConn, int, error) {
@@ -133,10 +220,7 @@ func (u *UDPAdapterLinux) listenSocket(address string, rcvBufSize int) (*net.UDP
 		Control: func(network, address string, c syscall.RawConn) error {
 			var optionErr error
 			err := c.Control(func(fd uintptr) {
-				options := []struct{ name, value int }{
-					{unix.SO_REUSEPORT, 1},
-					{unix.SO_REUSEADDR, 1},
-				}
+				var options []struct{ name, value int }
 				if rcvBufSize > 0 {
 					options = append(options, struct{ name, value int }{unix.SO_RCVBUF, rcvBufSize})
 				}
@@ -162,26 +246,27 @@ func (u *UDPAdapterLinux) listenSocket(address string, rcvBufSize int) (*net.UDP
 		return nil, 0, err
 	}
 	udpConn := conn.(*net.UDPConn)
-	u.connsMu.Lock()
-	defer u.connsMu.Unlock()
+	u.connMu.Lock()
+	defer u.connMu.Unlock()
 	if u.closed.Load() {
 		udpConn.Close()
 		return nil, 0, net.ErrClosed
 	}
-	u.conns = append(u.conns, udpConn)
+	u.conn = udpConn
 	return udpConn, effectiveBuffer, nil
 }
 
-// Listen starts multiple sockets for SO_REUSEPORT. The handler must copy any
+// Listen starts a UDP reader and workers. The handler must copy any
 // packet data it needs to retain after returning.
 func (u *UDPAdapterLinux) Listen(ip string, port int, rcvBufSize int, handler func([]byte), stopChan <-chan struct{}) {
 	addrStr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	Logger.Infof(logging.Event(logging.EventUDPBind,
 		logging.Str("server.address", ip),
 		logging.Int("server.port", int64(port)),
-		logging.Int("airgap.udp.workers", int64(u.numReceivers)),
+		logging.Int("airgap.udp.workers", int64(u.numWorkers)),
 		logging.Int("airgap.udp.mtu", int64(u.mtu)),
-	), "UDP listener starting on %s with %d workers (MTU=%d)", addrStr, u.numReceivers, u.mtu)
+	), "UDP listener starting on %s with 1 socket and %d workers (MTU=%d)",
+		addrStr, u.numWorkers, u.mtu)
 
 	batchSize := min(receiveBatchSize, u.channelBufferSize)
 	if runtime.GOOS != "linux" {
@@ -190,9 +275,22 @@ func (u *UDPAdapterLinux) Listen(ip string, port int, rcvBufSize int, handler fu
 	queueSize := u.channelBufferSize
 	packetChan := make(chan *packetBatch, queueSize)
 	queueSpace := semaphore.NewWeighted(int64(u.channelBufferSize))
-	free := make(chan *packetBatch, max(1, u.channelBufferSize/batchSize)+2*u.numReceivers)
+	free := make(chan *packetBatch, max(1, u.channelBufferSize/batchSize)+1+u.numWorkers)
+	u.queueMu.Lock()
+	u.queue, u.queueSpace, u.freeBatches = packetChan, queueSpace, free
+	u.queueMu.Unlock()
+	closeQueue := func() {
+		u.queueMu.Lock()
+		u.queue, u.queueSpace, u.freeBatches = nil, nil, nil
+		close(packetChan)
+		u.queueMu.Unlock()
+	}
 	recycle := func(batch *packetBatch) {
 		batch.reset()
+		if u.memoryPressure.Load() {
+			batch.data = nil
+			batch.packets = nil
+		}
 		select {
 		case free <- batch:
 		default:
@@ -200,13 +298,17 @@ func (u *UDPAdapterLinux) Listen(ip string, port int, rcvBufSize int, handler fu
 		}
 	}
 	var workers, readers sync.WaitGroup
-	for i := 0; i < u.numReceivers; i++ {
+	for i := 0; i < u.numWorkers; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for batch := range packetChan {
 				queueSpace.Release(int64(batch.count))
 				for _, pkt := range batch.packets[:batch.count] {
+					if u.memoryPressure.Load() && !u.keepDuringPressure(pkt) {
+						u.memoryDrops.Add(1)
+						continue
+					}
 					handler(pkt)
 				}
 				recycle(batch)
@@ -214,115 +316,128 @@ func (u *UDPAdapterLinux) Listen(ip string, port int, rcvBufSize int, handler fu
 		}()
 	}
 
-	for i := 0; i < u.numReceivers; i++ {
-		conn, effectiveBuffer, err := u.listenSocket(addrStr, rcvBufSize)
-		if err != nil {
-			if u.closed.Load() {
-				break
-			}
-			Logger.Fatalf(logging.Event(logging.EventUDPBind,
-				logging.Failure(),
-				logging.Str("server.address", ip),
-				logging.Int("server.port", int64(port)),
-				logging.ErrorType(err),
-			), "Failed to listen on %s: %v", addrStr, err)
+	conn, effectiveBuffer, err := u.listenSocket(addrStr, rcvBufSize)
+	if err != nil {
+		if u.closed.Load() {
+			closeQueue()
+			workers.Wait()
+			return
 		}
-		Logger.Infof(logging.Event(logging.EventUDPBind,
-			logging.Int("airgap.udp.socket.index", int64(i)),
-			logging.Int("airgap.udp.receive_buffer.requested", int64(rcvBufSize)),
-			logging.Int("airgap.udp.receive_buffer.effective", int64(effectiveBuffer)),
-			logging.Int("airgap.udp.batch.max_datagrams", int64(batchSize)),
-			logging.Int("airgap.udp.queue.max_datagrams", int64(u.channelBufferSize)),
-		), "UDP socket %d: SO_RCVBUF requested=%d effective=%d, batch=%d, queue=%d datagrams",
-			i, rcvBufSize, effectiveBuffer, batchSize, queueSize)
-		readers.Add(1)
-		go func(c *net.UDPConn) {
-			defer readers.Done()
-			type batchReader interface {
-				ReadBatch([]ipv4.Message, int) (int, error)
+		Logger.Fatalf(logging.Event(logging.EventUDPBind,
+			logging.Failure(),
+			logging.Str("server.address", ip),
+			logging.Int("server.port", int64(port)),
+			logging.ErrorType(err),
+		), "Failed to listen on %s: %v", addrStr, err)
+	}
+	Logger.Infof(logging.Event(logging.EventUDPBind,
+		logging.Int("airgap.udp.socket.index", 0),
+		logging.Int("airgap.udp.receive_buffer.requested", int64(rcvBufSize)),
+		logging.Int("airgap.udp.receive_buffer.effective", int64(effectiveBuffer)),
+		logging.Int("airgap.udp.batch.max_datagrams", int64(batchSize)),
+		logging.Int("airgap.udp.queue.max_datagrams", int64(u.channelBufferSize)),
+	), "UDP socket %d: SO_RCVBUF requested=%d effective=%d, batch=%d, queue=%d datagrams",
+		0, rcvBufSize, effectiveBuffer, batchSize, queueSize)
+	readers.Add(1)
+	go func(c *net.UDPConn) {
+		defer readers.Done()
+		type batchReader interface {
+			ReadBatch([]ipv4.Message, int) (int, error)
+		}
+		var reader batchReader = ipv4.NewPacketConn(c)
+		if c.LocalAddr().(*net.UDPAddr).IP.To4() == nil {
+			reader = ipv6.NewPacketConn(c)
+		}
+		messages := make([]ipv4.Message, batchSize)
+		readSize := int(min(uint64(u.mtu)*uint64(u.readBufferMultiplier), uint64(65535)))
+		for i := range messages {
+			messages[i].Buffers = [][]byte{make([]byte, readSize)}
+			if u.enableRxqOvfl {
+				messages[i].OOB = make([]byte, unix.CmsgSpace(4))
 			}
-			var reader batchReader = ipv4.NewPacketConn(c)
-			if c.LocalAddr().(*net.UDPAddr).IP.To4() == nil {
-				reader = ipv6.NewPacketConn(c)
+		}
+		var lastDropCount uint32
+		for {
+			var batch *packetBatch
+			select {
+			case <-u.done:
+				return
+			default:
 			}
-			messages := make([]ipv4.Message, batchSize)
-			readSize := int(min(uint64(u.mtu)*uint64(u.readBufferMultiplier), uint64(65535)))
-			for i := range messages {
-				messages[i].Buffers = [][]byte{make([]byte, readSize)}
-				if u.enableRxqOvfl {
-					messages[i].OOB = make([]byte, unix.CmsgSpace(4))
-				}
+			select {
+			case batch = <-free:
+			default:
+				batch = &packetBatch{}
 			}
-			var lastDropCount uint32
-			for {
-				var batch *packetBatch
-				select {
-				case <-u.done:
+			n, err := reader.ReadBatch(messages, 0)
+			if err != nil {
+				recycle(batch)
+				if u.closed.Load() {
 					return
-				default:
 				}
-				select {
-				case batch = <-free:
-				default:
-					batch = &packetBatch{}
-				}
-				n, err := reader.ReadBatch(messages, 0)
-				if err != nil {
-					recycle(batch)
-					if u.closed.Load() {
-						return
+				Logger.Errorf(logging.Event(logging.EventUDPReceive,
+					logging.Failure(),
+					logging.Str("server.address", addrStr),
+					logging.ErrorType(err),
+				), "UDP batch read error (%d datagrams, incomplete metadata): %v", n, err)
+				continue
+			}
+			if n > 0 {
+				ReadBatchesTotal.Add(1)
+				ReadDatagramsTotal.Add(uint64(n))
+				for i := range messages[:n] {
+					message := &messages[i]
+					if message.Flags&unix.MSG_TRUNC != 0 {
+						Logger.Errorf(logging.Event(logging.EventUDPReceive, logging.Failure()),
+							"UDP datagram exceeds receive buffer (%d bytes); discarded", len(message.Buffers[0]))
 					}
-					Logger.Errorf(logging.Event(logging.EventUDPReceive,
-						logging.Failure(),
-						logging.Str("server.address", addrStr),
-						logging.ErrorType(err),
-					), "UDP batch read error (%d datagrams, incomplete metadata): %v", n, err)
+					if message.Flags&unix.MSG_CTRUNC != 0 {
+						Logger.Error(logging.Event(logging.EventUDPReceive, logging.Failure()),
+							"UDP ancillary data truncated; socket drop statistics may be incomplete")
+					} else if u.enableRxqOvfl && message.NN > 0 {
+						u.recordControl(message.OOB[:message.NN], &lastDropCount)
+					}
+				}
+				if u.memoryPressure.Load() {
+					kept := 0
+					for i := 0; i < n; i++ {
+						m := &messages[i]
+						if m.Flags&unix.MSG_TRUNC == 0 && !u.keepDuringPressure(m.Buffers[0][:m.N]) {
+							u.memoryDrops.Add(1)
+							continue
+						}
+						messages[kept], messages[i] = messages[i], messages[kept]
+						kept++
+					}
+					n = kept
+				}
+				batch.copyMessages(messages[:n])
+				if batch.count == 0 {
+					recycle(batch)
 					continue
 				}
-				if n > 0 {
-					ReadBatchesTotal.Add(1)
-					ReadDatagramsTotal.Add(uint64(n))
-					for i := range messages[:n] {
-						message := &messages[i]
-						if message.Flags&unix.MSG_TRUNC != 0 {
-							Logger.Errorf(logging.Event(logging.EventUDPReceive, logging.Failure()),
-								"UDP datagram exceeds receive buffer (%d bytes); discarded", len(message.Buffers[0]))
-						}
-						if message.Flags&unix.MSG_CTRUNC != 0 {
-							Logger.Error(logging.Event(logging.EventUDPReceive, logging.Failure()),
-								"UDP ancillary data truncated; socket drop statistics may be incomplete")
-						} else if u.enableRxqOvfl && message.NN > 0 {
-							u.recordControl(message.OOB[:message.NN], &lastDropCount)
-						}
-					}
-					batch.copyMessages(messages[:n])
-					if batch.count == 0 {
-						recycle(batch)
-						continue
-					}
-					if err := queueSpace.Acquire(context.Background(), int64(batch.count)); err != nil {
-						Logger.Errorf(logging.Event(logging.EventUDPReceive, logging.Failure()).Merge(logging.Err(err)),
-							"Cannot reserve UDP queue space: %v", err)
-						recycle(batch)
-						return
-					}
-					// Drain successfully read batches even when Close races
-					// with enqueueing; workers exit only after readers finish.
-					packetChan <- batch
-					depth := uint64(len(packetChan))
-					for old := QueueBatchesHighWater.Load(); depth > old; old = QueueBatchesHighWater.Load() {
-						if QueueBatchesHighWater.CompareAndSwap(old, depth) {
-							break
-						}
-					}
-					batch = nil
-				}
-				if batch != nil {
+				if err := queueSpace.Acquire(context.Background(), int64(batch.count)); err != nil {
+					Logger.Errorf(logging.Event(logging.EventUDPReceive, logging.Failure()).Merge(logging.Err(err)),
+						"Cannot reserve UDP queue space: %v", err)
 					recycle(batch)
+					return
 				}
+				// Drain successfully read batches even when Close races
+				// with enqueueing; workers exit only after readers finish.
+				packetChan <- batch
+				depth := uint64(len(packetChan))
+				for old := QueueBatchesHighWater.Load(); depth > old; old = QueueBatchesHighWater.Load() {
+					if QueueBatchesHighWater.CompareAndSwap(old, depth) {
+						break
+					}
+				}
+				batch = nil
 			}
-		}(conn)
-	}
+			if batch != nil {
+				recycle(batch)
+			}
+		}
+	}(conn)
 
 	select {
 	case <-stopChan:
@@ -334,7 +449,7 @@ func (u *UDPAdapterLinux) Listen(ip string, port int, rcvBufSize int, handler fu
 	done := make(chan struct{})
 	go func() {
 		readers.Wait()
-		close(packetChan)
+		closeQueue()
 		workers.Wait()
 		close(done)
 	}()
@@ -369,15 +484,15 @@ func (u *UDPAdapterLinux) recordControl(oob []byte, last *uint32) {
 	}
 }
 
-// Close closes all sockets
+// Close closes the socket.
 func (u *UDPAdapterLinux) Close() error {
 	u.closeOnce.Do(func() {
-		u.connsMu.Lock()
-		defer u.connsMu.Unlock()
+		u.connMu.Lock()
+		defer u.connMu.Unlock()
 		u.closed.Store(true)
 		close(u.done)
-		for _, c := range u.conns {
-			c.Close()
+		if u.conn != nil {
+			u.conn.Close()
 		}
 	})
 	return nil

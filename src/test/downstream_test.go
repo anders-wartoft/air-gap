@@ -20,7 +20,7 @@ type MockUDP struct {
 	stop     chan struct{}
 }
 
-func (m *MockUDP) Listen(targetIP string, targetPort int, rcvBufSize int, handleUdpMessage func(msg []byte), mtu uint16, stopChan <-chan struct{}, numReceivers int) {
+func (m *MockUDP) Listen(targetIP string, targetPort int, rcvBufSize int, handleUdpMessage func(msg []byte), mtu uint16, stopChan <-chan struct{}) {
 	Logger.Info(logging.Event(logging.EventDiagnostic), "MockUDP Listen called")
 	m.stop = make(chan struct{})
 	go func() {
@@ -52,7 +52,7 @@ func (m *MockUDP) Close() error {
 
 func (a *MockUDP) Setup(
 	mtu uint16,
-	numReceivers int,
+	numWorkers int,
 	channelBufferSize int,
 	readBufferMultiplier uint16,
 	enableRxqOvfl bool,

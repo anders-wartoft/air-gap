@@ -1075,8 +1075,9 @@ The property privateKeyFiles should point to one or more private key files that 
 | topicTranslations | AIRGAP_DOWNSTREAM_TOPIC_TRANSLATIONS | | Rename topics with a specified name to another name. Used in multi downstreams setup (see Redundancy and Load Balancing.md) |
 | logStatistics | AIRGAP_DOWNSTREAM_LOG_STATISTICS | 0 | How often should a statistics event be written to the console or log file. Valus is in seconds. 0 - no logging |
 | enableRxqOvfl | AIRGAP_DOWNSTREAM_ENABLE_RXQ_OVFL | false | (Linux only) Enable SO_RXQ_OVFL socket monitoring to track kernel-level packet drops in the socket receive queue. When enabled, statistics include `SO_RXQ_OVFL` (drops since last interval) and `SO_RXQ_OVFL_TOTAL` (total drops since start). Note: This only detects drops at the socket buffer level; drops at NIC, kernel, or hypervisor layers are NOT visible. In VM environments, compare `upstream.total_messages_sent` vs `downstream.total_received` for true packet loss. See [Monitoring.md](docs/Monitoring.md) for details on VMware/hypervisor packet loss detection. |
-| numReceivers | AIRGAP_DOWNSTREAM_NUM_RECEIVERS | 1 | Number of UDP receivers to start that concurrently binds to the targetPort |
-| channelBufferSize | AIRGAP_DOWNSTREAM_CHANNEL_BUFFER_SIZE | 16384 | Maximum queued datagrams between UDP readers and workers, counted across batches. On Linux, batches hold up to `min(64, channelBufferSize)` datagrams; elsewhere each holds one. Short batches do not reduce the datagram budget. In-flight reader/worker batches are additional and bounded. See [Monitoring.md](docs/Monitoring.md#udp-receive-capacity-and-cpu-contention). |
+| numWorkers | AIRGAP_DOWNSTREAM_NUM_WORKERS | 10 | Positive number of UDP processing workers sharing one socket. Also accepts `--numWorkers=N`. For compatibility, deprecated `numReceivers` is used as the worker count only when `numWorkers` is omitted; zero means one worker. Explicit use of the deprecated setting is warned at startup and orderly shutdown, even if overridden. |
+| channelBufferSize | AIRGAP_DOWNSTREAM_CHANNEL_BUFFER_SIZE | 16384 | Maximum queued datagrams between the UDP reader and workers, counted across batches. It does not scale with worker count. On Linux, batches hold up to `min(64, channelBufferSize)` datagrams; elsewhere each holds one. In-flight reader/worker batches are additional and bounded. See [Monitoring.md](docs/Monitoring.md#udp-receive-capacity-and-cpu-contention). |
+| memoryLimitBytes | AIRGAP_DOWNSTREAM_MEMORY_LIMIT_BYTES | 0 | Downstream memory budget in bytes. Zero detects a finite cgroup limit; a positive value sets an explicit budget and cannot raise a detected limit. Also accepts `--memoryLimitBytes=N`. See [downstream memory pressure](#downstream-memory-pressure). |
 | batchSize | AIRGAP_DOWNSTREAM_BATCH_SIZE | 32 | Maximum dispatcher batch size (1–512). Full batches dispatch immediately; partial batches dispatch on a 10 ms timer. At most one batch is pending and one is being sent to franz-go, which forms the Kafka requests. A full pending batch backpressures receiver workers rather than growing an unbounded cache. TCP slows accordingly; UDP can still drop packets when its buffers fill. |
 | kafkaRetryInterval | AIRGAP_DOWNSTREAM_KAFKA_RETRY_INTERVAL | 5000 | Positive milliseconds to wait between failed Kafka producer startup attempts. Temporary network/broker/not-ready errors retry indefinitely at WARN level; identifiable configuration, TLS certificate, and authentication/authorization errors remain fatal. Also accepts `--kafkaRetryInterval=N`. |
 | producerCompression | AIRGAP_DOWNSTREAM_PRODUCER_COMPRESSION | none | Kafka producer compression for records written downstream: `none`, `gzip`, `snappy`, `lz4` or `zstd`. If the broker lacks the chosen codec, records fall back to uncompressed. `none` (and `gzip`) let Java consumers such as the deduplicator run without native codec libraries, which need an executable temp directory — relevant on W^X-hardened hosts (e.g. `noexec /tmp`). Also accepts `--producerCompression=CODEC`. |
@@ -1108,7 +1109,38 @@ The four settings above protect the downstream listening port against denial-of-
 
 ### Configuration Examples
 
-numReceivers can be set to 10 or more to bind several threads to the same port. The kernel will distribute the events evenly (at least if the numReceivers is divisable by 5). If two downstream are started with the same configuration, the second started will act as a hot stand-by. Use 1 numReceiver for every free CPU core.
+#### Downstream memory pressure
+
+Downstream samples memory every 100 ms against its assigned cgroup limit or
+an explicit `memoryLimitBytes`. If neither is available, it warns and continues
+without memory-pressure protection; it does not use total host memory as a
+limit. With an explicit limit and no cgroup usage, it uses process RSS where
+available, otherwise Go runtime memory (`runtime.sys`), which excludes some
+non-Go memory.
+
+Above 80% it logs WARN; above 90% it logs ERROR and attempts an internal-topic
+STATUS. Above 95% it logs ERROR, attempts another STATUS and, for UDP, discards
+queued data and sheds newly arriving data until usage falls below 90%. It also
+unblocks event writers waiting for Kafka admission; those events are dropped.
+Queued and incoming key-exchange, STATUS and ERROR packets remain eligible for
+processing, but cannot be guaranteed delivery under overload. In-flight Kafka
+records are not discarded. STATUS delivery is best-effort and never waits for
+Kafka; failures are logged locally.
+
+Statistics include `memory_pressure_active`,
+`memory_pressure_dropped_datagrams_total`, and
+`memory_pressure_dropped_events_total` (the latter counts events rejected
+while waiting for Kafka admission). These counts measure different stages and
+must not be added as an exact event-loss total. Purging and shedding are
+best-effort: other allocations, in-flight work, or fast memory growth can still
+cause an OS kill. TCP receives the warnings but does not shed its receive
+queue. Gap detection and resend remain subject to retention and gap-window
+limits.
+
+UDP downstream uses one socket and a shared queue. Set `numWorkers` to the number
+of processing workers; measure on the target system rather than assuming that
+one worker per CPU core is optimal. A second process cannot bind the same
+address and port as a hot standby.
 
 Downstream waits for its Kafka producer to connect before starting the transport
 receiver. If local Kafka is still starting, temporary failures produce WARN
@@ -1131,7 +1163,7 @@ authentication/authorization errors are fatal. SIGINT/SIGTERM cancels the wait
 and exits cleanly. While Kafka is down the Kafka status changes are still logged
 at ERROR (and INFO `restored` when it comes back), but there is no FATAL record.
 
-For high throughput on high-end servers, set the numReceivers, channelBufferSize, batchSize, readBufferMultiplier and rcvBufSize to:
+For high throughput on high-end servers, tune numWorkers, channelBufferSize, batchSize, readBufferMultiplier and rcvBufSize:
 
 #### High-volume UDP-Kafka receiver configuration example
 
@@ -1152,7 +1184,7 @@ logFileName=downstream.log
 #### High-performance tuning parameters
 
 ```bash
-numReceivers=10               # Number of UDP receiver goroutines (match to CPU cores)
+numWorkers=10                 # UDP processing workers; tune by measurement
 channelBufferSize=65536       # Size of Go channel buffer between UDP and Kafka. Large buffer to absorb UDP bursts.
 batchSize=128                 # Number of messages to batch per Kafka write. Larger batches improve Kafka throughput.
 readBufferMultiplier=32       # User-space UDP read buffer (mtu * multiplier). Larger user-space buffer for big UDP packets.
@@ -1218,6 +1250,54 @@ the best measured passing rate (never above its configured cap), then tested
 again. Trial details go to stderr; only the three paste-ready UDP pacing
 properties go to stdout. Failed calibration exits nonzero and prints no settings.
 
+For one measurement with existing pacing settings, use
+`--measure-pacing=DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST` instead of
+`--rates` or `--burst`. This reports measured datagrams/s and sent and
+verified record counts, not a new recommendation. A completed measurement can
+report lost records; compare the counts before treating it as loss-free.
+
+#### Comparing UDP worker counts
+
+The upstream calibration command measures the currently running downstream; it
+cannot change its settings. In an isolated staging environment, restart
+downstream between trials and use the same calibration topic, rates, duration,
+burst, hardware and Kafka configuration. For example, try `numWorkers=2`,
+`10` and `20` in the downstream properties file. Save each run's stdout and
+stderr separately, along with downstream logs.
+
+Compare the recommended loss-free pacing rate, actual measured rates and
+verified records, CPU, Kafka latency and lag, and socket/NIC drops. Repeat
+trials and test sustained, bursty and representative large/fragmented payloads.
+The calibrator uses one UDP sender flow and synthetic cleartext records, so
+also test realistic encryption, traffic and one, two and three concurrent
+senders separately. Choose the simplest configuration meeting throughput,
+latency and loss requirements; a calibration result is not a universal optimum.
+Do not run these tests against production traffic or across an installed
+one-way diode: calibration needs temporary access to downstream Kafka.
+
+For a quick Docker comparison on a development host, run:
+
+```sh
+bash tests/env/calibrate-test-udp.sh /tmp/airgap-calibration
+```
+
+The initial pacing calibration uses 10 downstream workers. The script then
+tests 2 and 20 workers using the same calibrated datagram rate, byte rate and
+burst. It reuses the initial confirmation trial for 10 workers; pacing is not
+recalibrated per worker.
+It selects the highest measured rate among trials that deliver every record,
+preferring fewer workers on ties. A candidate that loses records is excluded;
+an operational error or no loss-free candidate aborts the sweep.
+Set `CALIBRATION_WORKERS` to a comma-separated increasing list to test other
+counts. `worker-comparison.csv` records measured rates and sent/verified
+records, `worker-recommendation.properties` contains the selected worker
+count, and `pacing.properties` preserves the initial pacing recommendation.
+Because all candidates use the same cap, small rate differences can reflect
+measurement noise and the comparison cannot determine their maximum capacity.
+The batch test runner prints the selected worker count, records it in
+`overview.log`, and passes it to downstream test containers.
+These are Docker-host results; validate again on dedicated staging hardware.
+
 Copy the settings into your upstream properties manually and remove upstream's
 temporary access to downstream Kafka before installing the diode. Production
 upstream uses the static pacing settings and needs no return path. These
@@ -1258,39 +1338,8 @@ Downstream should use `targetIP=0.0.0.0` to receive broadcast packets. The `nic`
 
 > **macOS note:** On macOS the kernel always delivers a local copy of a broadcast packet back to the sending machine via the loopback path. This is visible in `tcpdump -i lo0` but is not present on other machines on the network and does not affect production deployments.
 
-#### Broadcast Duplication with Multiple Receiver Threads
-
-When using UDP broadcast mode with multiple receiver threads bound to the same port (configured via `numReceivers`), each broadcast message may be received by all threads, resulting in duplicate delivery to Kafka. This occurs because broadcast packets are replicated to all bound sockets by default.
-
-**Solution:** Configure firewall rules to convert broadcast to unicast using DNAT (Destination Network Address Translation):
-
-```bash
-# Allow UDP traffic on your port
-sudo firewall-cmd --permanent --add-port=$PORT/udp
-
-# Convert broadcast to unicast (replace $IP with receiver's IP, $PORT with your UDP port)
-sudo firewall-cmd --permanent --direct --add-rule ipv4 nat PREROUTING 0 \
-  -d 255.255.255.255 -p udp --dport $PORT \
-  -j DNAT --to-destination $IP:$PORT
-
-# Apply the changes
-sudo firewall-cmd --reload
-```
-
-**Example:**
-
-```bash
-PORT=1234
-IP=192.168.1.100
-
-sudo firewall-cmd --permanent --add-port=1234/udp
-sudo firewall-cmd --permanent --direct --add-rule ipv4 nat PREROUTING 0 \
-  -d 255.255.255.255 -p udp --dport 1234 \
-  -j DNAT --to-destination 192.168.1.100:1234
-sudo firewall-cmd --reload
-```
-
-This configuration translates broadcast packets (255.255.255.255) to the specific receiver IP address, ensuring each packet is delivered only once to the application, allowing the kernel's load balancing (via SO_REUSEPORT) to distribute packets across receiver threads efficiently.
+One socket receives each broadcast datagram and passes it to one worker. Other
+sources of duplicate delivery are still possible and require deduplication.
 
 ## Service
 

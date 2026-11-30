@@ -32,6 +32,7 @@ services:
       - ${TC27_WORK_DIR}/${TC27_DOWNSTREAM_TRUST_DIR:-clients}:/airgap/trusted:ro,z
     environment:
       AIRGAP_CONFIG: /airgap/config/downstream-pinned-27-docker.properties
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
       AIRGAP_DOWNSTREAM_TCP_TLS_CERT_FILE: /airgap/identity/server-${TC27_SERVER_KEY:-1}.crt
       AIRGAP_DOWNSTREAM_TCP_TLS_KEY_FILE: /airgap/identity/server-${TC27_SERVER_KEY:-1}.key
     command: ["downstream"]

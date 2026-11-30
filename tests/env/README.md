@@ -179,8 +179,19 @@ failure artifacts. Use a fresh output directory per CI job. Reports are
 written at the end of a completed batch, including batches with failed cases;
 an interrupted run or setup error is not guaranteed to produce reports.
 
+The batch UDP preflight calibrates pacing once with 10 workers, then tests
+2 and 20 workers at the same calibrated pacing settings. The initial
+confirmation trial is reused for the 10-worker comparison.
+It selects the highest measured loss-free rate, prints
+the chosen worker count and applies it to downstream test containers. Set
+`CALIBRATION_WORKERS` to another increasing comma-separated list if needed.
+Candidates that lose records are excluded; operational failures or no
+loss-free candidate abort the preflight. Rates at the same cap may differ
+because of measurement noise and do not establish maximum capacity. Results
+are synthetic, host-specific measurements, not a production capacity guarantee.
+
 With `--log-dir`, `overview.log` in that directory is updated immediately with
-testcase `RUNNING`, `✅ PASS`, `❌ FAIL` and `🤔 SKIP` entries, runtimes, skip reasons,
+the selected worker count, testcase `RUNNING`, `✅ PASS`, `❌ FAIL` and `🤔 SKIP` entries, runtimes, skip reasons,
 failed-case log names and final batch totals. It is plain text and overwritten
 when a new batch starts, just like the per-case logs. Follow a running batch:
 

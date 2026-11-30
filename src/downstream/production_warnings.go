@@ -4,6 +4,9 @@ func (c TransferConfiguration) WarnProductionConfiguration(phase string) {
 	warn := func(setting string, value interface{}, risk string) {
 		Logger.ProductionWarning(phase, setting, value, risk)
 	}
+	if c.numReceiversConfigured {
+		warn("numReceivers", c.numReceivers, "Deprecated: replace numReceivers, AIRGAP_DOWNSTREAM_NUM_RECEIVERS or --numReceivers with numWorkers, AIRGAP_DOWNSTREAM_NUM_WORKERS or --numWorkers. UDP always uses one socket.")
+	}
 	if c.logLevel == "DEBUG" || c.logLevel == "TRACE" {
 		warn("logLevel", c.logLevel, "Verbose logging increases volume and may expose event data.")
 	}

@@ -186,6 +186,7 @@ if (( case_id == 54 )); then
         bash "$HERE/calibrate-test-udp.sh" "$RESULTS/udp-calibration" "$WORK/bin" \
             >"$RESULTS/calibration-preflight.log" 2>&1
         airgap_load_udp_calibration "$RESULTS/udp-calibration/pacing.properties"
+        airgap_load_udp_workers "$RESULTS/udp-calibration/worker-recommendation.properties"
     fi
     IFS=, read -r calibrated_datagrams calibrated_bytes calibrated_burst <<<"$AIRGAP_TEST_UDP_PACING"
     printf 'udpPacingDatagramsPerSecond=%s\nudpPacingBytesPerSecond=%s\nudpPacingBurstDatagrams=%s\n' \

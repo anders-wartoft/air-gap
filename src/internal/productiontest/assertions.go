@@ -20,7 +20,7 @@ type warner interface {
 
 // Lifecycle runs a helper in an isolated process so global application state
 // and termination signals cannot affect the test runner.
-func Lifecycle(t *testing.T, helper, configuration string, signal os.Signal, fileLog ...bool) {
+func Lifecycle(t *testing.T, helper, configuration string, signal os.Signal, fileLog ...bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	configPath := dir + "/application.properties"
@@ -105,6 +105,7 @@ func Lifecycle(t *testing.T, helper, configuration string, signal os.Signal, fil
 	if len(startup) == 0 || !reflect.DeepEqual(startup, shutdown) {
 		t.Fatalf("startup/shutdown warning mismatch: startup=%v shutdown=%v\n%s", startup, shutdown, data)
 	}
+	return string(data)
 }
 
 func Check(t *testing.T, config any, expected map[string]string) {

@@ -256,21 +256,8 @@ create_topic() {
 downstream_udp_ready() {
     # Read the full stream: an early exit can SIGPIPE Compose under pipefail.
     compose ds logs --no-color downstream | awk '
-        /UDP listener starting on [^ ]*:1234 with [0-9]+ workers/ {
-            workers = $0
-            sub(/^.*:1234 with /, "", workers)
-            sub(/ workers.*$/, "", workers)
-        }
-        /UDP socket [0-9]+: SO_RCVBUF requested=/ {
-            index_text = $0
-            sub(/^.*UDP socket /, "", index_text)
-            sub(/:.*/, "", index_text)
-            bound[index_text + 0] = 1
-        }
-        END {
-            if (workers < 1 || workers == "") exit 1
-            for (i = 0; i < workers; i++) if (!(i in bound)) exit 1
-        }'
+        /UDP socket 0: SO_RCVBUF requested=/ { bound = 1 }
+        END { if (!bound) exit 1 }'
 }
 prepare() {
     local side="$1" services

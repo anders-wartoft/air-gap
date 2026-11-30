@@ -118,6 +118,15 @@ echo "PASS: single-machine default timeout, phase ordering and full verification
 reset_fake
 AIRGAP_TEST_UDP_PACING=38583,54016200,32 run_case 0 16
 grep -qx '30866' "$FAKE_STATE/eps"
+awk '
+    /^  upstream:$/ { upstream=1; next }
+    upstream && /^  [a-zA-Z0-9_-]+:$/ { exit }
+    upstream && /AIRGAP_TEST_UDP_PACING: \$\{AIRGAP_TEST_UDP_PACING:-\}/ { found=1 }
+    END { exit !found }
+' "$HERE/docker-compose.tc16.yml" || {
+    echo "TC-16 upstream container does not receive calibrated UDP pacing" >&2
+    exit 1
+}
 reset_fake
 TC16_EPS=45000 AIRGAP_TEST_UDP_PACING=38583,54016200,32 run_case 0 16
 grep -qx '45000' "$FAKE_STATE/eps"
@@ -225,6 +234,7 @@ set -euo pipefail
 mkdir -p "$1"
 printf 'udpPacingDatagramsPerSecond=38583\nudpPacingBytesPerSecond=54016200\nudpPacingBurstDatagrams=32\n' \
     > "$1/pacing.properties"
+printf 'numWorkers=10\n' > "$1/worker-recommendation.properties"
 EOF
 chmod +x "$WORK/env/calibrate-test-udp.sh"
 for selection in 16 1-; do

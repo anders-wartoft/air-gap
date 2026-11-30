@@ -6832,10 +6832,9 @@ seconds, and `TC53_BATCH_SIZE` to 512 (maximum supported). The helper bounds
 its exact-identity bitmap to 50 million expected records and rejects larger
 workloads rather than weakening verification.
 
-`TC53_RECEIVERS` defaults to 10, matching downstream's normal default and
-TC-52. The sender still uses one source socket; multiple handler workers can
-process a hot socket through the receiver's shared work queue. Use
-`TC53_RECEIVERS=1` explicitly for a single-worker diagnostic, not as the
+`TC53_WORKERS` defaults to 10, matching downstream's normal default and
+TC-52. The receiver uses one socket and a shared work queue. Use
+`TC53_WORKERS=1` explicitly for a single-worker diagnostic, not as the
 production-default configuration. Earlier single-worker diagnostic runs
 lost records under sustained load; retain and report those failures rather
 than treating this fixture as a zero-loss guarantee.
@@ -6852,7 +6851,10 @@ CPU priority, GC settings, host sysctls and queue capacity are not adjusted.
 Reuses TC-52's Docker Kafka-to-Kafka UDP pipeline. `run-testcases.sh` runs
 `upstream --calibrate` once before the batch against normal downstream and a
 dedicated Kafka topic, without injecting a stall. The verified recommendation
-is a default for UDP upstreams throughout that batch; TCP/TLS and explicit
+is then used unchanged to test 2 and 20 downstream workers. The initial
+confirmation trial supplies the 10-worker result. Lossy candidates are
+excluded and the highest measured loss-free rate wins.
+The pacing recommendation is a default for UDP upstreams throughout that batch; TCP/TLS and explicit
 pacing settings (including zero to disable pacing) are unchanged. Testcases
 that require their original load or settings set `TC_UDP_CALIBRATION=0` in
 their manifests (TC-16, 25, 30, 31, 45, 47, and 48). A failed preflight aborts

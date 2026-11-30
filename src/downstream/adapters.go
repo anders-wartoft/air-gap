@@ -17,6 +17,7 @@ import (
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
+	"sitia.nu/airgap/src/protocol"
 	"sitia.nu/airgap/src/udp"
 )
 
@@ -29,10 +30,14 @@ type UDPAdapter struct {
 func NewUDPAdapter(config TransferConfiguration) *UDPAdapter {
 	addr := fmt.Sprintf("%s:%d", config.targetIP, config.targetPort)
 	a := &UDPAdapter{inner: udp.NewUDPAdapterLinux(addr)}
+	a.inner.SetPressureFilter(func(packet []byte) bool {
+		return len(packet) > 0 && (packet[0] == protocol.TYPE_KEY_EXCHANGE ||
+			packet[0] == protocol.TYPE_STATUS || packet[0] == protocol.TYPE_ERROR)
+	})
 
 	a.inner.Setup(
 		config.mtu,
-		config.numReceivers,
+		config.udpWorkers(),
 		config.channelBufferSize,
 		config.readBufferMultiplier,
 		config.enableRxqOvfl,
@@ -41,15 +46,23 @@ func NewUDPAdapter(config TransferConfiguration) *UDPAdapter {
 	return a
 }
 
+func (a *UDPAdapter) SetMemoryPressure(active bool) uint64 {
+	return a.inner.SetMemoryPressure(active)
+}
+
+func (a *UDPAdapter) MemoryDrops() uint64 {
+	return a.inner.MemoryDrops()
+}
+
 // Setup allows overriding tuning parameters at runtime (e.g., from CLI or config reload).
 func (a *UDPAdapter) Setup(
 	mtu uint16,
-	numReceivers int,
+	numWorkers int,
 	channelBufferSize int,
 	readBufferMultiplier uint16,
 	enableRxqOvfl bool,
 ) {
-	a.inner.Setup(mtu, numReceivers, channelBufferSize, readBufferMultiplier, enableRxqOvfl)
+	a.inner.Setup(mtu, numWorkers, channelBufferSize, readBufferMultiplier, enableRxqOvfl)
 }
 
 // Listen delegates to UDPAdapterLinux.Listen, converting stopChan to a proper channel.
@@ -60,7 +73,6 @@ func (a *UDPAdapter) Listen(
 	callback func([]byte),
 	payloadSize uint16,
 	stopChan <-chan struct{},
-	_ int, // numReceivers unused (already configured in Setup)
 ) {
 	realStop := make(chan struct{})
 	if stopChan != nil {
@@ -299,7 +311,6 @@ func (t *TCPAdapter) Listen(
 	callback func([]byte),
 	_ uint16, // mtu unused for TCP
 	stopChan <-chan struct{},
-	_ int, // numReceivers unused for TCP
 ) {
 	addr := fmt.Sprintf("%s:%d", ip, port)
 	listenAttrs := logging.Event(logging.EventTCPListen,
@@ -813,8 +824,7 @@ type KafkaAdapter struct{}
 func NewKafkaAdapter() *KafkaAdapter { return &KafkaAdapter{} }
 
 func (a *KafkaAdapter) Write(key string, topic string, partition int32, message []byte) error {
-	kafka.WriteToKafka(key, topic, partition, message)
-	return nil
+	return kafka.WriteToKafka(key, topic, partition, message)
 }
 
 func (a *KafkaAdapter) Flush() {

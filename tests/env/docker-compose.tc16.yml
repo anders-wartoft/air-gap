@@ -94,6 +94,7 @@ services:
       AIRGAP_UPSTREAM_NIC: ${TC16_NIC:-lo}
       AIRGAP_UPSTREAM_TARGET_IP: ${TC16_TARGET_IP:-127.0.0.1}
       AIRGAP_UPSTREAM_EPS: ${TC16_EPS:-30000}
+      AIRGAP_TEST_UDP_PACING: ${AIRGAP_TEST_UDP_PACING:-}
     command: ["upstream"]
   downstream:
     <<: *app
@@ -105,6 +106,7 @@ services:
     pull_policy: build
     environment:
       AIRGAP_CONFIG: /airgap/config/testcases/downstream-airgap-16-staged.properties
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
       AIRGAP_DOWNSTREAM_NIC: ${TC16_NIC:-lo}
     command: ["downstream"]
   dedup:

@@ -49,7 +49,7 @@ bootstrapServers=target-kafka:9092
 topic=transfer
 internalTopic=airgap-internal
 clientId=cal-downstream
-numReceivers=1
+numWorkers=1
 batchSize=64
 logLevel=INFO
 EOF

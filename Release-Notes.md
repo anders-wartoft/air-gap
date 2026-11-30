@@ -55,7 +55,7 @@
 - TC-16 retries timed-out Kafka consumer-group offset checks during dedup
   and verification within the existing phase deadline. Exact delivery
   checks are unchanged.
-- TC-16 confirms all downstream UDP socket binds before starting the workload
+- TC-16 confirms the downstream UDP socket bind before starting the workload
   and avoids false readiness timeouts when Compose emits verbose logs.
 
 ### Configuration
@@ -77,6 +77,33 @@
 
 ### UDP receive throughput
 
+- Downstream monitors assigned memory and warns above 80%, logs ERROR and
+  attempts an internal STATUS above 90%, and above 95% sheds queued and
+  incoming UDP data until usage falls below 90%. Key-exchange, STATUS and
+  ERROR packets remain eligible for processing. Kafka STATUS delivery is
+  best-effort and never blocks the monitor. Set downstream `memoryLimitBytes`
+  if there is no finite cgroup limit; otherwise a warning indicates protection
+  is unavailable. This is not a guarantee against OS memory kills.
+- Downstream now receives UDP on one ordinary socket feeding a shared bounded
+  queue and configurable processing workers; `SO_REUSEPORT` and multiple
+  receive sockets have been removed. Set `numWorkers` (environment
+  `AIRGAP_DOWNSTREAM_NUM_WORKERS` or `--numWorkers=N`), default 10.
+  The deprecated `numReceivers` setting remains a worker-count fallback when
+  `numWorkers` is absent, with zero meaning one worker. Explicit use warns in
+  the startup and orderly shutdown configuration checks, even if overridden.
+  `channelBufferSize` remains independently configured to bound queued
+  datagrams rather than growing with the worker count.
+- The Docker batch preflight calibrates UDP pacing with 10 workers, then
+  tests 2 and 20 workers at the same calibrated pacing and reuses the initial
+  confirmation trial for the 10-worker comparison.
+  Candidates that lose records are excluded; operational errors or no
+  loss-free candidate abort the preflight. The highest measured loss-free
+  rate is selected, with fewer workers winning ties.
+  It prints and records the selected count in `overview.log` when requested,
+  applies it to the test run and retains the original pacing recommendation.
+  `CALIBRATION_WORKERS` overrides the candidate list. Results are specific to
+  the host and synthetic workload; equal caps can mask capacity differences
+  and minor rate differences may be noise. Validate production sizing separately.
 - UDP reception reads up to 64 datagrams per batch on Linux, without waiting
   for a full batch or updating a deadline per datagram. Bounded, reusable batch
   storage preserves the configured datagram queue capacity even for short

@@ -283,29 +283,29 @@ for a in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
     case "$a" in -pause|--pause|-p) pause_forwarded=1 ;; esac
 done
 
-# Status map: STATUS_<id> = PASS | FAIL | SKIP
+# Status map: testcase id to PASS | FAIL | SKIP.
 PASS=()
 FAIL=()
 SKIP=()
+STATUS=()
 declare_status() {
     local id="$1" verdict="$2"
-    eval "STATUS_${id}=\"${verdict}\""
+    STATUS[$id]="$verdict"
 }
 read_status() {
-    local id="$1" var="STATUS_${id}"
-    printf '%s' "${!var:-?}"
+    local id="$1"
+    printf '%s' "${STATUS[$id]:-?}"
 }
 
-# Duration map: DURATION_<id> = elapsed seconds for that testcase. Same
-# eval-based pattern as STATUS_<id> above (not an associative array —
-# macOS ships bash 3.2 by default, which doesn't have them).
+# Duration map: testcase id to elapsed seconds.
+DURATION=()
 declare_duration() {
     local id="$1" seconds="$2"
-    eval "DURATION_${id}=\"${seconds}\""
+    DURATION[$id]="$seconds"
 }
 read_duration() {
-    local id="$1" var="DURATION_${id}"
-    printf '%s' "${!var:-0}"
+    local id="$1"
+    printf '%s' "${DURATION[$id]:-0}"
 }
 
 # Format a whole-second duration as e.g. "3m07s" or "42s" — used for both
@@ -369,7 +369,7 @@ tc_uses_calibrated_pacing() (
     [[ "${TC_UDP_CALIBRATION:-1}" != 0 ]]
 )
 
-unset AIRGAP_TEST_UDP_PACING
+unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS
 for id in "${IDS[@]}"; do
     if tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; then
         calibration_dir="$CASE_LOGDIR/udp-calibration"
@@ -377,14 +377,16 @@ for id in "${IDS[@]}"; do
         overview "  UDP calibration: running"
         mkdir -p "$calibration_dir"
         if ! bash "$HERE/calibrate-test-udp.sh" "$calibration_dir" >"$calibration_dir/preflight.log" 2>&1 ||
-            ! airgap_load_udp_calibration "$calibration_dir/pacing.properties"; then
+            ! airgap_load_udp_calibration "$calibration_dir/pacing.properties" ||
+            ! airgap_load_udp_workers "$calibration_dir/worker-recommendation.properties"; then
             echo "run-testcases: UDP calibration failed; no testcases started" >&2
             tail -n 40 "$calibration_dir/preflight.log" >&2
             overview "  UDP calibration: FAILED; see udp-calibration/preflight.log"
             exit 2
         fi
         cat "$calibration_dir/pacing.properties"
-        overview "  UDP calibration: ready ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst)"
+        echo "UDP calibration: selected $AIRGAP_TEST_NUM_WORKERS workers"
+        overview "  UDP calibration: ready ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst; $AIRGAP_TEST_NUM_WORKERS workers)"
         break
     fi
 done

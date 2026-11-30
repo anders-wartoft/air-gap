@@ -2,12 +2,17 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/logging"
 )
+
+var ErrDispatcherUnavailable = errors.New("Kafka dispatcher unavailable or full")
+var ErrMemoryPressure = errors.New("Kafka admission disabled during memory pressure")
 
 type Producer interface {
 	Ping(context.Context) error
@@ -31,15 +36,17 @@ type MessageCache struct {
 }
 
 var (
-	cache       = MessageCache{entries: make([]MessageCacheEntry, 0)}
-	producer    Producer
-	status      func(string)
-	doneChan    chan struct{}
-	wg          sync.WaitGroup
-	batchSize   int
-	lifecycleMu sync.Mutex
-	batchReady  chan struct{}
-	cacheSpace  = sync.NewCond(&cache.mu)
+	cache               = MessageCache{entries: make([]MessageCacheEntry, 0)}
+	producer            Producer
+	status              func(string)
+	doneChan            chan struct{}
+	wg                  sync.WaitGroup
+	batchSize           int
+	lifecycleMu         sync.Mutex
+	batchReady          chan struct{}
+	cacheSpace          = sync.NewCond(&cache.mu)
+	memoryPressure      atomic.Bool
+	memoryPressureDrops atomic.Uint64
 )
 
 func SetProducer(p Producer, cfgBatchSize int, updateStatus ...func(string)) {
@@ -121,10 +128,25 @@ func stopBackgroundThread() {
 	cache.mu.Unlock()
 }
 
-func WriteToKafka(key, topic string, partition int32, val []byte) {
+func SetMemoryPressure(active bool) {
 	cache.mu.Lock()
-	for cache.running && len(cache.entries) >= batchSize {
+	memoryPressure.Store(active)
+	cacheSpace.Broadcast()
+	cache.mu.Unlock()
+}
+
+func MemoryPressureActive() bool  { return memoryPressure.Load() }
+func MemoryPressureDrops() uint64 { return memoryPressureDrops.Load() }
+
+func WriteToKafka(key, topic string, partition int32, val []byte) error {
+	cache.mu.Lock()
+	for cache.running && !memoryPressure.Load() && len(cache.entries) >= batchSize {
 		cacheSpace.Wait()
+	}
+	if memoryPressure.Load() {
+		memoryPressureDrops.Add(1)
+		cache.mu.Unlock()
+		return ErrMemoryPressure
 	}
 	if !cache.running {
 		cache.mu.Unlock()
@@ -133,8 +155,27 @@ func WriteToKafka(key, topic string, partition int32, val []byte) {
 			logging.Str("airgap.message.id", key),
 			logging.Str("messaging.destination.name", topic),
 		), "Kafka dispatcher is stopped; message %s was not queued", key)
-		return
+		return ErrDispatcherUnavailable
 	}
+	enqueueLocked(key, topic, partition, val)
+	cache.mu.Unlock()
+	return nil
+}
+
+// TryWriteToKafka never waits for Kafka or for dispatcher capacity.
+func TryWriteToKafka(key, topic string, partition int32, val []byte) error {
+	if !cache.mu.TryLock() {
+		return ErrDispatcherUnavailable
+	}
+	defer cache.mu.Unlock()
+	if !cache.running || len(cache.entries) >= batchSize {
+		return ErrDispatcherUnavailable
+	}
+	enqueueLocked(key, topic, partition, val)
+	return nil
+}
+
+func enqueueLocked(key, topic string, partition int32, val []byte) {
 	copyVal := make([]byte, len(val))
 	copy(copyVal, val)
 	cache.entries = append(cache.entries, MessageCacheEntry{
@@ -146,7 +187,6 @@ func WriteToKafka(key, topic string, partition int32, val []byte) {
 	if len(cache.entries) == batchSize {
 		signalBatch()
 	}
-	cache.mu.Unlock()
 }
 
 func signalBatch() {

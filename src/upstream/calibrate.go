@@ -46,8 +46,21 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 	duration := flags.Duration("duration", 10*time.Second, "send duration per trial (1s..30s)")
 	drain := flags.Duration("drain", 3*time.Second, "Kafka observation time after sending (1s..30s)")
 	burst := flags.Int("burst", 32, "UDP burst in datagrams (1..256)")
+	measurePacing := flags.String("measure-pacing", "", "measure one trial with fixed DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	measureMode, sweepOption := false, false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "measure-pacing":
+			measureMode = true
+		case "rates", "burst":
+			sweepOption = true
+		}
+	})
+	if measureMode && sweepOption {
+		return fmt.Errorf("--measure-pacing cannot be combined with --rates or --burst")
 	}
 	host, portText, err := net.SplitHostPort(*address)
 	port, portErr := strconv.Atoi(portText)
@@ -57,13 +70,32 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 		return fmt.Errorf("calibration requires --address=HOST:PORT, --topic=airgap-calibration[-NAME], --brokers, valid time and burst limits, and no positional arguments")
 	}
 	var candidates []int
-	for _, s := range strings.Split(*rates, ",") {
-		rate, err := strconv.Atoi(s)
-		if err != nil || rate < 1000 || rate > 200000 || len(candidates) >= 10 ||
-			(len(candidates) > 0 && rate <= candidates[len(candidates)-1]) {
-			return fmt.Errorf("--rates must contain up to ten strictly increasing values in 1000..200000")
+	var fixedPacing [3]int
+	if measureMode {
+		parts := strings.Split(*measurePacing, ",")
+		if len(parts) != len(fixedPacing) {
+			return fmt.Errorf("--measure-pacing requires DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST")
 		}
-		candidates = append(candidates, rate)
+		for i, part := range parts {
+			fixedPacing[i], err = strconv.Atoi(part)
+			if err != nil {
+				return fmt.Errorf("invalid --measure-pacing value %q", part)
+			}
+		}
+		if fixedPacing[0] < 1 || fixedPacing[0] > 200000 ||
+			fixedPacing[1] < 1 || fixedPacing[1] > 200000*calibrationFrameSize ||
+			fixedPacing[2] < 1 || fixedPacing[2] > 256 {
+			return fmt.Errorf("--measure-pacing requires datagrams/s in 1..200000, bytes/s in 1..280000000 and burst in 1..256")
+		}
+	} else {
+		for _, s := range strings.Split(*rates, ",") {
+			rate, err := strconv.Atoi(s)
+			if err != nil || rate < 1000 || rate > 200000 || len(candidates) >= 10 ||
+				(len(candidates) > 0 && rate <= candidates[len(candidates)-1]) {
+				return fmt.Errorf("--rates must contain up to ten strictly increasing values in 1000..200000")
+			}
+			candidates = append(candidates, rate)
+		}
 	}
 	if (*cert == "") != (*key == "") || (*password != "" && *key == "") || (*cert != "" && *ca == "") {
 		return fmt.Errorf("Kafka client TLS requires --kafka-ca-file and a certificate/key pair")
@@ -115,7 +147,7 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 		return err
 	}
 	defer conn.Close()
-	probe := calibrationTrial{topic: *topic, rate: 1000, burst: 1, duration: time.Second, drain: *drain, partitions: partitions, limit: len(partitions)}
+	probe := calibrationTrial{topic: *topic, rate: 1000, bytesPerSecond: 1000 * calibrationFrameSize, burst: 1, duration: time.Second, drain: *drain, partitions: partitions, limit: len(partitions)}
 	sent, received, _, _, err := probe.run(ctx, conn, client, opts)
 	if err != nil {
 		return fmt.Errorf("routing probe: %w", err)
@@ -123,8 +155,8 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 	if sent != len(partitions) || sent != received {
 		return fmt.Errorf("routing probe verified %d/%d partitions; check downstream UDP readiness and topic routing", received, len(partitions))
 	}
-	trial := func(rate int) (bool, int, error) {
-		c := calibrationTrial{topic: *topic, rate: rate, burst: *burst, duration: *duration, drain: *drain, partitions: partitions}
+	trial := func(rate, bytesPerSecond, trialBurst int) (int, int, int, error) {
+		c := calibrationTrial{topic: *topic, rate: rate, bytesPerSecond: bytesPerSecond, burst: trialBurst, duration: *duration, drain: *drain, partitions: partitions}
 		sent, received, datagrams, elapsed, err := c.run(ctx, conn, client, opts)
 		achieved := 0
 		if elapsed > 0 {
@@ -132,15 +164,26 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 		}
 		fmt.Fprintf(diagnostics, "calibration: cap=%d datagrams/s measured=%d datagrams/s sent=%d verified=%d\n",
 			rate, achieved, sent, received)
-		return sent > 0 && sent == received, achieved, err
+		return sent, received, achieved, err
 	}
-	var recommended int
-	for _, rate := range candidates {
-		passed, achieved, err := trial(rate)
+	if measureMode {
+		sent, received, achieved, err := trial(fixedPacing[0], fixedPacing[1], fixedPacing[2])
 		if err != nil {
 			return err
 		}
-		if !passed {
+		if sent == 0 || sent != received {
+			fmt.Fprintf(diagnostics, "calibration: fixed-pacing trial verified %d/%d records\n", received, sent)
+		}
+		_, err = fmt.Fprintf(out, "measuredDatagramsPerSecond=%d\nsentRecords=%d\nverifiedRecords=%d\n", achieved, sent, received)
+		return err
+	}
+	var recommended int
+	for _, rate := range candidates {
+		sent, received, achieved, err := trial(rate, rate*calibrationFrameSize, *burst)
+		if err != nil {
+			return err
+		}
+		if sent == 0 || sent != received {
 			break
 		}
 		if achieved > rate {
@@ -151,11 +194,11 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 	if recommended == 0 {
 		return fmt.Errorf("no loss-free calibration trial; verify topic routing and try lower rates")
 	}
-	passed, _, err := trial(recommended)
+	sent, received, _, err = trial(recommended, recommended*calibrationFrameSize, *burst)
 	if err != nil {
 		return err
 	}
-	if !passed {
+	if sent == 0 || sent != received {
 		return fmt.Errorf("confirmation at %d datagrams/s lost records; no settings recommended", recommended)
 	}
 	_, err = fmt.Fprintf(out, "udpPacingDatagramsPerSecond=%d\nudpPacingBytesPerSecond=%d\nudpPacingBurstDatagrams=%d\n",
@@ -164,11 +207,11 @@ func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer
 }
 
 type calibrationTrial struct {
-	topic           string
-	rate, burst     int
-	duration, drain time.Duration
-	partitions      []int32
-	limit           int
+	topic                       string
+	rate, bytesPerSecond, burst int
+	duration, drain             time.Duration
+	partitions                  []int32
+	limit                       int
 }
 
 func (c calibrationTrial) run(ctx context.Context, conn *udp.UDPConn, client *kgo.Client, options []kgo.Opt) (sent, received, datagrams int, elapsed time.Duration, err error) {
@@ -260,7 +303,7 @@ func (c calibrationTrial) run(ctx context.Context, conn *udp.UDPConn, client *kg
 		}
 	}()
 
-	if err := conn.ConfigurePacing(readCtx, c.rate, c.rate*calibrationFrameSize, c.burst); err != nil {
+	if err := conn.ConfigurePacing(readCtx, c.rate, c.bytesPerSecond, c.burst); err != nil {
 		return 0, 0, 0, 0, err
 	}
 	var payload = payloadTemplate

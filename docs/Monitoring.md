@@ -111,7 +111,7 @@ returning; protocol assembly and the Kafka writer copy retained payloads.
 across batches. On Linux each batch holds at most
 `min(64, channelBufferSize)` datagrams (one on other platforms). Short batches
 do not reduce the datagram budget. In-flight reader and worker batches are
-additional, bounded by `numReceivers` each. The reusable-storage cache is also
+additional, bounded by one reader batch and `numWorkers`, respectively. The reusable-storage cache is also
 bounded; oversized storage is shrunk before enqueueing a smaller batch. No
 unbounded queue is used to conceal overload.
 
@@ -128,12 +128,27 @@ UDP statistics additionally include:
 - `udp_queue_batches_high_water`: largest queue occupancy sampled immediately
   after a reader enqueues a batch. This is a lower bound on peak occupancy,
   measured in batches, not datagrams.
+- `memory_pressure_active`: whether UDP data shedding is active.
+- `memory_pressure_dropped_datagrams_total`: datagrams discarded from the UDP
+  receive path due to memory pressure.
+- `memory_pressure_dropped_events_total`: events rejected while waiting for
+  Kafka admission due to memory pressure. This is a different stage from the
+  datagram count.
+
+The downstream memory monitor warns above 80% and logs ERROR plus a
+best-effort internal-topic STATUS above 90%. Above 95% it also purges queued
+UDP data and sheds incoming data until usage falls below 90%. Key-exchange,
+STATUS and ERROR packets remain eligible for processing. If no finite cgroup
+or explicit memory limit exists, monitoring warns and cannot protect the
+process. See [downstream memory pressure](../README.md#downstream-memory-pressure)
+for limitations and configuration.
 
 Buffers absorb short bursts, not a sustained CPU deficit or a blocked Kafka
 pipeline. Monitor CPU run queues and scheduling delays together with socket drops
-and Kafka throughput. `SO_REUSEPORT` normally distributes unicast by flow, so a
-single fixed source/destination pair may concentrate on one socket regardless of
-`numReceivers`. Validate cold starts after idle periods as well as steady traffic.
+and Kafka throughput. Downstream uses one ordinary socket and `numWorkers`
+processing workers. The queue budget is independent of the worker count;
+increase it only when measurements show it helps absorb bursts within the
+available memory. Validate cold starts after idle periods as well as steady traffic.
 Where downstream shares CPUs with dedup or other services, consider relative
 CPU weights in the relevant systemd slices, or additional/reserved CPU capacity.
 No scheduler priority or GC setting is changed automatically.
@@ -314,7 +329,7 @@ Here are common scenarios and what they mean:
 
 ❌ **Application bottleneck** - downstream can't read from socket fast enough
 
-- **Fix:** Increase `numReceivers`, tune `SO_RCVBUF`, or reduce upstream EPS
+- **Fix:** Tune `numWorkers` and `SO_RCVBUF`, or reduce upstream EPS
 
 #### Scenario 3: SO_RXQ_OVFL = 0, Gaps Detected
 

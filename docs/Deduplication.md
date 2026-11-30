@@ -215,7 +215,17 @@ Deduplication is performed by a Java Kafka Streams application, and is reading t
 
 ![air-gap deduplication](img/air-gap%20deduplication.png)
 
-Each deduplication instance handles one or more partitions of the received topic. For best performance, start at least as many deduplication instances as there are partitions in the received topic, but a few extra is recommended. If you use fewer instances than partitions the deduplication will still function - the running instances will share the load so some might get more than one partition to handle. The instances are started for a specific topic, but are assigned one or more partitions from Kafka when they register. When an event is delivered to the deduplication it checks its internal state. The state consists of `nextExpectedId` and zero or more gaps (first missing id, last missing id).
+Each deduplication instance handles one or more partitions of the received topic. Instances in the same Kafka Streams application share the topic's partitions, so the instance count does not need to match the partition count. Each instance is assigned partitions when it joins the group. When an event is delivered to the deduplication it checks its internal state. The state consists of `nextExpectedId` and zero or more gaps (first missing id, last missing id).
+
+> **Sizing note:** start with **two instances per site** for process-level
+> redundancy and operational headroom. This is a starting point, not a
+> partition-count formula: the instances share the partitions, and either can
+> take over work if the other stops. Add instances when sustained consumer lag
+> on the raw topic shows the current set cannot keep up, and size each instance
+> for its assigned state and workload. For deployments with many source
+> systems, see the
+> [source separation design proposal](Source-Separation.md), which also
+> addresses partition multiplication from `partitionStartValue`.
 
 - If the next id equals nextExpectedId, this is the expected event. Increase nextExpectedId and return 'Ok to deliver''
 - If the next id is less than nextExpectedId, it may be a duplicate or a previously missing event. Check the gap list. If the next id is within any gap, update the gap list and return 'Ok to deliver'. If the next id is not in the gap list, it's already delivered. Return 'Do not deliver'.
@@ -662,7 +672,7 @@ This will keep the deduplication app running in the background and restart it on
 
 ## Running Multiple Deduplication Service Instances
 
-To efficiently run several deduplication service instances (e.g., to match the number of Kafka partitions), use a systemd template service and per-instance environment files.
+For process-level redundancy, run two instances in the same Kafka Streams application (`APPLICATION_ID`). They share the topic partitions; this does not mean running one instance per partition. Use a systemd template service and a separate environment file for each instance. Add more instances if sustained raw-topic consumer lag shows that the current set cannot keep up.
 
 ### 1. Create a systemd template service file
 
@@ -694,9 +704,7 @@ WantedBy=multi-user.target
 
 ### 2. Create environment files for each instance
 
-Example: `/path/to/air-gap/dedup-1.env`, `/path/to/air-gap/dedup-2.env`, ...
-
-Each file should set a unique `STATE_DIR_CONFIG` and any other per-instance settings.
+Create `/path/to/air-gap/dedup-1.env` and `/path/to/air-gap/dedup-2.env` for the initial pair. Both files should use the same `APPLICATION_ID`; each should set a unique `STATE_DIR_CONFIG` and, if configured, a unique `INSTANCE_ID`. Use a new unique instance number and state directory for each additional instance.
 
 ### 3. Start and enable multiple instances
 
@@ -704,10 +712,8 @@ Each file should set a unique `STATE_DIR_CONFIG` and any other per-instance sett
 sudo systemctl daemon-reload
 sudo systemctl start air-gap-dedup@1
 sudo systemctl start air-gap-dedup@2
-# ... up to as many as you want
 sudo systemctl enable air-gap-dedup@1
 sudo systemctl enable air-gap-dedup@2
-# ...
 ```
 
 Check status/logs for each instance with:
@@ -717,7 +723,17 @@ sudo systemctl status air-gap-dedup@1
 journalctl -u air-gap-dedup@2 -f
 ```
 
-This approach is scalable and easy to automate for any number of deduplication service instances.
+To add capacity, create another environment file (for example,
+`dedup-3.env`) with a unique state directory, then start and enable that
+instance:
+
+```sh
+sudo systemctl start air-gap-dedup@3
+sudo systemctl enable air-gap-dedup@3
+```
+
+Continue the same way for further instances. Monitor raw-topic consumer lag
+after each change and add instances only while more capacity is needed.
 
 ### Setting Java Heap Size
 

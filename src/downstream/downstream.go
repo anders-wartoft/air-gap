@@ -3,6 +3,7 @@ package downstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"sitia.nu/airgap/src/internal/memory"
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
@@ -108,7 +110,7 @@ func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			logStatistics(stopChan)
+			logStatistics(stopChan, transportReceiver)
 		}()
 	}
 
@@ -121,7 +123,7 @@ func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}
 	// Setup transport receiver
 	transportReceiver.Setup(
 		config.mtu,
-		config.numReceivers,
+		config.udpWorkers(),
 		config.channelBufferSize,
 		config.readBufferMultiplier,
 		config.enableRxqOvfl,
@@ -134,7 +136,6 @@ func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}
 			handleUdpMessage,
 			config.mtu,
 			stopChan,
-			config.numReceivers,
 		)
 	}
 	if config.transport == "tcp" {
@@ -245,10 +246,15 @@ func handleUdpMessage(msg []byte) {
 			Logger.Debugf(msgAttrs.With(logging.Int("airgap.message.size", 0)),
 				"Writing empty payload for messageID=%s to topic=%s partition=%d, messageType=%d", messageID, topic, partition, messageType)
 		}
-		kafkaWriter.Write(messageID, topic, int32(partition), payload)
 		atomic.AddInt64(&receivedEvents, 1)
-		atomic.AddInt64(&sentEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
+		if err := kafkaWriter.Write(messageID, topic, int32(partition), payload); err != nil {
+			if !errors.Is(err, kafka.ErrMemoryPressure) {
+				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
+			}
+			return
+		}
+		atomic.AddInt64(&sentEvents, 1)
 		atomic.AddInt64(&totalSent, 1)
 
 	case protocol.IsMessageType(messageType, protocol.TYPE_MESSAGE):
@@ -280,10 +286,15 @@ func handleUdpMessage(msg []byte) {
 			Logger.Debugf(msgAttrs.With(logging.Int("airgap.message.size", 0)),
 				"Writing empty decrypted payload for messageID=%s to topic=%s partition=%d", messageID, topic, partition)
 		}
-		kafkaWriter.Write(messageID, topic, int32(partition), decrypted)
 		atomic.AddInt64(&receivedEvents, 1)
-		atomic.AddInt64(&sentEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
+		if err := kafkaWriter.Write(messageID, topic, int32(partition), decrypted); err != nil {
+			if !errors.Is(err, kafka.ErrMemoryPressure) {
+				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
+			}
+			return
+		}
+		atomic.AddInt64(&sentEvents, 1)
 		atomic.AddInt64(&totalSent, 1)
 
 	case protocol.IsMessageType(messageType, protocol.TYPE_KEY_EXCHANGE):
@@ -314,7 +325,7 @@ func handleUdpMessage(msg []byte) {
 }
 
 // logStatistics logs periodic stats about received/sent messages
-func logStatistics(stopChan <-chan struct{}) {
+func logStatistics(stopChan <-chan struct{}, receiver TransportReceiver) {
 	interval := time.Duration(config.logStatistics) * time.Second
 	Logger.Infof(logging.Event(logging.EventStatsReport,
 		logging.Int("airgap.stats.interval.seconds", int64(config.logStatistics)),
@@ -344,18 +355,20 @@ func logStatistics(stopChan <-chan struct{}) {
 			}
 
 			stats := map[string]any{
-				"id":               config.id,
-				"time":             time.Now().Unix(),
-				"time_start":       timeStart,
-				"interval":         config.logStatistics,
-				"received":         recv,
-				"sent":             sent,
-				"eps":              recv / int64(config.logStatistics),
-				"total_received":   atomic.LoadInt64(&totalReceived),
-				"total_sent":       atomic.LoadInt64(&totalSent),
-				"transport_status": transportStatus,
-				"kafka_status":     kafkaStatus,
-				"cache_entries":    cache.GetCacheSize(),
+				"id":                                   config.id,
+				"time":                                 time.Now().Unix(),
+				"time_start":                           timeStart,
+				"interval":                             config.logStatistics,
+				"received":                             recv,
+				"sent":                                 sent,
+				"eps":                                  recv / int64(config.logStatistics),
+				"total_received":                       atomic.LoadInt64(&totalReceived),
+				"total_sent":                           atomic.LoadInt64(&totalSent),
+				"transport_status":                     transportStatus,
+				"kafka_status":                         kafkaStatus,
+				"cache_entries":                        cache.GetCacheSize(),
+				"memory_pressure_active":               kafka.MemoryPressureActive(),
+				"memory_pressure_dropped_events_total": kafka.MemoryPressureDrops(),
 			}
 
 			// Only include SO_RXQ_OVFL stats if enabled
@@ -367,6 +380,9 @@ func logStatistics(stopChan <-chan struct{}) {
 				stats["udp_read_batches_total"] = udp.ReadBatchesTotal.Load()
 				stats["udp_read_datagrams_total"] = udp.ReadDatagramsTotal.Load()
 				stats["udp_queue_batches_high_water"] = udp.QueueBatchesHighWater.Load()
+				if shedder, ok := receiver.(memoryShedder); ok {
+					stats["memory_pressure_dropped_datagrams_total"] = shedder.MemoryDrops()
+				}
 			}
 
 			if Logger.CanLog(logging.INFO) {
@@ -505,6 +521,25 @@ func Main(build string) {
 	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(hup)
 	defer signal.Stop(sigterm)
+
+	monitorCtx, stopMonitor := context.WithCancel(context.Background())
+	monitorDone := make(chan struct{})
+	var shedder memoryShedder
+	if udpReceiver, ok := receiver.(*UDPAdapter); ok {
+		shedder = udpReceiver
+	}
+	monitor := &memoryMonitor{sampler: memory.NewSampler(config.memoryLimitBytes, false), receiver: shedder, config: config}
+	go func() {
+		defer close(monitorDone)
+		monitor.run(monitorCtx)
+	}()
+	defer func() {
+		stopMonitor()
+		<-monitorDone
+		if monitor.shedding {
+			kafka.SetMemoryPressure(false)
+		}
+	}()
 
 	switch config.target {
 	case "cmd":

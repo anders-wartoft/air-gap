@@ -461,6 +461,7 @@ services:
       - ../../certs:/airgap/certs:ro,z
     environment:
       AIRGAP_CONFIG: ${DOWNSTREAM_CONFIG:-/airgap/config/downstream-docker.properties}
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
       AIRGAP_DOWNSTREAM_NIC: ${DOWNSTREAM_NIC:-eth0}
       AIRGAP_DOWNSTREAM_BOOTSTRAP_SERVERS: ${DOWNSTREAM_BOOTSTRAP:-kafka-downstream:9092,kafka-downstream-2:8092}
       AIRGAP_DOWNSTREAM_LOG_FORMAT: ${DOWNSTREAM_LOG_FORMAT:-}

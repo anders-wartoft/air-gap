@@ -213,14 +213,15 @@ package main
 
 import (
     "bytes"
+    "context"
     "encoding/binary"
     "encoding/json"
     "fmt"
     "io"
     "os"
 
-    "github.com/IBM/sarama"
     "github.com/RoaringBitmap/roaring"
+    "github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
@@ -232,9 +233,7 @@ func main() {
 
 func run() error {
     if os.Args[1] == "produce" {
-        config := sarama.NewConfig()
-        config.Producer.Return.Successes = true
-        producer, err := sarama.NewSyncProducer([]string{"kafka:9092"}, config)
+        producer, err := kgo.NewClient(kgo.SeedBrokers("kafka:9092"))
         if err != nil { return err }
         defer producer.Close()
         missing := roaring.New()
@@ -245,11 +244,11 @@ func run() error {
             if err := binary.Write(&value, binary.BigEndian, w*5000000); err != nil { return err }
             if err := binary.Write(&value, binary.BigEndian, (w+1)*5000000-1); err != nil { return err }
             if _, err := missing.WriteTo(&value); err != nil { return err }
-            _, _, err := producer.SendMessage(&sarama.ProducerMessage{
-                Topic: "gaps", Partition: 0,
-                Key: sarama.StringEncoder(fmt.Sprintf("pressure:0:%d", w*5000000)),
-                Value: sarama.ByteEncoder(value.Bytes()),
-            })
+            err := producer.ProduceSync(context.Background(), &kgo.Record{
+                Topic: "gaps",
+                Key: []byte(fmt.Sprintf("pressure:0:%d", w*5000000)),
+                Value: value.Bytes(),
+            }).FirstErr()
             if err != nil { return err }
         }
         return nil

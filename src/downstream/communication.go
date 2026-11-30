@@ -73,8 +73,13 @@ func sendMessage(messageType uint8, id string, topic string, message []byte) {
 
 	// Send the data to Kafka
 	if config.target == "kafka" {
-		// Send the result to Kafka
-		kafka.WriteToKafka(messageKey, topic, partition, toSend)
+		if kafka.MemoryPressureActive() {
+			if err := kafka.TryWriteToKafka(messageKey, topic, partition, toSend); err != nil {
+				Logger.Warnf(logging.Event(logging.EventKafkaProduce).Merge(logging.Err(err)), "Internal message not queued during memory pressure: %v", err)
+			}
+		} else if err := kafka.WriteToKafka(messageKey, topic, partition, toSend); err != nil {
+			Logger.Warnf(logging.Event(logging.EventKafkaProduce).Merge(logging.Err(err)), "Internal message not queued: %v", err)
+		}
 	} else {
 		// send to stdout
 		os.Stdout.Write(toSend)

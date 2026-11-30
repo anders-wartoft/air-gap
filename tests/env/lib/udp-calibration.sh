@@ -11,8 +11,18 @@ airgap_load_udp_calibration() {
     export AIRGAP_TEST_UDP_PACING="${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]}"
 }
 
+airgap_load_udp_workers() {
+    local setting
+    setting="$(cat "$1")" || return 1
+    if [[ ! "$setting" =~ ^numWorkers=([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > 128 )); then
+        echo "Invalid UDP worker recommendation in $1" >&2
+        return 1
+    fi
+    export AIRGAP_TEST_NUM_WORKERS="${BASH_REMATCH[1]}"
+}
+
 airgap_write_stress_downstream_config() {
-    local transport="$1" batch_size="$2"
+    local transport="$1" batch_size="$2" workers="${3:-10}"
     cat <<EOF
 id=TC52-DS
 nic=eth0
@@ -26,7 +36,7 @@ topicTranslations={"stress":"transfer"}
 internalTopic=airgap-internal
 clientId=tc52-downstream
 mtu=1500
-numReceivers=10
+numWorkers=$workers
 channelBufferSize=65536
 batchSize=$batch_size
 readBufferMultiplier=32

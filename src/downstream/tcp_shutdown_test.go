@@ -12,8 +12,8 @@ type readyTCPReceiver struct {
 }
 
 func (r *readyTCPReceiver) Listen(ip string, port, rcvBufSize int, callback func([]byte),
-	mtu uint16, stop <-chan struct{}, numReceivers int) {
-	r.TCPAdapter.Listen(ip, port, rcvBufSize, callback, mtu, stop, numReceivers)
+	mtu uint16, stop <-chan struct{}) {
+	r.TCPAdapter.Listen(ip, port, rcvBufSize, callback, mtu, stop)
 	close(r.ready)
 }
 

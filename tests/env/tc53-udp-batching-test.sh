@@ -13,11 +13,11 @@ TC53_IDLE="${TC53_IDLE:-1}"
 TC53_CYCLES="${TC53_CYCLES:-3}"
 TC53_PAYLOAD_SIZE="${TC53_PAYLOAD_SIZE:-600}"
 TC53_BATCH_SIZE="${TC53_BATCH_SIZE:-512}"
-TC53_RECEIVERS="${TC53_RECEIVERS:-10}"
+TC53_WORKERS="${AIRGAP_TEST_NUM_WORKERS:-${TC53_WORKERS:-10}}"
 TC53_MAX_SPARSE_LATENCY="${TC53_MAX_SPARSE_LATENCY:-2}"
 TC53_DRAIN_TIMEOUT="${TC53_DRAIN_TIMEOUT:-30}"
 for value in "$TC53_RATE" "$TC53_DURATION" "$TC53_IDLE" "$TC53_CYCLES" "$TC53_PAYLOAD_SIZE" \
-    "$TC53_BATCH_SIZE" "$TC53_RECEIVERS" "$TC53_MAX_SPARSE_LATENCY" "$TC53_DRAIN_TIMEOUT"; do
+    "$TC53_BATCH_SIZE" "$TC53_WORKERS" "$TC53_MAX_SPARSE_LATENCY" "$TC53_DRAIN_TIMEOUT"; do
     [[ "$value" =~ ^[0-9]+$ ]] || { echo "TC-53 requires integer settings" >&2; exit 2; }
 done
 TC53_RATE=$((10#$TC53_RATE))
@@ -26,7 +26,7 @@ TC53_IDLE=$((10#$TC53_IDLE))
 TC53_CYCLES=$((10#$TC53_CYCLES))
 TC53_PAYLOAD_SIZE=$((10#$TC53_PAYLOAD_SIZE))
 TC53_BATCH_SIZE=$((10#$TC53_BATCH_SIZE))
-TC53_RECEIVERS=$((10#$TC53_RECEIVERS))
+TC53_WORKERS=$((10#$TC53_WORKERS))
 TC53_MAX_SPARSE_LATENCY=$((10#$TC53_MAX_SPARSE_LATENCY))
 TC53_DRAIN_TIMEOUT=$((10#$TC53_DRAIN_TIMEOUT))
 (( TC53_RATE >= 1 && TC53_RATE <= 200000 )) || { echo "TC-53 rate must be 1..200000" >&2; exit 2; }
@@ -40,8 +40,8 @@ TC53_DRAIN_TIMEOUT=$((10#$TC53_DRAIN_TIMEOUT))
 (( TC53_BATCH_SIZE >= 1 && TC53_BATCH_SIZE <= 512 )) || {
     echo "TC-53 batch size must be 1..512" >&2; exit 2;
 }
-(( TC53_RECEIVERS >= 1 && TC53_RECEIVERS <= 65535 )) || {
-    echo "TC-53 receivers must be 1..65535" >&2; exit 2;
+(( TC53_WORKERS >= 1 && TC53_WORKERS <= 65535 )) || {
+    echo "TC-53 workers must be 1..65535" >&2; exit 2;
 }
 (( TC53_MAX_SPARSE_LATENCY >= 1 && TC53_MAX_SPARSE_LATENCY <= 60 &&
    TC53_DRAIN_TIMEOUT >= 1 && TC53_DRAIN_TIMEOUT <= 300 )) || {
@@ -51,7 +51,7 @@ TC53_EXPECTED=$((TC53_RATE * TC53_DURATION * TC53_CYCLES + TC53_CYCLES))
 (( TC53_EXPECTED <= 50000000 )) || {
     echo "TC-53 workload exceeds 50,000,000 bounded records" >&2; exit 2;
 }
-export TC53_RATE TC53_DURATION TC53_IDLE TC53_CYCLES TC53_PAYLOAD_SIZE TC53_BATCH_SIZE TC53_RECEIVERS
+export TC53_RATE TC53_DURATION TC53_IDLE TC53_CYCLES TC53_PAYLOAD_SIZE TC53_BATCH_SIZE TC53_WORKERS
 export TC53_MAX_SPARSE_LATENCY TC53_DRAIN_TIMEOUT TC53_EXPECTED COMPOSE_PROGRESS=plain
 
 airgap_init_test 53
@@ -164,7 +164,7 @@ topicTranslations={"stress":"transfer"}
 internalTopic=airgap-internal
 clientId=tc53-downstream
 mtu=1500
-numReceivers=$TC53_RECEIVERS
+numWorkers=$TC53_WORKERS
 channelBufferSize=65536
 batchSize=$TC53_BATCH_SIZE
 readBufferMultiplier=32
@@ -174,9 +174,9 @@ logLevel=INFO
 logStatistics=1
 EOF
 cp "$WORK/downstream.properties" "$RESULTS/"
-printf 'rate=%s/s burst=%ss idle=%ss cycles=%s payload=%s bytes batchSize=%s receivers=%s expected=%s\n' \
+printf 'rate=%s/s burst=%ss idle=%ss cycles=%s payload=%s bytes batchSize=%s workers=%s expected=%s\n' \
     "$TC53_RATE" "$TC53_DURATION" "$TC53_IDLE" "$TC53_CYCLES" "$TC53_PAYLOAD_SIZE" \
-    "$TC53_BATCH_SIZE" "$TC53_RECEIVERS" "$TC53_EXPECTED" | tee "$RESULTS/workload.txt"
+    "$TC53_BATCH_SIZE" "$TC53_WORKERS" "$TC53_EXPECTED" | tee "$RESULTS/workload.txt"
 
 STARTED=1
 compose up -d --wait target-kafka
@@ -193,7 +193,7 @@ socket_ready_re='UDP socket [0-9]+: SO_RCVBUF requested=[0-9]+ effective=[0-9]+,
 while (( SECONDS < deadline )); do
     compose logs --no-color downstream >"$RESULTS/downstream-ready.log" 2>&1 || true
     ready_count="$(grep -Ec "$socket_ready_re" "$RESULTS/downstream-ready.log" || true)"
-    if [[ "$ready_count" == "$TC53_RECEIVERS" ]]; then
+    if [[ "$ready_count" == 1 ]]; then
         break
     fi
     if [[ "$(docker inspect -f '{{.State.Running}}' "$DOWNSTREAM_CID" 2>/dev/null || true)" != true ]]; then
@@ -208,11 +208,11 @@ grep -Eq "$socket_ready_re" "$RESULTS/downstream-ready.log" || {
     exit 1
 }
 bound_sockets="$(grep -Ec "$socket_ready_re" "$RESULTS/downstream-ready.log" || true)"
-if [[ "$bound_sockets" == "$TC53_RECEIVERS" ]]; then
-    report_check "Bound downstream UDP sockets" "exactly $TC53_RECEIVERS with receive batching configured" \
+if [[ "$bound_sockets" == 1 ]]; then
+    report_check "Bound downstream UDP sockets" "exactly 1 with receive batching configured" \
         "$bound_sockets sockets reported ready" 0
 else
-    report_check "Bound downstream UDP sockets" "exactly $TC53_RECEIVERS with receive batching configured" \
+    report_check "Bound downstream UDP sockets" "exactly 1 with receive batching configured" \
         "$bound_sockets sockets reported ready" 1 || rc=1
 fi
 snapshot_udp_snmp "$BEFORE_SNMP"

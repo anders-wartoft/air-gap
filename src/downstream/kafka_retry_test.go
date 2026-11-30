@@ -228,6 +228,7 @@ func TestProducerCompressionConfiguration(t *testing.T) {
 	if got := defaultConfiguration().producerCompression; got != "none" {
 		t.Fatalf("default producerCompression=%q", got)
 	}
+
 	for _, value := range []string{"", "snappy2", "producer"} {
 		if _, err := parseProducerCompression(value); err == nil {
 			t.Errorf("accepted invalid producerCompression %q", value)
@@ -258,5 +259,42 @@ func TestProducerCompressionConfiguration(t *testing.T) {
 	config = parseCommandLineOverrides([]string{"--producerCompression=none"}, config)
 	if config.producerCompression != "none" {
 		t.Fatalf("CLI codec=%q", config.producerCompression)
+	}
+}
+
+func TestUDPReceiverConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "downstream.properties")
+	if err := os.WriteFile(path, []byte("numReceivers=0\nnumWorkers=3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := readConfigurationFile(path, defaultConfiguration(), true)
+	if err != nil || config.numReceivers != 0 || config.numWorkers != 3 {
+		t.Fatalf("properties: receivers=%d workers=%d err=%v", config.numReceivers, config.numWorkers, err)
+	}
+	for _, invalid := range []string{"numReceivers=-1", "numWorkers=0", "numWorkers=-1", "numWorkers=bad"} {
+		if err := os.WriteFile(path, []byte(invalid+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readConfigurationFile(path, defaultConfiguration(), true); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+	t.Setenv("AIRGAP_DOWNSTREAM_NUM_RECEIVERS", "2")
+	t.Setenv("AIRGAP_DOWNSTREAM_NUM_WORKERS", "5")
+	config = overrideConfiguration(config)
+	if config.numReceivers != 2 || config.numWorkers != 5 {
+		t.Fatalf("environment: receivers=%d workers=%d", config.numReceivers, config.numWorkers)
+	}
+	config = parseCommandLineOverrides([]string{"--numReceivers=0", "--numWorkers=7"}, config)
+	if config.numReceivers != 0 || config.numWorkers != 7 {
+		t.Fatalf("CLI: receivers=%d workers=%d", config.numReceivers, config.numWorkers)
+	}
+	for _, tt := range []struct{ legacy, explicit, want int }{
+		{10, 0, 10}, {0, 0, 1}, {10, 4, 4},
+	} {
+		config.numReceivers, config.numWorkers = tt.legacy, tt.explicit
+		if got := config.udpWorkers(); got != tt.want {
+			t.Errorf("legacy=%d explicit=%d: got %d workers, want %d", tt.legacy, tt.explicit, got, tt.want)
+		}
 	}
 }

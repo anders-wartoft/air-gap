@@ -3,6 +3,8 @@ package downstream
 import (
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -26,15 +28,20 @@ func TestProductionWarningsLifecycle(t *testing.T) {
 		})
 	}
 	t.Run("file logging", func(t *testing.T) {
-		productiontest.Lifecycle(t, "TestProductionWarningsProcessHelper",
-			"id=test\nnic=lo0\ntarget=null\ntargetIP=127.0.0.1\ntargetPort=0\nmtu=1500\nlogLevel=ERROR\n", syscall.SIGTERM, true)
+		output := productiontest.Lifecycle(t, "TestProductionWarningsProcessHelper",
+			"id=test\nnic=lo0\ntarget=null\ntargetIP=127.0.0.1\ntargetPort=0\nmtu=1500\nlogLevel=ERROR\nnumReceivers=3\n", syscall.SIGTERM, true)
+		for _, phase := range []string{"startup", "shutdown"} {
+			if !strings.Contains(output, "[PRODUCTION-CONFIG] phase="+phase+" setting=numReceivers value=3") {
+				t.Errorf("missing deprecated setting warning at %s: %s", phase, output)
+			}
+		}
 	})
 }
 
 func TestProductionWarningsCleanupClosesIdleTCPConnections(t *testing.T) {
 	receiver := &TCPAdapter{maxConnections: 10}
 	stop := make(chan struct{})
-	receiver.Listen("127.0.0.1", 0, 0, func([]byte) {}, 1500, stop, 1)
+	receiver.Listen("127.0.0.1", 0, 0, func([]byte) {}, 1500, stop)
 	defer receiver.Close()
 	conn, err := net.Dial("tcp", receiver.listener.Addr().String())
 	if err != nil {
@@ -133,4 +140,42 @@ func TestProductionWarningsAtEndOfCheckConfiguration(t *testing.T) {
 	c := productionWarningFixture()
 	c.channelBufferSize = 16383
 	productiontest.CheckStartup(t, func() { checkConfiguration(c) }, map[string]string{"channelBufferSize": "16383"})
+}
+
+func TestDeprecatedReceiverWarning(t *testing.T) {
+	tests := []struct {
+		name        string
+		properties  string
+		environment string
+		args        []string
+		want        map[string]string
+	}{
+		{"default", "", "", nil, nil},
+		{"properties", "numReceivers=0\n", "", nil, map[string]string{"numReceivers": "0"}},
+		{"environment", "", "2", nil, map[string]string{"numReceivers": "2"}},
+		{"command line", "", "", []string{"--numReceivers=3"}, map[string]string{"numReceivers": "3"}},
+		{"overridden", "numReceivers=4\nnumWorkers=8\n", "5", []string{"--numReceivers=6", "--numWorkers=10"}, map[string]string{"numReceivers": "6"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "downstream.properties")
+			if err := os.WriteFile(path, []byte(tt.properties), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AIRGAP_DOWNSTREAM_NUM_RECEIVERS", tt.environment)
+			t.Setenv("AIRGAP_DOWNSTREAM_NUM_WORKERS", "")
+			c, err := readConfigurationFile(path, productionWarningFixture(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c = parseCommandLineOverrides(tt.args, overrideConfiguration(c))
+			productiontest.Check(t, &c, tt.want)
+			if len(tt.want) != 0 {
+				output := productiontest.Capture(t, "ERROR", func() { c.WarnProductionConfiguration("startup") })
+				if !strings.Contains(output, "Deprecated: replace numReceivers") || !strings.Contains(output, "--numWorkers") {
+					t.Fatalf("warning does not explain the replacement: %s", output)
+				}
+			}
+		})
+	}
 }

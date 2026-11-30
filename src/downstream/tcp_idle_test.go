@@ -82,7 +82,7 @@ func idleTestConnection(t *testing.T, mode string) (net.Conn, <-chan []byte) {
 		clientConfig = manager.Config()
 	}
 	received := make(chan []byte, 2)
-	receiver.Listen("127.0.0.1", 0, 0, func(msg []byte) { received <- msg }, 1500, make(chan struct{}), 1)
+	receiver.Listen("127.0.0.1", 0, 0, func(msg []byte) { received <- msg }, 1500, make(chan struct{}))
 	t.Cleanup(func() { receiver.Close() })
 	var conn net.Conn
 	var err error

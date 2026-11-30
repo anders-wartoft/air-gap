@@ -68,7 +68,7 @@ func TestTransportThroughput(t *testing.T) {
 				if received == count {
 					close(done)
 				}
-			}, 1500, make(chan struct{}), 1)
+			}, 1500, make(chan struct{}))
 			defer receiver.Close()
 			sender, err := upstream.NewTCPAdapter(receiver.listener.Addr().String(), clientTLS)
 			if err != nil {

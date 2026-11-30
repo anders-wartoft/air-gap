@@ -31,6 +31,7 @@ class BatchRunnerTests(unittest.TestCase):
             'printf "preflight\\n" >> pacing-calls\n'
             'printf "%s\\n" udpPacingDatagramsPerSecond=10000 udpPacingBytesPerSecond=14000000 '
             'udpPacingBurstDatagrams=32 > "$1/pacing.properties"\n'
+            'printf "numWorkers=4\\n" > "$1/worker-recommendation.properties"\n'
         )
         for number in (1, 2, 3):
             (self.runner / f"testcases/{number:02}.env").write_text("TC_RUNNER=stub\n")
@@ -43,6 +44,7 @@ class BatchRunnerTests(unittest.TestCase):
         stub.write_text(
             '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> calls\n'
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_UDP_PACING:-}" >> pacing-calls\n'
+            'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_NUM_WORKERS:-}" >> worker-calls\n'
             'printf "\\033[31mcase <failure> & output\\001\\033[0m\\n"\n'
             'if [[ "$1" == 2 ]]; then exit 7; fi\n'
         )
@@ -138,10 +140,18 @@ class BatchRunnerTests(unittest.TestCase):
         ])
         self.assertIn("udpPacingBurstDatagrams=32",
                       (self.root / "logs/udp-calibration/pacing.properties").read_text())
+        self.assertEqual((self.runner / "worker-calls").read_text().splitlines(), [
+            "1=4", "3=4", "2=4",
+        ])
+        self.assertIn("4 workers", (self.root / "logs/overview.log").read_text())
 
     def test_failed_or_invalid_preflight_starts_no_cases(self):
         script = self.runner / "calibrate-test-udp.sh"
-        for command in ("exit 7", 'echo malformed > "$1/pacing.properties"'):
+        for command in (
+            "exit 7", 'echo malformed > "$1/pacing.properties"',
+            'printf "%s\\n" udpPacingDatagramsPerSecond=10000 udpPacingBytesPerSecond=14000000 '
+            'udpPacingBurstDatagrams=32 > "$1/pacing.properties"; echo numWorkers=0 > "$1/worker-recommendation.properties"',
+        ):
             with self.subTest(command=command):
                 script.write_text(command + "\n")
                 completed = self.run_batch("--log-dir", "logs", "1")

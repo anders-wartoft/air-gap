@@ -49,10 +49,9 @@ case "$command" in
                 echo "STATISTICS: {\"total_received\":$count,\"total_sent\":$count}"
             fi
         elif [[ "$service" == downstream ]]; then
-            echo "UDP listener starting on 0.0.0.0:1234 with 2 workers (MTU=1500)"
-            echo "UDP socket 0: SO_RCVBUF requested=4194304 effective=8388608, batch=64, queue=65536 datagrams"
+            echo "UDP listener starting on 0.0.0.0:1234 with 1 socket and 10 workers (MTU=1500)"
             if [[ "${FAKE_UDP_READY:-}" != delayed || -f "$FAKE_STATE/partial-bind" ]]; then
-                echo "UDP socket 1: SO_RCVBUF requested=4194304 effective=8388608, batch=64, queue=65536 datagrams"
+                echo "UDP socket 0: SO_RCVBUF requested=4194304 effective=8388608, batch=64, queue=65536 datagrams"
             else
                 touch "$FAKE_STATE/partial-bind"
             fi

@@ -23,6 +23,7 @@ services:
       - ../../config/testcases:/airgap/config:ro,z
     environment:
       AIRGAP_CONFIG: /airgap/config/downstream-airgap-33-docker.properties
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     command: ["downstream"]
   upstream:
     build:

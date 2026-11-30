@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sys/unix"
 )
 
@@ -55,9 +56,16 @@ func startTestReceiver(t *testing.T, queueSize int, handler func([]byte)) (*UDPA
 }
 
 func startTestReceiverOn(t *testing.T, ip string, queueSize int, handler func([]byte)) (*UDPAdapterLinux, *net.UDPConn, <-chan struct{}) {
+	return startTestReceiverWithSettings(t, ip, queueSize, 1, handler)
+}
+
+func startTestReceiverWithSettings(t *testing.T, ip string, queueSize, workers int, handler func([]byte), filter ...func([]byte) bool) (*UDPAdapterLinux, *net.UDPConn, <-chan struct{}) {
 	t.Helper()
 	receiver := NewUDPAdapterLinux("")
-	receiver.Setup(1500, 1, queueSize, 1, false)
+	if len(filter) != 0 {
+		receiver.SetPressureFilter(filter[0])
+	}
+	receiver.Setup(1500, workers, queueSize, 1, false)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -76,11 +84,11 @@ func startTestReceiverOn(t *testing.T, ip string, queueSize int, handler func([]
 	var address *net.UDPAddr
 	deadline := time.Now().Add(5 * time.Second)
 	for address == nil && time.Now().Before(deadline) {
-		receiver.connsMu.Lock()
-		if len(receiver.conns) > 0 {
-			address = receiver.conns[0].LocalAddr().(*net.UDPAddr)
+		receiver.connMu.Lock()
+		if receiver.conn != nil {
+			address = receiver.conn.LocalAddr().(*net.UDPAddr)
 		}
-		receiver.connsMu.Unlock()
+		receiver.connMu.Unlock()
 		if address == nil {
 			time.Sleep(time.Millisecond)
 		}
@@ -94,6 +102,145 @@ func startTestReceiverOn(t *testing.T, ip string, queueSize int, handler func([]
 	}
 	t.Cleanup(func() { sender.Close() })
 	return receiver, sender, done
+}
+
+func TestUDPPlainSocketWithIndependentWorkers(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	receiver, sender, _ := startTestReceiverWithSettings(t, "127.0.0.1", 64, 2, func([]byte) {
+		entered <- struct{}{}
+		<-release
+	})
+	t.Cleanup(unblock)
+
+	receiver.connMu.Lock()
+	conn := receiver.conn
+	receiver.connMu.Unlock()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reuse int
+	var optionErr error
+	if err := raw.Control(func(fd uintptr) {
+		reuse, optionErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if optionErr != nil || reuse != 0 {
+		t.Fatalf("plain socket SO_REUSEPORT=%d, error=%v", reuse, optionErr)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := sender.Write([]byte("packet")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("independent worker did not handle packet")
+		}
+	}
+	unblock()
+}
+
+func TestMemoryPressureClearsQueueAndShedsUntilRecovery(t *testing.T) {
+	entered := make(chan string, 10)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	receiver, sender, _ := startTestReceiver(t, 8, func(packet []byte) {
+		entered <- string(packet)
+		<-release
+	})
+	t.Cleanup(unblock)
+	if _, err := sender.Write([]byte("in-flight")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	if _, err := sender.Write([]byte("queued")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(receiver.queue) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if dropped := receiver.SetMemoryPressure(true); dropped != 1 {
+		t.Fatalf("purged %d datagrams, want 1", dropped)
+	}
+	if _, err := sender.Write([]byte("shed")); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for receiver.MemoryDrops() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := receiver.MemoryDrops(); got != 2 {
+		t.Fatalf("memory drops=%d, want 2", got)
+	}
+	unblock()
+	receiver.SetMemoryPressure(false)
+	if _, err := sender.Write([]byte("recovered")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-entered:
+		if got != "recovered" {
+			t.Fatalf("delivered %q after shedding", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("receiver did not resume")
+	}
+}
+
+func TestMemoryPressurePreservesQueuedControl(t *testing.T) {
+	receiver := NewUDPAdapterLinux("")
+	receiver.SetPressureFilter(func(packet []byte) bool { return packet[0] == 'K' || packet[0] == 'S' })
+	receiver.queue = make(chan *packetBatch, 3)
+	receiver.queueSpace = semaphore.NewWeighted(3)
+	if !receiver.queueSpace.TryAcquire(3) {
+		t.Fatal("cannot reserve test queue")
+	}
+	receiver.queue <- &packetBatch{packets: [][]byte{[]byte("data"), []byte("Key"), []byte("Status")}, count: 3}
+	if dropped := receiver.SetMemoryPressure(true); dropped != 1 {
+		t.Fatalf("dropped %d packets, want 1", dropped)
+	}
+	batch := <-receiver.queue
+	if batch.count != 2 || string(batch.packets[0]) != "Key" || string(batch.packets[1]) != "Status" {
+		t.Fatalf("control packets not retained: %+v", batch)
+	}
+	receiver.queueSpace.Release(int64(batch.count))
+}
+
+func TestMemoryPressureContinuesReceivingControl(t *testing.T) {
+	received := make(chan string, 2)
+	receiver, sender, _ := startTestReceiverWithSettings(t, "127.0.0.1", 8, 1, func(packet []byte) {
+		received <- string(packet)
+	}, func(packet []byte) bool { return packet[0] == 'K' || packet[0] == 'S' })
+	receiver.SetMemoryPressure(true)
+	for _, packet := range []string{"data", "Key", "Status"} {
+		if _, err := sender.Write([]byte(packet)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"Key", "Status"} {
+		select {
+		case got := <-received:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing control packet %q", want)
+		}
+	}
+	if receiver.MemoryDrops() != 1 {
+		t.Fatalf("data drops=%d", receiver.MemoryDrops())
+	}
 }
 
 func TestUDPBatchIPv6(t *testing.T) {

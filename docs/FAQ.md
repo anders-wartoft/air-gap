@@ -56,16 +56,14 @@ echo "net.core.rmem_default=16777216" | sudo tee -a /etc/sysctl.conf
 sudo sysctl -p
 ```
 
-#### 3. Increase Number of Receiver Threads (Medium Impact)
+#### 3. Tune the Number of Processing Workers (Medium Impact)
 
-More threads = better CPU utilization and faster packet processing:
+Test worker counts to find the best CPU utilization and packet processing rate:
 
 ```properties
 # downstream.properties - increase from default 10 to 20
-numReceivers=20
+numWorkers=20
 ```
-
-**Note**: With broadcast, you'll need firewall DNAT rules to avoid duplication (see README.md "Broadcast Duplication" section).
 
 #### 4. Enable SO_RXQ_OVFL Monitoring (Diagnostic)
 
@@ -201,7 +199,7 @@ id=Downstream_Broadcast
 transport=udp
 targetIP=0.0.0.0
 targetPort=1234
-numReceivers=20                    # More threads
+numWorkers=20                      # More processing workers
 channelBufferSize=32768            # Larger channel buffer
 readBufferMultiplier=32            # Larger read buffer
 rcvBufSize=16777216                # 16MB socket buffer

@@ -26,6 +26,8 @@ services:
   downstream:
     image: ${DOWNSTREAM_BASE_IMAGE}
     mem_limit: 512m
+    environment:
+      AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     entrypoint: ["/airgap/bin/downstream", "/airgap/work/downstream.properties"]
     volumes:
       - ${TC53_WORK}/bin:/airgap/bin:ro

@@ -5,13 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
-	"runtime"
 	"runtime/debug"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
+
+	"sitia.nu/airgap/src/internal/memory"
 )
 
 const (
@@ -68,6 +67,8 @@ type memorySampler interface {
 	Sample() (memorySample, error)
 }
 
+// systemMemorySampler adapts the shared sampler to the upstream controller.
+// The reader and page size remain injectable for existing upstream tests.
 type systemMemorySampler struct {
 	configuredLimit int64
 	readFile        func(string) ([]byte, error)
@@ -75,163 +76,19 @@ type systemMemorySampler struct {
 }
 
 func newSystemMemorySampler(configuredLimit int64) *systemMemorySampler {
-	return &systemMemorySampler{
-		configuredLimit: configuredLimit,
-		readFile:        os.ReadFile,
-		pageSize:        int64(os.Getpagesize()),
-	}
+	return &systemMemorySampler{configuredLimit: configuredLimit, readFile: os.ReadFile, pageSize: int64(os.Getpagesize())}
 }
 
 func (s *systemMemorySampler) Sample() (memorySample, error) {
-	for _, candidate := range s.cgroupCandidates() {
-		if sample, ok := s.sampleCgroup(candidate.limitPath, candidate.currentPath, candidate.source); ok {
-			return s.applyConfiguredLimit(sample), nil
-		}
-	}
-
-	limit, err := s.systemMemoryTotal()
-	if err != nil && s.configuredLimit <= 0 {
+	sample, err := memory.NewLegacySamplerWithReader(s.configuredLimit, s.readFile, s.pageSize).Sample()
+	if err != nil {
 		return memorySample{}, err
 	}
-	current, currentErr := s.processRSS()
-	if currentErr != nil {
-		return memorySample{}, currentErr
+	source := sample.Source
+	if source == "runtime.sys" {
+		source = "process.rss"
 	}
-	if s.configuredLimit > 0 && (limit <= 0 || s.configuredLimit < limit) {
-		limit = s.configuredLimit
-	}
-	if limit <= 0 {
-		return memorySample{}, errors.New("no usable memory limit found")
-	}
-	return memorySample{current: current, limit: limit, source: "process.rss"}, nil
-}
-
-type cgroupCandidate struct {
-	limitPath   string
-	currentPath string
-	source      string
-}
-
-func (s *systemMemorySampler) cgroupCandidates() []cgroupCandidate {
-	candidates := make([]cgroupCandidate, 0, 4)
-	if raw, err := s.readFile(procSelfCgroupPath); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.SplitN(strings.TrimSpace(line), ":", 3)
-			if len(fields) != 3 {
-				continue
-			}
-			group := strings.TrimPrefix(path.Clean("/"+fields[2]), "/")
-			if fields[0] == "0" && fields[1] == "" {
-				base := path.Join("/sys/fs/cgroup", group)
-				candidates = append(candidates, cgroupCandidate{
-					limitPath:   path.Join(base, "memory.max"),
-					currentPath: path.Join(base, "memory.current"),
-					source:      "cgroup.v2",
-				})
-			}
-			for _, controller := range strings.Split(fields[1], ",") {
-				if controller == "memory" {
-					base := path.Join("/sys/fs/cgroup/memory", group)
-					candidates = append(candidates, cgroupCandidate{
-						limitPath:   path.Join(base, "memory.limit_in_bytes"),
-						currentPath: path.Join(base, "memory.usage_in_bytes"),
-						source:      "cgroup.v1",
-					})
-					break
-				}
-			}
-		}
-	}
-	candidates = append(candidates,
-		cgroupCandidate{
-			limitPath:   cgroupV2MemoryLimitPath,
-			currentPath: cgroupV2MemoryCurrentPath,
-			source:      "cgroup.v2",
-		},
-		cgroupCandidate{
-			limitPath:   cgroupV1MemoryLimitPath,
-			currentPath: cgroupV1MemoryCurrentPath,
-			source:      "cgroup.v1",
-		},
-	)
-	return candidates
-}
-
-func (s *systemMemorySampler) sampleCgroup(limitPath, currentPath, source string) (memorySample, bool) {
-	limitRaw, err := s.readFile(limitPath)
-	if err != nil {
-		return memorySample{}, false
-	}
-	limitText := strings.TrimSpace(string(limitRaw))
-	if limitText == "" {
-		return memorySample{}, false
-	}
-	var limit int64
-	if limitText == "max" {
-		if s.configuredLimit <= 0 {
-			return memorySample{}, false
-		}
-		limit = s.configuredLimit
-		source += "+configured"
-	} else {
-		limit, err = strconv.ParseInt(limitText, 10, 64)
-		if err != nil || limit <= 0 || limit >= 1<<60 {
-			return memorySample{}, false
-		}
-	}
-	currentRaw, err := s.readFile(currentPath)
-	if err != nil {
-		return memorySample{}, false
-	}
-	current, err := strconv.ParseInt(strings.TrimSpace(string(currentRaw)), 10, 64)
-	if err != nil || current < 0 {
-		return memorySample{}, false
-	}
-	return memorySample{current: current, limit: limit, source: source}, true
-}
-
-func (s *systemMemorySampler) applyConfiguredLimit(sample memorySample) memorySample {
-	if s.configuredLimit > 0 && s.configuredLimit < sample.limit {
-		sample.limit = s.configuredLimit
-		sample.source += "+configured"
-	}
-	return sample
-}
-
-func (s *systemMemorySampler) systemMemoryTotal() (int64, error) {
-	raw, err := s.readFile(procMeminfoPath)
-	if err != nil {
-		return 0, fmt.Errorf("read system memory: %w", err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "MemTotal:" {
-			kib, parseErr := strconv.ParseInt(fields[1], 10, 64)
-			if parseErr != nil {
-				return 0, fmt.Errorf("parse MemTotal: %w", parseErr)
-			}
-			return kib * 1024, nil
-		}
-	}
-	return 0, errors.New("MemTotal missing from /proc/meminfo")
-}
-
-func (s *systemMemorySampler) processRSS() (int64, error) {
-	raw, err := s.readFile(procSelfStatmPath)
-	if err != nil {
-		var stats runtime.MemStats
-		runtime.ReadMemStats(&stats)
-		return int64(stats.Sys), nil
-	}
-	fields := strings.Fields(string(raw))
-	if len(fields) < 2 {
-		return 0, errors.New("resident pages missing from /proc/self/statm")
-	}
-	pages, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse resident pages: %w", err)
-	}
-	return pages * s.pageSize, nil
+	return memorySample{current: sample.Current, limit: sample.Limit, source: source}, nil
 }
 
 type memoryTransition func(throttled bool, sample memorySample)

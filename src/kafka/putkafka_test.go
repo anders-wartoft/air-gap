@@ -79,6 +79,7 @@ func TestKafkaDispatcherBackpressureAndPayloadOwnership(t *testing.T) {
 		t.Fatal("full pending cache did not backpressure its writer")
 	case <-time.After(20 * time.Millisecond):
 	}
+
 	cache.mu.Lock()
 	pending, sending := len(cache.entries), cache.sending
 	cache.mu.Unlock()
@@ -113,4 +114,48 @@ func TestKafkaDispatcherBackpressureAndPayloadOwnership(t *testing.T) {
 		t.Fatal("final partial batch did not flush")
 	}
 	wg.Wait()
+}
+
+func TestTryWriteToKafkaDoesNotWaitForFullDispatcher(t *testing.T) {
+	p := testDispatcher(t, 1)
+	WriteToKafka("first", "topic", 0, nil)
+	WriteToKafka("pending", "topic", 0, nil)
+	if err := TryWriteToKafka("status", "topic", 0, nil); err != ErrDispatcherUnavailable {
+		t.Fatalf("full dispatcher: got %v", err)
+	}
+
+	for range 2 {
+		select {
+		case <-p.records:
+		case <-time.After(time.Second):
+			t.Fatal("dispatcher did not drain")
+		}
+	}
+
+}
+
+func TestMemoryPressureUnblocksKafkaAdmission(t *testing.T) {
+	p := testDispatcher(t, 1)
+	t.Cleanup(func() { SetMemoryPressure(false) })
+	WriteToKafka("first", "topic", 0, nil)
+	WriteToKafka("pending", "topic", 0, nil)
+	result := make(chan error, 1)
+	go func() { result <- WriteToKafka("blocked", "topic", 0, nil) }()
+	SetMemoryPressure(true)
+	select {
+	case err := <-result:
+		if err != ErrMemoryPressure {
+			t.Fatalf("admission returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("memory pressure did not unblock Kafka admission")
+	}
+	SetMemoryPressure(false)
+	for range 2 {
+		select {
+		case <-p.records:
+		case <-time.After(time.Second):
+			t.Fatal("Kafka dispatcher did not recover")
+		}
+	}
 }
