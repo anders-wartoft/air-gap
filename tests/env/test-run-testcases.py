@@ -1,8 +1,10 @@
 """Batch runner/report regression tests using isolated manifests and stub cases."""
 
 import json
+import errno
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -33,23 +35,31 @@ class BatchRunnerTests(unittest.TestCase):
             'udpPacingBurstDatagrams=32 > "$1/pacing.properties"\n'
             'printf "numWorkers=4\\n" > "$1/worker-recommendation.properties"\n'
         )
-        for number in (1, 2, 3):
-            (self.runner / f"testcases/{number:02}.env").write_text("TC_RUNNER=stub\n")
+        for number, paths in ((1, "udp"), (2, "udp create"), (3, "tcp")):
+            (self.runner / f"testcases/{number:02}.env").write_text(
+                f'TC_RUNNER=stub\nTC_OVERVIEW_PATHS="{paths}"\n'
+            )
         (self.runner / "testcases/16.env").write_text(
             'TC_MANUAL_REASON="Manual performance benchmark <manual> & review"\n'
-            "TC_RUNNER=must-not-run\n"
+            "TC_RUNNER=must-not-run\nTC_OVERVIEW_PATHS=tcp\n"
         )
-        (self.runner / "testcases/17.env").write_text("# No auto-exit configured\n")
+        (self.runner / "testcases/17.env").write_text(
+            "# No auto-exit configured\nTC_OVERVIEW_PATHS=create\n"
+        )
         stub = self.runner / "run-testcase.sh"
         stub.write_text(
             '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> calls\n'
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_UDP_PACING:-}" >> pacing-calls\n'
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_NUM_WORKERS:-}" >> worker-calls\n'
             'printf "\\033[31mcase <failure> & output\\001\\033[0m\\n"\n'
+            'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
+            '  echo "AIRGAP_PATH_GAP udp upstream_to_downstream"; exit 7\n'
+            'fi\n'
             'if [[ "$1" == 2 ]]; then exit 7; fi\n'
         )
         stub.chmod(0o755)
         self.environment = dict(os.environ)
+        self.environment["NO_COLOR"] = "1"
         # A stub case must never reach Docker, even on a machine without it.
         docker = self.root / "docker"
         docker.write_text('#!/usr/bin/env bash\nexit 0\n')
@@ -81,18 +91,19 @@ class BatchRunnerTests(unittest.TestCase):
         ])
         self.assertTrue((self.root / "logs/tc-2.log").is_file())
         overview = (self.root / "logs/overview.log").read_text()
-        lines = overview.splitlines()
+        lines = overview.split("─── chain summary ───", 1)[0].splitlines()
         markers = [line for line in lines if line.startswith(("---", "───", "✅", "❌", "🤔"))]
-        self.assertEqual(len(markers), 10)
+        self.assertEqual(len(markers), 9)
         self.assertEqual(markers[0], "--- batch started: 1 2 16 17 3 ---")
         self.assertEqual(markers[1], "─── testcase 1 RUNNING ───")
-        self.assertRegex(markers[2], r"^✅ testcase 1 PASS \(\d+s\)$")
+        self.assertRegex(markers[2], r"^✅ testcase 1\s+.*\(PASS, \d+s\)$")
         self.assertEqual(markers[3], "─── testcase 2 RUNNING ───")
-        self.assertRegex(markers[4], r"^❌ testcase 2 FAIL \(\d+s\)$")
-        self.assertEqual(markers[5:7], ["🤔 testcase 16 SKIP", "🤔 testcase 17 SKIP"])
+        self.assertRegex(markers[4], r"^❌ testcase 2\s+.*\(FAIL, \d+s\)$")
+        self.assertRegex(markers[5], r"^🤔 testcase 16\s+.*\(SKIP\)$")
+        self.assertRegex(markers[6], r"^🤔 testcase 17\s+.*\(SKIP\)$")
         self.assertEqual(markers[7], "─── testcase 3 RUNNING ───")
-        self.assertRegex(markers[8], r"^✅ testcase 3 PASS \(\d+s\)$")
-        self.assertEqual(markers[9], "--- batch complete: 2 passed, 1 failed, 2 skipped ---")
+        self.assertRegex(markers[8], r"^✅ testcase 3\s+.*\(PASS, \d+s\)$")
+        self.assertIn("--- batch complete: 2 passed, 1 failed, 2 skipped ---", overview)
         self.assertIn("exit code: 7;", overview)
         self.assertIn("log: tc-2.log", overview)
         self.assertIn("reason: Manual performance", overview)
@@ -130,6 +141,274 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("chain OK", completed.stdout)
 
+    def test_path_overview_uses_selected_case_verdicts(self):
+        completed = self.run_batch("--log-dir", "logs", "1,2,3,16,17")
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertRegex(overview, r"✅ testcase 1\s+.*\(PASS, \d+s\)")
+        self.assertRegex(overview, r"❌ testcase 2\s+.*\(FAIL, \d+s\)")
+        self.assertRegex(overview, r"\n {16}\[Kafka gaps\].*\(FAIL, \d+s\)")
+        self.assertRegex(overview, r"✅ testcase 3\s+.*\(PASS, \d+s\)")
+        self.assertRegex(overview, r"🤔 testcase 16\s+.*\(SKIP\)")
+        self.assertRegex(overview, r"🤔 testcase 17\s+.*\(SKIP\)")
+        self.assertNotIn("[resend] -> TCP", overview)
+        self.assertIn("not a proven cause", overview)
+        self.assertNotIn("\x1b", overview)
+        retained = (self.root / "logs/overview.log").read_text()
+        terminal_summary = overview.split("  total runtime:", 1)[0].strip()
+        retained_summary = retained.split("─── chain summary ───", 1)[1].split("--- batch complete:", 1)[0].strip()
+        self.assertEqual(terminal_summary, retained_summary)
+        self.assertNotIn("\x1b", retained)
+        self.assertIn(str(self.root / "logs/tc-2.log"), completed.stdout)
+
+    def test_path_overview_skipped_and_unselected_are_not_passes(self):
+        completed = self.run_batch("16,17")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertRegex(overview, r"🤔 testcase 16\s+.*\(SKIP\)")
+        self.assertRegex(overview, r"🤔 testcase 17\s+.*\(SKIP\)")
+        self.assertNotIn("(PASS,", overview)
+
+    def test_real_representative_manifests_cover_expected_paths(self):
+        for number in (3, 14):
+            shutil.copy2(
+                HERE / f"testcases/{number:02}.env",
+                self.runner / f"testcases/{number:02}.env",
+            )
+        completed = self.run_batch("3,14")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertEqual(overview.count("(PASS,"), 4)
+        self.assertIn("[upstream] -> UDP", overview)
+        self.assertIn("[Kafka gaps] -> [create] -> [File]", overview)
+        self.assertIn("[resend] -> UDP", overview)
+        self.assertEqual(overview.count("testcase 14 "), 1)
+
+    def test_all_real_manifests_have_supported_overview_mappings(self):
+        supported = {
+            "tcp", "udp", "create", "resend_udp", "tcp_source", "tcp_sink",
+            "udp_receiver", "tcp_adapter", "other",
+        }
+        for manifest in sorted((HERE / "testcases").glob("[0-9][0-9].env")):
+            with self.subTest(manifest=manifest.name):
+                assignments = [
+                    line.partition("=")[2].strip().strip('"').split()
+                    for line in manifest.read_text().splitlines()
+                    if line.startswith("TC_OVERVIEW_PATHS=")
+                ]
+                self.assertEqual(len(assignments), 1)
+                self.assertTrue(assignments[0])
+                self.assertFalse(set(assignments[0]) - supported)
+
+    def test_real_partial_and_recovery_cases_are_mapped_to_their_paths(self):
+        for number in (8, 22, 30, 50, 51, 53):
+            shutil.copy2(
+                HERE / f"testcases/{number:02}.env",
+                self.runner / f"testcases/{number:02}.env",
+            )
+        completed = self.run_batch("8,22,30,50,51,53")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        lines = overview.splitlines()
+        generic_tcp = next(line for line in lines if "[source] -> [upstream] -> TCP" in line)
+        udp_kafka = next(line for line in lines if "[upstream] -> UDP" in line and "[Kafka]" in line)
+        udp_receiver = next(line for line in lines if "[UDP test sender]" in line)
+        tcp_sink = next(line for line in lines if "[test receiver]" in line)
+        tcp_adapter = next(line for line in lines if "[upstream TCP adapter]" in line)
+        other = next(line for line in lines if "[Other component" in line)
+        self.assertNotIn("[Kafka] -> [upstream] -> TCP -> [downstream] -> [Kafka]", overview)
+        self.assertIn("testcase 22", generic_tcp)
+        self.assertIn("testcase 50", udp_kafka)
+        self.assertIn("testcase 53", udp_receiver)
+        self.assertIn("testcase 30", tcp_sink)
+        self.assertIn("testcase 51", tcp_adapter)
+        self.assertIn("testcase 8", other)
+        self.assertRegex(overview, r"\n {16}\[Kafka gaps\] -> \[create\] -> \[File\] \(PASS, \d+s\)")
+        self.assertRegex(overview, r"\n {16}\[File\] \+ \[Kafka\] -> \[resend\] -> UDP -> \[downstream\] -> \[Kafka\] \(PASS, \d+s\)")
+
+    def test_tc52_maps_only_configured_protocols(self):
+        shutil.copy2(HERE / "testcases/52.env", self.runner / "testcases/52.env")
+        self.environment.pop("TC52_PACING_COMPARISON", None)
+        for protocols, udp, tcp in ((None, True, True), ("udp", True, False), ("tls", False, True),
+                                    ("udp tcp", True, True)):
+            with self.subTest(protocols=protocols):
+                if protocols is None:
+                    self.environment.pop("TC52_PROTOCOLS", None)
+                else:
+                    self.environment["TC52_PROTOCOLS"] = protocols
+                completed = self.run_batch("52")
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                lines = completed.stdout.split("─── chain summary ───", 1)[1].splitlines()
+                for protocol, expected in (("UDP", udp), ("TCP", tcp)):
+                    self.assertEqual(
+                        any(f"[upstream] -> {protocol}" in line for line in lines),
+                        expected, lines,
+                    )
+        self.environment["TC52_PROTOCOLS"] = "tcp"
+        self.environment["TC52_PACING_COMPARISON"] = "1"
+        completed = self.run_batch("52")
+        lines = completed.stdout.split("─── chain summary ───", 1)[1].splitlines()
+        self.assertTrue(any("[upstream] -> UDP" in line for line in lines))
+        self.assertFalse(any("[upstream] -> TCP" in line for line in lines))
+
+    def test_udp_gap_marker_requires_a_failed_mapped_tc3(self):
+        (self.runner / "testcases/03.env").write_text(
+            "TC_RUNNER=stub\nTC_OVERVIEW_PATHS=udp\n"
+        )
+        self.environment["STUB_TC3_GAP"] = "1"
+        completed = self.run_batch("2,3")
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertRegex(overview, r"❌ testcase 3\s+.*UDP -X \[downstream\].*\(FAIL, \d+s\)")
+        self.assertRegex(overview, r"❌ testcase 2\s+.*UDP -> \[downstream\].*\(FAIL, \d+s\)")
+        completed = self.run_batch("--log-dir", "logs", "3")
+        overview = (self.root / "logs/overview.log").read_text()
+        self.assertRegex(overview, r"❌ testcase 3\s+.*UDP -X \[downstream\].*\(FAIL, \d+s\)")
+        self.assertEqual(completed.returncode, 1)
+
+    def test_udp_gap_detection_requires_fresh_unambiguous_counters(self):
+        helper = HERE / "lib/udp-path-diagnostic.sh"
+        listener = "UDP socket 0: SO_RCVBUF requested=100 effective=100\n"
+        downstream = 'STATISTICS: {"id":"Downstream_3","time":20,"total_received":0,"udp_read_datagrams_total":0}\n'
+        upstream = 'STATISTICS: {"id":"Upstream_3","time":10,"total_messages_sent":3}\n'
+        cases = (
+            (listener + downstream, upstream, True),
+            (downstream, upstream, False),
+            (listener + downstream, "", False),
+            (listener + downstream.replace('"udp_read_datagrams_total":0', '"udp_read_datagrams_total":1'), upstream, False),
+            (listener + downstream.replace('"total_received":0', '"total_received":1'), upstream, False),
+            (listener + downstream.replace('"udp_read_datagrams_total":0', '"other":0'), upstream, False),
+            (listener + downstream, upstream.replace('"time":10', '"time":20'), False),
+            (listener + downstream, upstream.replace('"total_messages_sent":3', '"total_messages_sent":0'), False),
+            (listener + downstream + downstream.replace('"udp_read_datagrams_total":0', '"udp_read_datagrams_total":1'), upstream, False),
+            (listener + downstream + 'STATISTICS: {"id":"Downstream_3"\n', upstream, False),
+            (listener + downstream, upstream + upstream.replace('"total_messages_sent":3', '"total_messages_sent":0').replace('"time":10', '"time":15'), False),
+            (listener + downstream, upstream.replace('"total_messages_sent":3', '"total_messages_sent":3.5'), False),
+        )
+        for down_log, up_log, expected in cases:
+            with self.subTest(down_log=down_log, up_log=up_log):
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; airgap_tc3_udp_reception_gap "$2" "$3"',
+                     "bash", str(helper), down_log, up_log],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_path_overview_terminal_colors_and_no_color(self):
+        for no_color, gap, only_gap in (
+            (False, False, False), (True, False, False),
+            (False, True, False), (False, True, True),
+        ):
+            with self.subTest(no_color=no_color, gap=gap, only_gap=only_gap):
+                environment = dict(self.environment, TERM="xterm")
+                if gap:
+                    (self.runner / "testcases/03.env").write_text(
+                        "TC_RUNNER=stub\nTC_OVERVIEW_PATHS=udp\n"
+                    )
+                    environment["STUB_TC3_GAP"] = "1"
+                if no_color:
+                    environment["NO_COLOR"] = "1"
+                else:
+                    environment.pop("NO_COLOR", None)
+                master, slave = os.openpty()
+                try:
+                    process = subprocess.Popen(
+                        ["bash", str(self.runner / "run-testcases.sh"),
+                         "3" if only_gap else "1,2,3"],
+                        cwd=self.root, env=environment, stdout=slave,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    os.close(slave)
+                    slave = -1
+                    output = bytearray()
+                    while True:
+                        try:
+                            chunk = os.read(master, 4096)
+                        except OSError as error:
+                            if error.errno == errno.EIO:
+                                break
+                            raise
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                    self.assertEqual(process.wait(timeout=15), 1)
+                finally:
+                    if slave != -1:
+                        os.close(slave)
+                    os.close(master)
+                overview = output.decode().split("─── chain summary ───", 1)[1]
+                if no_color:
+                    self.assertNotIn("\x1b", overview)
+                elif only_gap:
+                    self.assertIn(
+                        "\x1b[0;37mtestcase 3  \x1b[0m \x1b[0;37m[Kafka] -> [upstream] -> UDP "
+                        "\x1b[0;31m-X\x1b[0;37m [downstream] -> [Kafka] "
+                        "(\x1b[0;31mFAIL\x1b[0;37m, ",
+                        overview,
+                    )
+                elif gap:
+                    self.assertIn(
+                        "\x1b[0;37mtestcase 3  \x1b[0m \x1b[0;37m[Kafka] -> [upstream] -> UDP "
+                        "\x1b[0;31m-X\x1b[0;37m [downstream] -> [Kafka] "
+                        "(\x1b[0;31mFAIL\x1b[0;37m, ",
+                        overview,
+                    )
+                    self.assertIn(
+                        "\x1b[0;37mtestcase 2  \x1b[0m \x1b[0;31m[Kafka] -> [upstream] -> UDP",
+                        overview,
+                    )
+                else:
+                    self.assertIn(
+                        "\x1b[0;37mtestcase 3  \x1b[0m \x1b[0;32m[Kafka] -> [upstream] -> TCP -> [downstream] -> "
+                        "[Kafka] (PASS, ",
+                        overview,
+                    )
+                    self.assertIn(
+                        "\x1b[0;37mtestcase 2  \x1b[0m \x1b[0;31m[Kafka] -> [upstream] -> UDP -> [downstream] -> "
+                        "[Kafka] (FAIL, ",
+                        overview,
+                    )
+                    self.assertNotIn("[PASS]", overview)
+
+    def test_color_for_pipes_and_no_color_override(self):
+        self.environment.pop("FORCE_COLOR", None)
+        self.environment["TERM"] = "xterm"
+        self.environment.pop("NO_COLOR", None)
+        completed = self.run_batch("--log-dir", "logs", "1")
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertIn(
+            "\x1b[0;37mtestcase 1  \x1b[0m \x1b[0;32m[Kafka] -> [upstream] -> UDP -> [downstream] -> "
+            "[Kafka] (PASS, ",
+            overview,
+        )
+        self.assertRegex(
+            overview,
+            r"\x1b\[0;32m\[Kafka\] -> \[upstream\] -> UDP -> \[downstream\] -> "
+            r"\[Kafka\] \(PASS, \d+s\)\x1b\[0m",
+        )
+        self.assertNotIn("\x1b", (self.root / "logs/overview.log").read_text())
+        self.environment["TERM"] = "dumb"
+        completed = self.run_batch("1")
+        self.assertNotIn("\x1b", completed.stdout.split("─── chain summary ───", 1)[1])
+        self.environment["TERM"] = "xterm"
+        self.environment["NO_COLOR"] = "1"
+        completed = self.run_batch("1")
+        self.assertNotIn("\x1b", completed.stdout.split("─── chain summary ───", 1)[1])
+
+    def test_retained_summary_matches_colored_terminal(self):
+        self.environment.pop("NO_COLOR", None)
+        self.environment["TERM"] = "xterm"
+        completed = self.run_batch("--log-dir", "logs", "1,2,16")
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        terminal = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertIn("\x1b[0;37mtestcase 16 \x1b[0m \x1b[0;37m", terminal)
+        self.assertIn("\n                \x1b[0;31m[Kafka gaps]", terminal)
+        terminal = re.sub(r"\x1b\[[0-9;]*m", "", terminal)
+        terminal = terminal.split("  total runtime:", 1)[0].strip()
+        retained = (self.root / "logs/overview.log").read_text()
+        summary = retained.split("─── chain summary ───", 1)[1].split("--- batch complete:", 1)[0].strip()
+        self.assertEqual(terminal, summary)
+
     def test_pacing_preflight_runs_once_and_preserves_exceptions(self):
         manifest = self.runner / "testcases/03.env"
         manifest.write_text("TC_RUNNER=stub\nTC_UDP_CALIBRATION=0\n")
@@ -163,15 +442,17 @@ class BatchRunnerTests(unittest.TestCase):
         stub = self.runner / "run-testcase.sh"
         stub.write_text(
             '#!/usr/bin/env bash\n'
-            'touch waiting\n'
-            'read -r release\n'
+            'if [[ "$1" == 3 ]]; then\n'
+            '  touch waiting\n'
+            '  read -r release\n'
+            'fi\n'
         )
         logs = self.root / "logs"
         logs.mkdir()
         overview = logs / "overview.log"
         overview.write_text("previous run\n")
         with subprocess.Popen(
-            ["bash", str(self.runner / "run-testcases.sh"), "--log-dir", "logs", "1"],
+            ["bash", str(self.runner / "run-testcases.sh"), "--log-dir", "logs", "1,3"],
             cwd=self.root, env=self.environment, stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         ) as process:
@@ -183,8 +464,10 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertIsNone(process.poll())
                 live = overview.read_text()
                 self.assertIn("─── testcase 1 RUNNING ───", live)
+                self.assertRegex(live, r"✅ testcase 1\s+\[Kafka\].*\(PASS, \d+s\)")
+                self.assertIn("─── testcase 3 RUNNING ───", live)
                 self.assertNotIn("previous run", live)
-                self.assertNotIn("PASS", live)
+                self.assertNotIn("testcase 3  [Kafka]", live)
                 self.assertNotIn("batch complete", live)
                 _, error = process.communicate("continue\n", timeout=5)
                 self.assertEqual(process.returncode, 0, error)
@@ -192,8 +475,8 @@ class BatchRunnerTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
-        self.assertIn("✅ testcase 1 PASS", overview.read_text())
-        self.assertIn("--- batch complete: 1 passed, 0 failed, 0 skipped ---", overview.read_text())
+        self.assertRegex(overview.read_text(), r"✅ testcase 1\s+.*\(PASS, \d+s\)")
+        self.assertIn("--- batch complete: 2 passed, 0 failed, 0 skipped ---", overview.read_text())
 
     def test_unwritable_overview_is_runner_error(self):
         (self.root / "logs/overview.log").mkdir(parents=True)

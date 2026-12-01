@@ -242,10 +242,10 @@ for selection in 16 1-; do
     touch "$FAKE_STATE/lg-producer"
     rm -f "$FAKE_STATE/eps"
     : > "$FAKE_STATE/calls"
-    bash "$WORK/env/run-testcases.sh" "$selection" > "$WORK/result" 2>&1
+    NO_COLOR=1 bash "$WORK/env/run-testcases.sh" "$selection" > "$WORK/result" 2>&1
     grep -q 'TC-16 PASS: all 10 sequence IDs' "$WORK/result"
     grep -qx '30866' "$FAKE_STATE/eps"
-    grep -q 'testcase 16 PASS' "$WORK/result"
+    grep -Eq 'testcase 16 +.*\(PASS, ' "$WORK/result"
     grep -q 'Cleaning up TC-16 containers and Kafka volumes' "$WORK/result"
     before 'airgap-tc16-[a-z0-9]+-us .*down -v --remove-orphans' 'up .*lg-producer$'
     before 'airgap-tc16-[a-z0-9]+-ds .*down -v --remove-orphans' 'up .*downstream$'
@@ -255,15 +255,15 @@ for selection in 16 1-; do
     for service in upstream lg-producer downstream dedup lg-sink; do
         [[ ! -f "$FAKE_STATE/$service" ]]
     done
-    if grep -q 'testcase 16 SKIP' "$WORK/result"; then
+    if grep -Eq 'testcase 16 +.*\(SKIP\)' "$WORK/result"; then
         echo "Batch skipped the staged benchmark" >&2; exit 1
     fi
 done
 for service in upstream lg-producer downstream dedup lg-sink; do rm -f "$FAKE_STATE/$service"; done
 rc=0
-FAKE_DROP=1 bash "$WORK/env/run-testcases.sh" 16 > "$WORK/result" 2>&1 || rc=$?
+NO_COLOR=1 FAKE_DROP=1 bash "$WORK/env/run-testcases.sh" 16 > "$WORK/result" 2>&1 || rc=$?
 [[ "$rc" == 1 ]]
-grep -q 'testcase 16 FAIL' "$WORK/result"
+grep -Eq 'testcase 16 +.*\(FAIL, ' "$WORK/result"
 grep -q 'Missing raw Kafka records : 1 (10.0000%)' "$WORK/result"
 if grep -q 'no verdict block captured' "$WORK/result"; then
     echo "Batch did not capture failure details" >&2; exit 1

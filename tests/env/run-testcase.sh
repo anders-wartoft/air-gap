@@ -1019,6 +1019,23 @@ if [[ -n "$AUTO_EXIT_FROM" ]]; then
         fi
     fi
 
+    # A connection marker is based on the actual UDP counters, not the sink.
+    if (( rc != 0 )) && [[ "$TC_ID" == 3 && "$ROLE" == all ]]; then
+        source "$HERE/lib/udp-path-diagnostic.sh"
+        up_cid="${PROJECT_NAME}-upstream-a-1"
+        down_cid="${PROJECT_NAME}-downstream-1"
+        if [[ "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$up_cid" 2>/dev/null)" == "true 0" ]] &&
+           [[ "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$down_cid" 2>/dev/null)" == "true 0" ]] &&
+           up_log="$(docker logs "$up_cid" 2>&1)" &&
+           down_log="$(docker logs "$down_cid" 2>&1)" &&
+           airgap_tc3_udp_reception_gap "$down_log" "$up_log"; then
+            echo "AIRGAP_PATH_GAP udp upstream_to_downstream"
+            echo "runner: upstream reported sending events; a later downstream sample reported zero UDP datagrams."
+        else
+            echo "runner: no conclusive UDP reception-gap evidence available."
+        fi
+    fi
+
     if (( PAUSE )); then
         STACK_PAUSED=1
         print_pause_hints "$rc"

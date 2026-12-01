@@ -369,6 +369,95 @@ tc_uses_calibrated_pacing() (
     [[ "${TC_UDP_CALIBRATION:-1}" != 0 ]]
 )
 
+tc_covers_path() (
+    local id="$1" path="$2" item mode
+    unset TC_OVERVIEW_PATHS
+    source "testcases/$(printf '%02d' "$id").env"
+    for item in ${TC_OVERVIEW_PATHS:-}; do
+        [[ "$item" == "$path" ]] || continue
+        if [[ "$id" == 52 && ( "$path" == tcp || "$path" == udp ) ]]; then
+            if [[ "${TC52_PACING_COMPARISON:-0}" == 1 ]]; then
+                [[ "$path" == udp ]] && return 0
+                return 1
+            fi
+            read -r -a modes <<< "${TC52_PROTOCOLS:-udp tcp tls}"
+            for mode in "${modes[@]}"; do
+                [[ "$mode" == "$path" || ( "$mode" == tls && "$path" == tcp ) ]] && return 0
+            done
+            return 1
+        fi
+        return 0
+    done
+    return 1
+)
+
+print_case_overview() {
+    local id="$1" color="$2" status duration emoji label path diagram base status_color suffix
+    local green='' red='' white='' reset='' first=1 located
+    if [[ "$color" == color ]]; then
+        green=$'\033[0;32m' red=$'\033[0;31m' white=$'\033[0;37m' reset=$'\033[0m'
+    fi
+    status="$(read_status "$id")"
+    duration="$(format_duration "$(read_duration "$id")")"
+    case "$status" in
+        PASS) emoji="✅"; status_color="$green" ;;
+        FAIL) emoji="❌"; status_color="$red" ;;
+        SKIP) emoji="🤔"; status_color="$white" ;;
+        *)    emoji="❔"; status_color="$white" ;;
+    esac
+    printf -v label 'testcase %-3s' "$id"
+    for path in tcp udp create resend_udp tcp_source tcp_sink udp_receiver tcp_adapter other; do
+        tc_covers_path "$id" "$path" || continue
+        base="$status_color"
+        case "$path" in
+            tcp) diagram='[Kafka] -> [upstream] -> TCP -> [downstream] -> [Kafka]' ;;
+            udp) diagram='[Kafka] -> [upstream] -> UDP -> [downstream] -> [Kafka]' ;;
+            create) diagram='[Kafka gaps] -> [create] -> [File]' ;;
+            resend_udp) diagram='[File] + [Kafka] -> [resend] -> UDP -> [downstream] -> [Kafka]' ;;
+            tcp_source) diagram='[source] -> [upstream] -> TCP -> [downstream] -> [target]' ;;
+            tcp_sink) diagram='[Kafka] -> [upstream] -> TCP -> [test receiver]' ;;
+            udp_receiver) diagram='[UDP test sender] -> UDP -> [downstream] -> [Kafka]' ;;
+            tcp_adapter) diagram='[upstream TCP adapter] -> TCP -> [downstream TCP adapter]' ;;
+            other) diagram='[Other component and configuration checks]' ;;
+        esac
+        located=0
+        if [[ "$status" == FAIL && "$path" == udp && "$id" == 3 ]] &&
+            grep -Fxq 'AIRGAP_PATH_GAP udp upstream_to_downstream' "$CASE_LOGDIR/tc-${id}.log"; then
+            located=1
+            base="$white"
+            diagram="${diagram/UDP -> \[downstream\]/UDP ${red}-X${base} [downstream]}"
+        fi
+        if [[ "$status" == SKIP ]]; then
+            suffix=" (SKIP)"
+        elif (( located )); then
+            suffix=" (${red}FAIL${base}, $duration)"
+        else
+            suffix=" ($status, $duration)"
+        fi
+        if (( first )); then
+            printf '%s %s%s%s ' "$emoji" "$white" "$label" "$reset"
+            first=0
+        else
+            printf '%16s' ''
+        fi
+        printf '%s%s%s%s\n' "$base" "$diagram" "$suffix" "$reset"
+    done
+    if (( first )); then
+        suffix=" ($status, $duration)"
+        [[ "$status" != SKIP ]] || suffix=" (SKIP)"
+        printf '%s %s%s%s %s[No applicable flow]%s%s\n' \
+            "$emoji" "$white" "$label" "$reset" "$status_color" "$suffix" "$reset"
+    fi
+}
+
+overview_case() {
+    [[ -n "$OVERVIEW_LOG" ]] || return 0
+    if ! print_case_overview "$1" plain >> "$OVERVIEW_LOG"; then
+        echo "run-testcases: cannot write overview log: $OVERVIEW_LOG" >&2
+        exit 2
+    fi
+}
+
 unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS
 for id in "${IDS[@]}"; do
     if tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; then
@@ -404,7 +493,8 @@ for id in "${IDS[@]}"; do
         declare_status "$id" SKIP
         declare_duration "$id" 0
         printf '%s\t%s\t%s\t%s\n' "$id" -1 0 "$reason" >> "$RESULT_ROWS"
-        overview "🤔 testcase $id SKIP" "  reason: $reason"
+        overview_case "$id"
+        overview "  reason: $reason"
         continue
     fi
     overview "─── testcase $id RUNNING ───"
@@ -437,13 +527,13 @@ for id in "${IDS[@]}"; do
         echo "[chain] TC-$id OK ($(format_duration "$tc_elapsed"))"
         PASS+=("$id")
         declare_status "$id" PASS
-        overview "✅ testcase $id PASS ($(format_duration "$tc_elapsed"))"
+        overview_case "$id"
     else
         echo "[chain] TC-$id FAILED (exit $rc) ($(format_duration "$tc_elapsed"))" >&2
         FAIL+=("$id")
         declare_status "$id" FAIL
-        overview "❌ testcase $id FAIL ($(format_duration "$tc_elapsed"))" \
-            "  exit code: $rc; log: tc-${id}.log"
+        overview_case "$id"
+        overview "  exit code: $rc; log: tc-${id}.log"
     fi
     # Belt-and-braces teardown: run-testcase.sh already tears down on exit
     # unless -pause was requested, but if the user forwarded -pause we skip
@@ -470,44 +560,47 @@ print_verdict_block() {
     ' "$log"
 }
 
-echo
-echo "─── chain summary ───"
-for id in "${IDS[@]}"; do
-    status="$(read_status "$id")"
-    duration="$(read_duration "$id")"
-    case "$status" in
-        PASS) emoji="✅" ;;
-        FAIL) emoji="❌" ;;
-        SKIP) emoji="🤔" ;;
-        *)    emoji="❔" ;;
-    esac
-    if [[ "$status" == "SKIP" ]]; then
-        echo "${emoji} testcase ${id} ${status}"
-    else
-        echo "${emoji} testcase ${id} ${status} ($(format_duration "$duration"))"
-    fi
-    # Verdict block is always shown for failures (so the user can see *why*
-    # it failed without re-running) and additionally shown for successes
-    # when -l/--long was requested. SKIP has no captured log to extract.
-    if [[ "$status" == "SKIP" ]]; then
-        echo "  ($(tc_skip_reason "$id"))"
-        continue
-    fi
-    if (( LONG )) || [[ "$status" == "FAIL" ]]; then
-        block="$(print_verdict_block "$id" "$CASE_LOGDIR/tc-${id}.log")"
-        if [[ -n "$block" ]]; then
-            printf '%s\n' "$block"
-        else
-            echo "  (no verdict block captured — see run-testcase.sh output above)"
+print_chain_summary() {
+    local color="$1" id status block
+    echo "─── chain summary ───"
+    echo "  Testcase outcomes, not per-path diagnoses; -X marks an observed gap, not a proven cause."
+    for id in "${IDS[@]}"; do
+        status="$(read_status "$id")"
+        print_case_overview "$id" "$color"
+        if [[ "$status" == "SKIP" ]]; then
+            echo "  ($(tc_skip_reason "$id"))"
+            continue
         fi
-        echo
-    fi
-done
+        if (( LONG )) || [[ "$status" == "FAIL" ]]; then
+            block="$(print_verdict_block "$id" "$CASE_LOGDIR/tc-${id}.log")"
+            if [[ -n "$block" ]]; then
+                printf '%s\n' "$block"
+            else
+                echo "  (no verdict block captured — see run-testcase.sh output above)"
+            fi
+            if [[ "$status" == "FAIL" && -n "$RETAIN_LOGDIR" ]]; then
+                echo "  log: $CASE_LOGDIR/tc-${id}.log"
+            fi
+            echo
+        fi
+    done
+    echo
+    echo "  passed  (${#PASS[@]}): ${PASS[*]:-(none)}"
+    echo "  failed  (${#FAIL[@]}): ${FAIL[*]:-(none)}"
+    echo "  skipped (${#SKIP[@]}): ${SKIP[*]:-(none)}"
+}
 
 echo
-echo "  passed  (${#PASS[@]}): ${PASS[*]:-(none)}"
-echo "  failed  (${#FAIL[@]}): ${FAIL[*]:-(none)}"
-echo "  skipped (${#SKIP[@]}): ${SKIP[*]:-(none)}"
+overview_color=plain
+if [[ -z "${NO_COLOR-}" ]] &&
+   { [[ "${FORCE_COLOR:-0}" == 1 ]] || [[ "${TERM:-}" != dumb ]]; }; then
+    overview_color=color
+fi
+print_chain_summary "$overview_color"
+if [[ -n "$OVERVIEW_LOG" ]] && ! print_chain_summary plain >> "$OVERVIEW_LOG"; then
+    echo "run-testcases: cannot write overview log: $OVERVIEW_LOG" >&2
+    exit 2
+fi
 CHAIN_ELAPSED=$(( $(date +%s) - CHAIN_START_EPOCH ))
 echo "  total runtime: $(format_duration "$CHAIN_ELAPSED") (${CHAIN_ELAPSED}s)"
 if [[ -n "$JSON_REPORT" || -n "$JUNIT_REPORT" ]]; then

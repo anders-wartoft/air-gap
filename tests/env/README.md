@@ -190,10 +190,32 @@ loss-free candidate abort the preflight. Rates at the same cap may differ
 because of measurement noise and do not establish maximum capacity. Results
 are synthetic, host-specific measurements, not a production capacity guarantee.
 
+The final chain summary shows each selected testcase with its result, duration,
+and paths declared in its `TC_OVERVIEW_PATHS` manifest. Additional paths for
+the same testcase appear on indented lines. Generic source/target and
+partial-path rows appear when selected tests exercise those paths; tests
+without a representative data flow appear under component and configuration checks.
+TC-52 is mapped only to its selected `TC52_PROTOCOLS` (TLS uses TCP).
+A row shows the whole-test outcome, not an independent path verdict: tests
+may stop during setup, exercise multiple paths, intentionally filter or lose
+records, or verify recovery rather than ordinary delivery. On a color terminal,
+passed paths are green, skipped paths are white, and testcase labels are white.
+A failed path is red if the failure's location is unknown. For TC-3 only, a red `UDP -X` and red
+`FAIL` on an otherwise white path indicate that upstream reported sending
+events before a later downstream statistics sample reported no UDP datagrams.
+This is an observed gap, not proof of its cause. Missing or inconclusive
+evidence leaves the failure unlocalized. Resend currently supports UDP only.
+Statuses and case IDs appear in both color and plain-text output. Color is
+also emitted through pipes such as `tee`; set `NO_COLOR=1` for plain output.
+`TERM=dumb` defaults to plain text unless `FORCE_COLOR=1` is set. `NO_COLOR`
+disables color even when forced. The retained overview is always plain text.
+
 With `--log-dir`, `overview.log` in that directory is updated immediately with
-the selected worker count, testcase `RUNNING`, `✅ PASS`, `❌ FAIL` and `🤔 SKIP` entries, runtimes, skip reasons,
-failed-case log names and final batch totals. It is plain text and overwritten
-when a new batch starts, just like the per-case logs. Follow a running batch:
+the selected worker count, testcase `RUNNING` entries, and the same per-testcase
+path results as they finish, including runtimes, skip reasons and failed-case
+log names. The final chain summary and batch totals are also appended. It is
+plain text and overwritten when a new batch starts, just like the per-case logs.
+Follow a running batch:
 
 ```bash
 tail -f artifacts/logs/overview.log
