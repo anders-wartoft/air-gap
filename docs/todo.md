@@ -12,6 +12,40 @@ committed release plan.
 - [ ] Define source-ID provisioning, uniqueness and migration. Upgrade the
   deduplicator and related tools before enabling the new format; older
   deduplicators may pass new-format IDs through without deduplicating.
+- [ ] Enable automatic discovery of new upstream topics and apply the
+  upstream's stable `sourceId` to their events. Define the topic-selection
+  pattern and permissions; the current upstream consumer uses an explicit
+  topic list.
+- [ ] Add a downstream raw-topic prefix configuration, defaulting to `raw`.
+  Name created raw topics `<prefix>-<sourceId>-<topic>`, for example
+  `raw-1337-transfer`. Try creating them with a configured default partition
+  count and expanding them as needed for tagged source partition numbers.
+  Partition-count announcements may help anticipate expansion, but broker
+  auto-creation or a lost or late announcement must not silently leave a topic
+  undersized.
+- [ ] Add deduplicator subscription to a configurable raw-topic prefix plus
+  `-`, defaulting to `raw-` (regex `raw-.*`), so new raw topics are discovered
+  without reconfiguration or restart. Keep explicit `RAW_TOPICS` supported,
+  exclude clean, gap and internal topics, and consume retained records
+  produced before discovery. Start with two instances in the same application
+  on separate hosts, then scale based on capacity; test discovery and failover.
+- [ ] Preserve the existing single clean-topic option. If separate clean
+  topics are needed, define their naming and routing and document Logstash
+  Kafka input `topics_pattern` subscription, permissions, offset reset and
+  `read_committed` isolation for transactional output.
+- [ ] Investigate upstream topic metadata announcements containing source
+  identity, topic and partition count. Design for a one-way link: announcements
+  can be lost, duplicated, reordered or arrive after data, and the sender
+  cannot know they were received. Consider periodic idempotent announcements
+  and a safe fallback based on observed partition IDs; retries do not prove
+  delivery. Define expansion, authentication, stale metadata, recreation,
+  permissions, and bounded buffering or gap/resend behavior when provisioning
+  fails. Kafka partition counts cannot be decreased in place.
+- [ ] Test new topics and partition increases, missing or delayed
+  announcements, Kafka outages and permission failures, restarts, retained
+  records, source-ID collisions, migration, and recovery without silent loss.
+- [ ] Reconcile the detailed proposal with these goals and the two-instance
+  redundancy baseline.
 
 See [Source separation](./Source-Separation.md) for the detailed proposal.
 
@@ -60,16 +94,6 @@ a graceful-shutdown signal.
 
 - [ ] Extend the calibrate script to measure optimal batch sizes for upstream
   and downstream Kafka communication.
-
-## Test-suite overview
-
-- [ ] Add an ASCII-art summary of TCP, UDP, create and resend paths at the end
-  of the full test run. Show successful paths in green, failed paths in white
-  with red failure markers, and untested paths separately.
-- [ ] Place a failure marker on a component or connection only when the test
-  identifies its location; otherwise mark the path as failed without implying
-  a diagnosis. Keep detailed test results and log paths available, and provide
-  a readable plain-text fallback when colors are unsupported.
 
 ## UDP receive performance
 
