@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ type MessageCacheEntry struct {
 	val       []byte
 	topic     string
 	partition int32
+	complete  func(error)
 }
 
 type MessageCache struct {
@@ -39,6 +41,8 @@ type MessageCache struct {
 var (
 	cache               = MessageCache{entries: make([]MessageCacheEntry, 0)}
 	producer            Producer
+	producerContext     context.Context
+	cancelProducer      context.CancelFunc
 	status              func(string)
 	doneChan            chan struct{}
 	wg                  sync.WaitGroup
@@ -61,6 +65,10 @@ func SetProducer(p Producer, cfgBatchSize int, updateStatus ...func(string)) {
 	stopBackgroundThread()
 	cache.mu.Lock()
 	producer = p
+	if cancelProducer != nil {
+		cancelProducer()
+	}
+	producerContext, cancelProducer = context.WithCancel(context.Background())
 	status = nil
 	if len(updateStatus) > 0 {
 		status = updateStatus[0]
@@ -144,6 +152,10 @@ func MemoryPressureActive() bool  { return memoryPressure.Load() }
 func MemoryPressureDrops() uint64 { return memoryPressureDrops.Load() }
 
 func WriteToKafka(key, topic string, partition int32, val []byte) error {
+	return WriteToKafkaConfirmed(key, topic, partition, val, nil)
+}
+
+func WriteToKafkaConfirmed(key, topic string, partition int32, val []byte, complete func(error)) error {
 	cache.mu.Lock()
 	for cache.running && !memoryPressure.Load() && len(cache.entries) >= batchSize {
 		cacheSpace.Wait()
@@ -158,7 +170,7 @@ func WriteToKafka(key, topic string, partition int32, val []byte) error {
 		dropKafkaMessages(&kgo.Record{Topic: topic, Key: []byte(key), Partition: partition}, ErrDispatcherUnavailable, 1)
 		return ErrDispatcherUnavailable
 	}
-	enqueueLocked(key, topic, partition, val)
+	enqueueLocked(key, topic, partition, val, complete)
 	cache.mu.Unlock()
 	return nil
 }
@@ -176,15 +188,19 @@ func TryWriteToKafka(key, topic string, partition int32, val []byte) error {
 	return nil
 }
 
-func enqueueLocked(key, topic string, partition int32, val []byte) {
+func enqueueLocked(key, topic string, partition int32, val []byte, completion ...func(error)) {
 	copyVal := make([]byte, len(val))
 	copy(copyVal, val)
-	cache.entries = append(cache.entries, MessageCacheEntry{
+	entry := MessageCacheEntry{
 		key:       key,
 		val:       copyVal,
 		topic:     topic,
 		partition: partition,
-	})
+	}
+	if len(completion) > 0 {
+		entry.complete = completion[0]
+	}
+	cache.entries = append(cache.entries, entry)
 	if len(cache.entries) == batchSize {
 		signalBatch()
 	}
@@ -208,6 +224,10 @@ func sendBatch() {
 	cache.entries = nil
 	cache.sending += n
 	p := producer
+	produceCtx := producerContext
+	if produceCtx == nil {
+		produceCtx = context.Background()
+	}
 	cacheSpace.Broadcast()
 	cache.mu.Unlock()
 
@@ -215,6 +235,7 @@ func sendBatch() {
 	for i, message := range toSend {
 		if deliveryFailures.Load() != failures {
 			dropKafkaMessages(nil, ErrDispatcherUnavailable, len(toSend)-i)
+			notifyDropped(toSend[i:], ErrDispatcherUnavailable)
 			break
 		}
 		if p != nil {
@@ -224,11 +245,21 @@ func sendBatch() {
 				Value:     message.val,
 				Partition: message.partition,
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(produceCtx, 5*time.Second)
 			p.Produce(ctx, record, func(record *kgo.Record, err error) {
 				cancel()
+				if record == nil && err == nil {
+					err = errors.New("Kafka delivery callback omitted the record")
+				}
 				reportKafkaDelivery(record, err)
+				if message.complete != nil {
+					message.complete(err)
+				}
 			})
+		} else {
+			dropKafkaMessages(nil, ErrDispatcherUnavailable, len(toSend)-i)
+			notifyDropped(toSend[i:], ErrDispatcherUnavailable)
+			break
 		}
 	}
 	cache.mu.Lock()
@@ -263,14 +294,17 @@ func reportKafkaDelivery(record *kgo.Record, err error) {
 
 func dropKafkaMessages(record *kgo.Record, err error, count int) {
 	missingTopic := record != nil && errors.Is(err, kerr.UnknownTopicOrPartition)
+	var dropped []MessageCacheEntry
 	if !missingTopic {
 		deliveryFailures.Add(1)
 		cache.mu.Lock()
 		count += len(cache.entries)
+		dropped = cache.entries
 		cache.entries = nil
 		cacheSpace.Broadcast()
 		cache.mu.Unlock()
 	}
+	notifyDropped(dropped, err)
 	total := deliveryDrops.Add(uint64(count))
 	updateKafkaStatus("Kafka producer error: " + err.Error())
 	params := []logging.Attr{
@@ -287,6 +321,14 @@ func dropKafkaMessages(record *kgo.Record, err error, count int) {
 		template = "Kafka topic unavailable: topic={messaging.destination.name}; dropped events={airgap.dropped.events}; latest error={error.message}"
 	}
 	Logger.ErrorT(logging.Event(logging.EventKafkaProduce, logging.Failure()), template, params...)
+}
+
+func notifyDropped(entries []MessageCacheEntry, err error) {
+	for _, entry := range entries {
+		if entry.complete != nil {
+			entry.complete(err)
+		}
+	}
 }
 
 func updateKafkaStatus(message string) {
@@ -308,20 +350,59 @@ func FlushCache() {
 }
 
 func CloseProducer() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := CloseProducerContext(ctx); err != nil {
+		Logger.Errorf(logging.Event(logging.EventKafkaProduce).Merge(logging.Err(err)), "Failed to flush Kafka producer: %v", err)
+	}
+}
+
+// AbortProducer also releases receiver callbacks waiting for dispatcher space.
+// It does not join the dispatcher, so it is safe in a deadline callback.
+func AbortProducer() {
+	cache.mu.Lock()
+	if !cache.running {
+		if cancelProducer != nil {
+			cancelProducer()
+		}
+		cache.mu.Unlock()
+		return
+	}
+	cache.running = false
+	if cancelProducer != nil {
+		cancelProducer()
+	}
+	count := len(cache.entries)
+	cache.entries = nil
+	cacheSpace.Broadcast()
+	cache.mu.Unlock()
+	dropKafkaMessages(nil, context.DeadlineExceeded, count)
+}
+
+func CloseProducerContext(ctx context.Context) error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
+	before := deliveryDrops.Load()
+	stopAbort := context.AfterFunc(ctx, AbortProducer)
+	defer stopAbort()
 	stopBackgroundThread()
 	cache.mu.Lock()
 	p := producer
 	producer = nil
 	status = nil
 	cache.mu.Unlock()
+	var err error
 	if p != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := p.Flush(ctx); err != nil {
-			Logger.Errorf(logging.Event(logging.EventKafkaProduce).Merge(logging.Err(err)), "Failed to flush Kafka producer: %v", err)
-		}
+		err = p.Flush(ctx)
 		p.Close()
 	}
+	cache.mu.Lock()
+	if cancelProducer != nil {
+		cancelProducer()
+	}
+	cache.mu.Unlock()
+	if dropped := deliveryDrops.Load() - before; dropped > 0 {
+		err = errors.Join(err, fmt.Errorf("%d Kafka records failed or were dropped during shutdown", dropped))
+	}
+	return errors.Join(err, ctx.Err())
 }

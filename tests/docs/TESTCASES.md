@@ -3570,17 +3570,19 @@ missing or duplicate messages in that run. The verifier checks the real
 downstream sequence; the generic timer-service verdict is not evidence of
 delivery.
 
-The current TCP protocol has no application-level delivery acknowledgment.
-A successful socket write is not proof that downstream processed the event,
+This testcase uses legacy TCP mode (`tcpAckMode=0`) without application-level
+delivery acknowledgements. A successful socket write is not proof that downstream processed the event,
 so this test does not establish a universal no-loss guarantee for in-flight
-messages during shutdown or failure.
+messages during shutdown or failure. TC-57 separately verifies opt-in
+Kafka-confirmed application acknowledgements.
 
-On orderly shutdown, downstream closes the TCP listener and active
-connections before its two-second flush delay. Keeping the listener open
-after handlers stop reading lets upstream reconnect and write events that
-are discarded. The local regression test
-`TestTCPShutdownClosesListenerBeforeFlushDelay` checks this shutdown ordering;
-it does not replace the Docker restart/delivery test.
+On orderly shutdown, downstream closes the TCP listener, drains active
+connections and waits for Kafka delivery within `tcpShutdownTimeoutMs`.
+Keeping the listener open after handlers stop reading would let upstream
+reconnect and write events that are discarded. The local regression tests
+`TestTCPShutdownDrainsBufferedFrames` and
+`TestTCPShutdownBoundsIdleConnectionsAndConcurrentCalls` check draining and
+deadline behavior; they do not replace the Docker restart/delivery test.
 
 **Chain run (Docker).**
 
@@ -5583,6 +5585,8 @@ logFileName=/var/log/airgap/upstream.log
 
 1. Build the Linux binaries, the load helper, and a downstream binary built
    with the non-default `airgap_logrotate_leak` tag for the negative control.
+   `AIRGAP_BIN_DIR` overrides the normal binary build/mount directory so an
+   isolated rerun need not replace binaries used by another active suite.
 2. Start Kafka with `source`, `transfer` and `airgap-internal` topics, then
    the UDP downstream and upstream.
 3. Produce eight 1 KiB records and wait for group `tc35-Rotate` to reach lag
@@ -5595,7 +5599,7 @@ logFileName=/var/log/airgap/upstream.log
    file, including compressed and removed files reported as `(deleted)`.
 7. Require the post-reload record `SIGHUP handling completed` in the new log.
 8. Start a second upstream in the same consumer group to force a rebalance,
-   then require `[SARAMA]` records in the new log while the digest of the
+   then require franz-go partition-assignment records in the new log while the digest of the
    rotated file stays unchanged.
 9. Require upstream and downstream to remain running with zero restarts.
 
@@ -5616,7 +5620,9 @@ process survival: both running with zero restarts
 
 The negative control runs once, with a downstream binary built using the
 non-default `airgap_logrotate_leak` tag. That build keeps the replaced
-descriptor open, reproducing the reported defect. After a single rotation and
+descriptor open and retains the file object so Go's garbage collector cannot
+close it nondeterministically. This affects only the tagged test build, never
+the normal binaries. After a single rotation and
 reload it must retain a descriptor to the rotated file:
 
 ```text
@@ -6901,8 +6907,8 @@ Pacing does not change `eps` or require a return path across the diode.
 * No UDP calibration or exposed host Kafka ports; does not support `-pause`.
 
 Compiles Linux upstream/resend binaries and focused Go test binaries. Isolated
-Docker tests verify source-ID configuration and stable generated identities,
-the exact confirmation gate, startup/discovered-topic underscore rejection,
+Docker tests verify default/configured source IDs across restarts without
+identity files or confirmation, startup/discovered-topic underscore rejection,
 normal/encrypted/empty/lost-event IDs, source routing, and bundle scoping.
 One-to-one upstream topic translations are reversed for resend reads and
 restored in retransmitted IDs.
@@ -6922,3 +6928,65 @@ The focused Linux tests also inject 10,000 producer failures with changing
 topics, IDs and error causes: queued events must be discarded, producer
 admission must have a deadline, and failures must produce an initial
 ERROR plus a repeat summary rather than per-event log output.
+
+## TC-56 — Graceful TCP shutdown
+
+* Runner: `./run-testcases.sh --log-dir tmp/logs 56`
+* Isolated Kafka broker and Linux binaries; no exposed host ports or UDP
+  calibration. Does not support `-pause`.
+
+Concurrent upstream/downstream SIGTERM must drain all four already-fetched
+source records and commit offset 4. This is tested with legacy socket-write
+delivery and ACK-every-20 delivery, including a partial ACK batch.
+
+An unavailable peer with a 200 ms drain budget must report incomplete shutdown
+and leave unsent source offsets uncommitted. A paused Kafka broker checks that
+downstream reports incomplete delivery without extending its 200 ms budget.
+Focused Go tests also cover blocked writes, pacing cancellation and failed
+application ACKs during shutdown.
+
+## TC-57 — Kafka-confirmed TCP acknowledgements
+
+* Runner: `./run-testcases.sh --log-dir tmp/logs 57`
+* No UDP calibration, exposed host ports or LogGenerator dependency.
+* Does not support `-pause`; the runner controls only its own isolated broker.
+
+Compiles Linux upstream/downstream binaries and a Go integration-test binary.
+A dedicated Kafka broker exercises source Kafka -> upstream -> TCP ->
+downstream -> destination Kafka, verifying payloads, source identities and
+actual committed source offsets.
+
+The batch sweep tests sizes **1, 16, 32, 64 and 128**, sending 257 events to
+include partial batches. A forwarding proxy measures production ACK p50/p95/max
+latency and peak outstanding event identities, bounded at 256. Every source
+offset must be committed only after receiving its Kafka-confirmed ACK. These
+small local runs are calibration smoke evidence, not capacity recommendations.
+
+Failure scenarios use ACK-every-20 and verify no source offset advancement:
+
+* A one-replica destination requiring `min.insync.replicas=2` rejects
+  `acks=all` production.
+* The broker is paused after source records have been fetched, while the TCP
+  connection remains usable; queued/unconfirmed events must not be acknowledged.
+* A downstream with application ACKs disabled rejects an ACK-requesting
+  upstream without a socket-write fallback.
+* A proxy forwards negotiation but discards production ACKs. Kafka persistence
+  alone cannot advance source offsets. Upstream is killed abruptly; restarting
+  with the return
+  channel restored must replay all 20 events and commit offset 20 only after
+  ACKs; destination offsets must prove the additional replay.
+* A downstream crash after negotiation but before production leaves source
+  offsets uncommitted; restarting both endpoints must deliver all 20 events.
+
+An additional mid-transfer crash case sends 257 events with `tcpAckMode=20`.
+A proxy allows exactly 37 events into downstream Kafka, then holds the rest.
+Downstream is killed abruptly; source commits must not exceed those 37 events.
+Only downstream is restarted, while the same upstream process stays running
+and reconnects automatically. The destination must contain every one of the
+257 event identities and the source must commit offset 257. Duplicate
+destination records are permitted; missing events are not.
+
+Mode `0` retains legacy socket-write delivery; mode `1` confirms each event.
+Mode `1` and mode `128` are also tested with a negotiated one-event window.
+An ACK-enabled downstream also accepts a legacy upstream. The test intentionally
+uses one broker for functional checks, not replicated-durability certification.

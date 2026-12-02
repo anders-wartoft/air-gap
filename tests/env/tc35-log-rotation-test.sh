@@ -86,9 +86,10 @@ rotate_and_reload() {
 }
 
 echo "TC-35: building Linux binaries, including the leaking negative control"
-mkdir -p ../../target/linux-amd64 "$TC35_LEAK_BIN"
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ../../target/linux-amd64/upstream ../../src/cmd/upstream
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ../../target/linux-amd64/downstream ../../src/cmd/downstream
+BIN_DIR="${AIRGAP_BIN_DIR:-../../target/linux-amd64}"
+mkdir -p "$BIN_DIR" "$TC35_LEAK_BIN"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$BIN_DIR/upstream" ../../src/cmd/upstream
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$BIN_DIR/downstream" ../../src/cmd/downstream
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags airgap_logrotate_leak \
     -o "$TC35_LEAK_BIN/downstream" ../../src/cmd/downstream
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$WORK/airgap-load" ./lib/loadgen

@@ -1,3 +1,3 @@
 package version
 
-var GitVersion = "0.2.2-SNAPSHOT"
+var GitVersion = "0.2.1-SNAPSHOT"

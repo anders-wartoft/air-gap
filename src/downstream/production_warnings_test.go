@@ -26,6 +26,10 @@ func TestProductionWarningsLifecycle(t *testing.T) {
 			productiontest.Lifecycle(t, "TestProductionWarningsProcessHelper",
 				"id=test\nnic=lo0\ntarget=null\ntargetIP=127.0.0.1\ntargetPort=0\nmtu=1500\nlogLevel=ERROR\n", signal)
 		})
+		t.Run("TCP "+signal.String(), func(t *testing.T) {
+			productiontest.Lifecycle(t, "TestProductionWarningsProcessHelper",
+				"id=test\nnic=lo0\ntarget=null\ntransport=tcp\ntargetIP=127.0.0.1\ntargetPort=0\nmtu=1500\nlogLevel=DEBUG\ntcpShutdownTimeoutMs=200\n", signal)
+		})
 	}
 	t.Run("file logging", func(t *testing.T) {
 		output := productiontest.Lifecycle(t, "TestProductionWarningsProcessHelper",

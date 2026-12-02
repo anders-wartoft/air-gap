@@ -126,7 +126,7 @@ func ReadUpstreamWithFranz(ctx context.Context, name string, offsetSeconds int, 
 	delay := -time.Duration(offsetSeconds) * time.Second
 	for ctx.Err() == nil {
 		err := runFranzConsumer(ctx, opts, delay, settings.ChannelBufferSize, deliver, settings.BeforeMessage,
-			func(err error) { fail(err, 0) }, healthy, assigned)
+			func(err error) { fail(err, 0) }, healthy, assigned, settings)
 		if ctx.Err() != nil {
 			return
 		}
@@ -159,9 +159,26 @@ func ReadFromKafka(name string, offsetSeconds int, brokers, topics, group, times
 func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, pollLimit int,
 	deliver func(string, []byte, time.Time, []byte) bool, admit func(context.Context) error,
 	reportError func(error), healthy, assigned func(),
+	confirmation ...ConsumerSettings,
 ) error {
+	var settings ConsumerSettings
+	if len(confirmation) > 0 {
+		settings = confirmation[0]
+	}
+	pollContext := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	jobParent := ctx
+	cancelDelivery := func() {}
+	draining := settings.DeliveryContext != nil
+	if draining {
+		jobParent, cancelDelivery = context.WithCancel(settings.DeliveryContext)
+	}
+	defer cancelDelivery()
+	fail := func(err error) {
+		cancel(err)
+		cancelDelivery()
+	}
 	jobs := make(map[franzPartition]franzDelivery)
 	stop := func(partitions map[string][]int32) {
 		for topic, ids := range partitions {
@@ -185,6 +202,9 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) { assigned() }),
 		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, partitions map[string][]int32) {
 			stop(partitions)
+			if draining && pollContext.Err() != nil {
+				return // Final shutdown commits are made with the remaining drain budget.
+			}
 			commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if err := cl.CommitMarkedOffsets(commitCtx); err != nil {
@@ -197,7 +217,22 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 	if err != nil {
 		return err
 	}
-	defer cl.CloseAllowingRebalance()
+	defer func() {
+		if draining && pollContext.Err() != nil {
+			commitCtx, cancelCommit := context.WithTimeout(jobParent, 5*time.Second)
+			if err := cl.CommitMarkedOffsets(commitCtx); err != nil {
+				reportError(fmt.Errorf("commit delivered Kafka offsets on shutdown: %w", err))
+			}
+			cancelCommit()
+			cl.AllowRebalance()
+			leaveCtx, cancelLeave := context.WithTimeout(jobParent, 5*time.Second)
+			if err := cl.LeaveGroupContext(leaveCtx); err != nil {
+				reportError(fmt.Errorf("leave Kafka group on shutdown: %w", err))
+			}
+			cancelLeave()
+		}
+		cl.CloseAllowingRebalance()
+	}()
 	if err := cl.Ping(ctx); err != nil {
 		return fmt.Errorf("connect Kafka consumer: %w", err)
 	}
@@ -212,7 +247,7 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 				reportError(failure.Err)
 				if errors.Is(failure.Err, kerr.TopicAuthorizationFailed) || errors.Is(failure.Err, kerr.GroupAuthorizationFailed) ||
 					errors.Is(failure.Err, kerr.ClusterAuthorizationFailed) || !RetryableStartupError(failure.Err) {
-					cancel(failure.Err)
+					fail(failure.Err)
 				}
 			}
 		}
@@ -226,16 +261,19 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 					return
 				}
 				key := franzPartition{part.Topic, part.Partition}
-				jobCtx, jobCancel := context.WithCancel(ctx)
+				jobCtx, jobCancel := context.WithCancel(jobParent)
 				done := make(chan struct{})
 				completed = append(completed, done)
 				jobs[key] = franzDelivery{jobCancel, done}
 				go func(records []*kgo.Record) {
 					defer close(done)
 					defer jobCancel()
-					if err := deliverFranzBatch(jobCtx, delay, records, admit, deliver, cl.MarkCommitRecords); err != nil {
+					if err := deliverFranzBatch(jobCtx, delay, records, admit, deliver, cl.MarkCommitRecords, confirmation...); err != nil {
 						if jobCtx.Err() == nil {
-							cancel(err)
+							if draining && pollContext.Err() != nil {
+								reportError(err)
+							}
+							fail(err)
 						}
 					}
 				}(part.Records)
@@ -253,9 +291,42 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 
 func deliverFranzBatch(ctx context.Context, delay time.Duration, records []*kgo.Record,
 	admit func(context.Context) error, deliver func(string, []byte, time.Time, []byte) bool, mark func(...*kgo.Record),
-) error {
+	confirmation ...ConsumerSettings,
+) (err error) {
+	var settings ConsumerSettings
+	if len(confirmation) > 0 {
+		settings = confirmation[0]
+	}
+	window := max(1, settings.DeliveryWindow)
+	var pending []*kgo.Record
+	hole := false
 	var lastDelivered *kgo.Record
+	confirmOne := func() error {
+		record := pending[0]
+		pending = pending[1:]
+		if err := settings.ConfirmDelivery(ctx, record); err != nil {
+			hole = true
+			return fmt.Errorf("%w: Kafka record %s_%d_%d has no downstream confirmation: %w",
+				errKafkaRecordDelivery, record.Topic, record.Partition, record.Offset, err)
+		}
+		lastDelivered = record
+		return nil
+	}
 	defer func() {
+		if settings.ConfirmDelivery != nil {
+			for !hole && len(pending) > 0 {
+				if failure := confirmOne(); failure != nil {
+					err = errors.Join(err, failure)
+				}
+			}
+			if len(pending) > 0 {
+				cleanup, cancel := context.WithCancel(ctx)
+				cancel()
+				for _, record := range pending {
+					settings.ConfirmDelivery(cleanup, record)
+				}
+			}
+		}
 		if lastDelivered != nil {
 			mark(lastDelivered)
 		}
@@ -279,7 +350,16 @@ func deliverFranzBatch(ctx context.Context, delay time.Duration, records []*kgo.
 		if !deliver(id, record.Key, record.Timestamp, record.Value) {
 			return fmt.Errorf("%w: Kafka record %s was not delivered; retrying from committed offset", errKafkaRecordDelivery, id)
 		}
-		lastDelivered = record
+		if settings.ConfirmDelivery == nil {
+			lastDelivered = record
+		} else {
+			pending = append(pending, record)
+			if len(pending) >= window {
+				if err := confirmOne(); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }

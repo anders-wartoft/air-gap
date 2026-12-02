@@ -226,6 +226,15 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertRegex(overview, r"\n {16}\[Kafka gaps\] -> \[create\] -> \[File\] \(PASS, \d+s\)")
         self.assertRegex(overview, r"\n {16}\[File\] \+ \[Kafka\] -> \[resend\] -> UDP -> \[downstream\] -> \[Kafka\] \(PASS, \d+s\)")
 
+    def test_tc55_includes_source_scoped_udp_resend_path(self):
+        shutil.copy2(
+            HERE / "testcases/55.env", self.runner / "testcases/55.env",
+        )
+        completed = self.run_batch("55")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        overview = completed.stdout.split("─── chain summary ───", 1)[1]
+        self.assertIn("[File] + [Kafka] -> [resend] -> UDP -> [downstream] -> [Kafka]", overview)
+
     def test_tc52_maps_only_configured_protocols(self):
         shutil.copy2(HERE / "testcases/52.env", self.runner / "testcases/52.env")
         self.environment.pop("TC52_PACING_COMPARISON", None)
@@ -423,6 +432,71 @@ class BatchRunnerTests(unittest.TestCase):
             "1=4", "3=4", "2=4",
         ])
         self.assertIn("4 workers", (self.root / "logs/overview.log").read_text())
+
+    def stub_container_cleanup(self):
+        (self.root / "docker").write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "%s\\n" "$*" >> docker-calls\n'
+            'if [[ "$1" == ps || "$1" == stop || "$1" == rm ]]; then\n'
+            '  [[ "${STUB_CLEANUP_FAIL:-}" != "$1" ]] || exit 9\n'
+            '  if [[ "$1" == ps ]]; then\n'
+            '    printf "%s\\n" "${STUB_CONTAINERS:-}"\n'
+            '  else\n'
+            '    printf "cleanup-%s\\n" "$1" >> pacing-calls\n'
+            '  fi\n'
+            'fi\n'
+        )
+
+    def test_container_cleanup_precedes_calibration_and_targets_only_prefix(self):
+        self.stub_container_cleanup()
+        self.environment["STUB_CONTAINERS"] = (
+            "abc airgap-tc02-old-kafka-1\n"
+            "def airgap-tc22-old-upstream-1\n"
+            "ghi other-airgap-tc22-kafka-1\n"
+            "jkl unrelated"
+        )
+        completed = self.run_batch("1")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        calls = (self.runner / "docker-calls").read_text().splitlines()
+        self.assertEqual(calls[:3], [
+            "ps -a --filter name=^/airgap-tc --format {{.ID}} {{.Names}}",
+            "stop --timeout 30 abc def",
+            "rm abc def",
+        ])
+        self.assertEqual((self.runner / "pacing-calls").read_text().splitlines(), [
+            "cleanup-stop", "cleanup-rm", "preflight", "1=10000,14000000,32",
+        ])
+
+    def test_empty_container_cleanup_starts_cases_without_stop_or_remove(self):
+        self.stub_container_cleanup()
+        completed = self.run_batch("3")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        calls = (self.runner / "docker-calls").read_text().splitlines()
+        self.assertTrue(calls[0].startswith("ps -a --filter name=^/airgap-tc "))
+        self.assertFalse(any(call.startswith(("stop ", "rm ")) for call in calls))
+
+    def test_container_cleanup_failure_aborts_before_calibration(self):
+        self.stub_container_cleanup()
+        self.environment["STUB_CONTAINERS"] = "abc airgap-tc02-old-kafka-1"
+        for operation in ("ps", "stop", "rm"):
+            with self.subTest(operation=operation):
+                self.environment["STUB_CLEANUP_FAIL"] = operation
+                completed = self.run_batch("1")
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertIn("container cleanup failed", completed.stderr)
+                self.assertFalse((self.runner / "calls").exists())
+                pacing = self.runner / "pacing-calls"
+                if pacing.exists():
+                    self.assertNotIn("preflight", pacing.read_text())
+
+    def test_container_cleanup_does_not_run_for_help_invalid_or_skip_only(self):
+        self.stub_container_cleanup()
+        for selection, expected_code in (("--help", 0), ("99", 2), ("16,17", 0)):
+            with self.subTest(selection=selection):
+                completed = self.run_batch(selection)
+                self.assertEqual(completed.returncode, expected_code,
+                                 completed.stdout + completed.stderr)
+                self.assertFalse((self.runner / "docker-calls").exists())
 
     def test_failed_or_invalid_preflight_starts_no_cases(self):
         script = self.runner / "calibrate-test-udp.sh"

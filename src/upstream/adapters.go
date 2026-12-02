@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
+	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/udp"
@@ -43,7 +44,7 @@ func kafkaConsumerSettings(config TransferConfiguration) (kafka.ConsumerSettings
 	if config.kafkaRetryInterval <= 0 || int64(config.kafkaRetryInterval) > maxProcessingTimeMs {
 		return kafka.ConsumerSettings{}, fmt.Errorf("kafkaRetryInterval must be between 1 and %d", maxProcessingTimeMs)
 	}
-	return kafka.ConsumerSettings{
+	settings := kafka.ConsumerSettings{
 		FetchDefaultBytes:    int32(config.kafkaFetchDefaultBytes),
 		FetchMaxBytes:        int32(config.kafkaMaxMessageBytes),
 		ChannelBufferSize:    config.kafkaChannelBufferSize,
@@ -51,7 +52,16 @@ func kafkaConsumerSettings(config TransferConfiguration) (kafka.ConsumerSettings
 		LegacyDelayedRead:    !config.kafkaDelayedReadBuffer,
 		StartupRetryInterval: time.Duration(int64(config.kafkaRetryInterval)) * time.Millisecond,
 		TopicPattern:         config.topicPattern != "",
-	}, nil
+	}
+	if config.tcpAck.Enabled() {
+		settings.DeliveryWindow = config.tcpAck.MaxInFlight
+		pollSize := config.tcpAck.BatchSize()
+		if pollSize > config.tcpAck.MaxInFlight {
+			pollSize = config.tcpAck.MaxInFlight
+		}
+		settings.ChannelBufferSize = max(settings.ChannelBufferSize, pollSize)
+	}
+	return settings, nil
 }
 
 func NewKafkaAdapter(config TransferConfiguration) (*KafkaAdapter, error) {
@@ -159,6 +169,10 @@ func (u *UDPAdapter) Close() error {
 
 // TCPAdapter implements TransportClient for TCP connections
 type TCPAdapter struct {
+	draining      bool
+	drainErr      error
+	acks          *tcpack.Client
+	ackSettings   tcpack.Settings
 	conn          net.Conn
 	addr          string
 	mu            sync.Mutex
@@ -169,6 +183,8 @@ type TCPAdapter struct {
 	generation    uint64
 	closed        bool
 	dialMu        sync.Mutex
+	dialContext   context.Context
+	cancelDial    context.CancelFunc
 	lastDial      time.Time
 	retryInterval time.Duration
 	monitorWG     sync.WaitGroup
@@ -400,11 +416,11 @@ func parseCipherSuites(csv string) ([]uint16, error) {
 // Pass a non-nil tlsConfig to enable TLS (including mTLS).
 // It doesn't fail if connection is not immediately available - it will attempt
 // to connect lazily on first message send.
-func NewTCPAdapter(address string, tlsConfig *tls.Config) (*TCPAdapter, error) {
-	return newTCPAdapter(address, tlsConfig, nil, time.Second)
+func NewTCPAdapter(address string, tlsConfig *tls.Config, ack ...tcpack.Settings) (*TCPAdapter, error) {
+	return newTCPAdapter(address, tlsConfig, nil, time.Second, ack...)
 }
 
-func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Manager, retryInterval time.Duration) (*TCPAdapter, error) {
+func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Manager, retryInterval time.Duration, ack ...tcpack.Settings) (*TCPAdapter, error) {
 	adapter := &TCPAdapter{
 		addr:          address,
 		tlsConfig:     tlsConfig,
@@ -412,6 +428,15 @@ func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Man
 		pinned:        manager != nil,
 		retryInterval: retryInterval,
 	}
+	if len(ack) > 0 && ack[0].Enabled() {
+		var err error
+		adapter.ackSettings = ack[0]
+		adapter.acks, err = tcpack.NewClient(ack[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	adapter.dialContext, adapter.cancelDial = context.WithCancel(context.Background())
 
 	// Try to connect immediately, but don't fail if it's not available yet
 	conn, err := adapter.dial()
@@ -428,6 +453,17 @@ func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Man
 		if err := adapter.admit(conn); err != nil {
 			conn.Close()
 			return nil, err
+		}
+		window, err := adapter.negotiateACK(conn)
+		if err != nil {
+			conn.Close()
+			adapter.err = err
+			Logger.Warnf(logging.Event(logging.EventTCPConnection, logging.Failure()).Merge(logging.Err(err)),
+				"TCP ACK negotiation failed; data will not be marked delivered: %v", err)
+			return adapter, nil
+		}
+		if adapter.acks != nil {
+			adapter.acks.Attach(conn, window)
 		}
 		adapter.conn = conn
 		adapter.monitorWG.Add(1)
@@ -578,9 +614,14 @@ func (t *TCPAdapter) dialLimited(config *tls.Config) (net.Conn, error) {
 }
 
 func (t *TCPAdapter) dialConfig(config *tls.Config) (net.Conn, error) {
+	ctx := t.dialContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	if config != nil {
-		dialer := &net.Dialer{Timeout: dialTimeout}
-		conn, err := tls.DialWithDialer(dialer, "tcp", t.addr, config)
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: config}
+		conn, err := tlsDialer.DialContext(ctx, "tcp", t.addr)
 		if err != nil {
 			errStr := err.Error()
 			dialFailure := logging.Event(logging.EventTLSHandshake,
@@ -616,7 +657,7 @@ func (t *TCPAdapter) dialConfig(config *tls.Config) (net.Conn, error) {
 		}
 		return conn, err
 	}
-	return net.DialTimeout("tcp", t.addr, dialTimeout)
+	return dialer.DialContext(ctx, "tcp", t.addr)
 }
 
 // ensureConnected ensures we have a valid connection, attempting to reconnect if needed.
@@ -641,6 +682,15 @@ func (t *TCPAdapter) ensureConnected() bool {
 	t.mu.Unlock()
 
 	conn, err := t.dialLimited(config)
+	window := 0
+	if err == nil {
+		if err = t.admit(conn); err == nil {
+			window, err = t.negotiateACK(conn)
+		}
+		if err != nil {
+			conn.Close()
+		}
+	}
 	if err != nil {
 		t.mu.Lock()
 		t.err = err
@@ -661,11 +711,8 @@ func (t *TCPAdapter) ensureConnected() bool {
 		conn.Close()
 		return true
 	}
-	if err := t.admit(conn); err != nil {
-		t.err = err
-		t.mu.Unlock()
-		conn.Close()
-		return false
+	if t.acks != nil {
+		t.acks.Attach(conn, window)
 	}
 	recovered := t.err != nil
 	t.conn = conn
@@ -690,7 +737,20 @@ func (t *TCPAdapter) monitorConnection(conn net.Conn) {
 	defer t.monitorWG.Done()
 	var buffer [1]byte
 	for {
-		if _, err := conn.Read(buffer[:]); err != nil {
+		var err error
+		if t.acks == nil {
+			_, err = conn.Read(buffer[:])
+		} else {
+			var message tcpack.Message
+			message, err = tcpack.Read(conn)
+			if err == nil {
+				err = t.acks.Receive(conn, message)
+			}
+		}
+		if err != nil {
+			if t.acks != nil {
+				t.acks.Fail(conn, err)
+			}
 			t.mu.Lock()
 			if t.conn != conn {
 				t.mu.Unlock()
@@ -700,7 +760,11 @@ func (t *TCPAdapter) monitorConnection(conn net.Conn) {
 			t.err = err
 			t.forget(conn)
 			t.mu.Unlock()
-			conn.Close()
+			if t.acks != nil {
+				tcpack.CloseSocket(conn)
+			} else {
+				conn.Close()
+			}
 			Logger.Warnf(logging.Event(logging.EventTCPConnection,
 				logging.Failure(),
 				logging.Str("server.address", t.addr),
@@ -756,6 +820,9 @@ func (t *TCPAdapter) sendMessage(msg []byte) error {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		if t.acks != nil {
+			return err // Retry the entire event on a new connection, not an isolated fragment.
+		}
 		// Connection error - try to reconnect and resend
 		if reconnectErr := t.reconnect(conn); reconnectErr != nil {
 			return fmt.Errorf("failed to send message over TCP: %w", err)
@@ -897,6 +964,14 @@ func (t *TCPAdapter) writeSendBatch(batch []*tcpSendRequest) {
 	if err == nil {
 		err = io.ErrShortWrite
 	}
+	if t.acks != nil {
+		for _, request := range batch {
+			request.err = err
+		}
+		t.acks.Fail(conn, err)
+		tcpack.CloseSocket(conn)
+		return
+	}
 	reconnectErr := t.reconnect(conn)
 	position := 0
 	for _, request := range batch {
@@ -915,6 +990,22 @@ func (t *TCPAdapter) writeSendBatch(batch []*tcpSendRequest) {
 
 // Close closes the TCP connection
 func (t *TCPAdapter) Close() error {
+	return t.CloseContext(context.Background())
+}
+
+func (t *TCPAdapter) Abort() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return t.CloseContext(ctx)
+}
+
+func (t *TCPAdapter) CloseContext(ctx context.Context) error {
+	if t.acks != nil {
+		t.acks.Close()
+	}
+	if t.cancelDial != nil {
+		t.cancelDial()
+	}
 	if t.pinManager != nil {
 		t.pinManager.StopAging()
 	}
@@ -928,8 +1019,21 @@ func (t *TCPAdapter) Close() error {
 	t.mu.Unlock()
 	var err error
 	if conn != nil {
-		err = conn.Close()
+		raw := conn
+		if tlsConn, ok := conn.(*tls.Conn); ok {
+			raw = tlsConn.NetConn()
+		}
+		stopAbort := context.AfterFunc(ctx, func() { raw.Close() })
+		if ctx.Err() != nil {
+			err = raw.Close()
+		} else {
+			err = conn.Close()
+		}
+		stopAbort()
 	}
 	t.monitorWG.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }

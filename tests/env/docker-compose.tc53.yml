@@ -30,8 +30,8 @@ services:
       AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     entrypoint: ["/airgap/bin/downstream", "/airgap/work/downstream.properties"]
     volumes:
-      - ${TC53_WORK}/bin:/airgap/bin:ro
-      - ${TC53_WORK}:/airgap/work:ro
+      - ${TC53_WORK}/bin:/airgap/bin:ro,z
+      - ${TC53_WORK}:/airgap/work:ro,z
   driver:
     image: ${AIRGAP_BASE_IMAGE}
     mem_limit: 512m
@@ -49,5 +49,5 @@ services:
       - --drain-timeout=${TC53_DRAIN_TIMEOUT}s
       - --summary=/airgap/results/summary.json
     volumes:
-      - ${TC53_WORK}:/airgap/work:ro
-      - ${TC53_RESULTS}:/airgap/results
+      - ${TC53_WORK}:/airgap/work:ro,z
+      - ${TC53_RESULTS}:/airgap/results:z

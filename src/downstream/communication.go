@@ -287,9 +287,13 @@ func connectToKafka(ctx context.Context, config TransferConfiguration) error {
 	if err != nil {
 		return err
 	}
+	requiredAcks := kgo.LeaderAck()
+	if config.tcpAck.Enabled() {
+		requiredAcks = kgo.AllISRAcks()
+	}
 	opts = append(opts,
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
-		kgo.RequiredAcks(kgo.LeaderAck()),
+		kgo.RequiredAcks(requiredAcks),
 		kgo.DisableIdempotentWrite(),
 		kgo.MaxProduceRequestsInflightPerBroker(5),
 		kgo.RecordRetries(3),

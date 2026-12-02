@@ -12,7 +12,7 @@ import unittest
 
 
 HERE = Path(__file__).resolve().parent
-TRANSFER_OVERRIDES = {"tc34", "tc35", "tc40", "tc43", "tc44", "tc45"}
+TRANSFER_OVERRIDES = {"tc34", "tc35", "tc40", "tc43", "tc44", "tc45", "tc49"}
 
 
 @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI is required")
@@ -25,9 +25,16 @@ class ComposePortabilityTests(unittest.TestCase):
             key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ
         }
         cls.environment["COMPOSE_PROJECT_NAME"] = "airgap-tc08-portability"
+        cls.environment.update({
+            "KAFKA_IMAGE": "docker.io/confluentinc/confluent-local:7.6.1",
+            "AIRGAP_BASE_IMAGE": "docker.io/library/rockylinux:9",
+            "DOWNSTREAM_BASE_IMAGE": "docker.io/library/rockylinux:9",
+        })
         for name in (
             "TC_WORK", "TC27_WORK_DIR", "TC30_WORK", "TC31_WORK", "TC32_WORK",
             "TC33_WORK", "TC35_LEAK_BIN", "TC38_WORK", "TC39_WORK", "TC48_WORK",
+            "TC49_LOG_DIR",
+            "TC52_WORK", "TC52_RESULTS", "TC53_WORK", "TC53_RESULTS",
         ):
             cls.environment[name] = cls.temporary.name
         cls.models = {}
@@ -37,6 +44,8 @@ class ComposePortabilityTests(unittest.TestCase):
             ]
             if path.stem.split(".")[-1] in TRANSFER_OVERRIDES:
                 command += ["-f", str(HERE / "docker-compose.kafka-transfer.yml")]
+            elif path.stem.split(".")[-1] == "tc50":
+                command += ["-f", str(HERE / "docker-compose.yml")]
             command += ["-f", str(path), "config", "--format", "json"]
             completed = subprocess.run(
                 command, cwd=HERE, env=cls.environment, capture_output=True,
@@ -96,8 +105,12 @@ class ComposePortabilityTests(unittest.TestCase):
         self.assertEqual(main["networks"]["airgap"]["name"], "airgap-tc08-portability_airgap")
         for filename, model in self.models.items():
             if filename != "docker-compose.yml":
-                for service in model["services"].values():
-                    self.assertNotIn("container_name", service, filename)
+                for name, service in model["services"].items():
+                    if filename == "docker-compose.tc50.yml" and name in main["services"]:
+                        self.assertEqual(service.get("container_name"),
+                                         main["services"][name].get("container_name"))
+                    else:
+                        self.assertNotIn("container_name", service, filename)
 
     def test_application_images_are_project_scoped_with_matching_build_bases(self):
         for filename, model in self.models.items():
@@ -108,6 +121,12 @@ class ComposePortabilityTests(unittest.TestCase):
                     continue
                 with self.subTest(file=filename, service=name):
                     self.assertTrue(image.startswith("localhost/airgap-tc08-portability-"), image)
+                    if "build" not in service:
+                        self.assertTrue(any(
+                            other.get("image") == image and "build" in other
+                            for other in model["services"].values()
+                        ), f"{name} must reuse an image built by this project")
+                        continue
                     self.assertEqual(service["pull_policy"], "build")
                     base = service["build"]["args"]["BASE_IMAGE"]
                     if image in images:
@@ -122,6 +141,7 @@ class ComposePortabilityTests(unittest.TestCase):
 
     def test_role_image_overrides_reach_every_service(self):
         overrides = {
+            "AIRGAP_BASE_IMAGE": "example.org/test/base:override",
             "UPSTREAM_BASE_IMAGE": "example.org/test/upstream:override",
             "DOWNSTREAM_BASE_IMAGE": "example.org/test/downstream:override",
             "KAFKA_IMAGE": "example.org/test/kafka:override",
@@ -137,6 +157,8 @@ class ComposePortabilityTests(unittest.TestCase):
             command = ["docker", "compose", "--env-file", os.devnull, "--profile", "*"]
             if Path(filename).stem.split(".")[-1] in TRANSFER_OVERRIDES:
                 command += ["-f", str(HERE / "docker-compose.kafka-transfer.yml")]
+            elif Path(filename).stem.split(".")[-1] == "tc50":
+                command += ["-f", str(HERE / "docker-compose.yml")]
             command += ["-f", str(HERE / filename), "config", "--format", "json"]
             completed = subprocess.run(
                 command, cwd=HERE, env={**self.environment, **overrides},
@@ -152,6 +174,8 @@ class ComposePortabilityTests(unittest.TestCase):
                             "UPSTREAM" if "upstream" in name or name == "resend" else "DOWNSTREAM"
                         )
                         self.assertEqual(after["build"]["args"]["BASE_IMAGE"], overrides[f"{role}_BASE_IMAGE"])
+                    elif before.get("image", "").startswith("localhost/"):
+                        self.assertEqual(after["image"], before["image"])
                     elif "image" in before:
                         self.assertNotEqual(before["image"], after["image"], name)
 

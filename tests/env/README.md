@@ -64,8 +64,13 @@ add a descriptive suffix to their parent project's name. Docker-run helpers
 carry the same project label. Runners print their project name, and paused
 stacks print inspection/teardown instructions using it.
 
-Batch cleanup targets only the current case's project, never another run's
-stack. Export the printed `COMPOSE_PROJECT_NAME` when inspecting or explicitly
+Before calibration or testcase execution, `run-testcases.sh` stops and removes
+**all containers whose names start with `airgap-tc`**, including retained stacks
+from other runs. Volumes and images are preserved; cleanup failure aborts the
+batch. Help, invalid selections and skip-only batches do not perform cleanup.
+Do not run batches concurrently with other numbered testcases.
+After each testcase, teardown targets only the current case's project.
+Export the printed `COMPOSE_PROJECT_NAME` when inspecting or explicitly
 reusing a retained stack; leave it unset for a fresh independent run.
 Project-scoped names do not remove other concurrency constraints: TC-16 uses
 fixed host-network ports, TC-46's published broker port is configurable, and

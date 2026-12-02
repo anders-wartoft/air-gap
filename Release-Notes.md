@@ -8,10 +8,24 @@
   deduplication, gaps and resend. Independent Kafka sources can use identical
   topic, partition and offset values without colliding. Source-ID mode defaults
   to disabled, retaining legacy identities and routing.
-- Upstream accepts a configured `sourceId` or generates and persists a random
-  six-digit ID. Generated IDs require operator verification of uniqueness and
-  confirmation of the exact value before transmission. Redundant upstreams
-  reading the same logical Kafka source must share one ID.
+- `sourceId` defaults to `default`; configure a distinct stable ID for each
+  independent logical Kafka source when combining multiple sources.
+  Redundant upstreams reading the same source must share its ID. Centrally
+  managed deployments can use short IDs such as `A` and `B` to reduce
+  per-fragment wire overhead.
+- For independently configured flows, recommend an eight-character random
+  ASCII `sourceId` (eight bytes): use letters and digits, optionally `-` and
+  `.`. Other special characters, including `_`, are not supported because the
+  ID becomes part of a Kafka topic name. Eight alphanumeric characters provide
+  about 218 trillion combinations; collisions are unlikely, not impossible,
+  so verify uniqueness within the deployment. Keep existing deployed IDs stable.
+- Removed automatic source-ID generation, identity files and confirmation.
+  Existing installations using a generated ID must explicitly configure that
+  same value as `sourceId` before upgrading, then remove `sourceIdFile` and
+  `sourceIdConfirmed` settings. Old identity files are no longer read.
+  Changing an ID is a namespace migration, not a routine configuration change:
+  deduplication sees a different source and recovery must use the original ID
+  for old data.
 - Upstream `topicPattern` discovers new Kafka topics without reconfiguration.
   It requires source-ID mode and is an alternative to the explicit topic list.
 - Downstream creates source-specific raw topics named
@@ -51,6 +65,37 @@
   `AIRGAP_LOG_REPEAT_INTERVAL=60000` for one-minute summaries; the default remains
   `10000` milliseconds, and `0` disables suppression. Topic-provisioning failures
   report at ERROR level at most once per minute.
+
+### Optional TCP application acknowledgements
+
+- Added opt-in Kafka-confirmed TCP ACKs: `tcpAckMode=0` is the upstream
+  and downstream default, retaining legacy socket-write delivery; `1` confirms
+  each event and larger positive values batch confirmations. Negative values
+  are invalid. Start opt-in installations at `32`, with a 10 ms partial flush,
+  256 in-flight events and a five-second deadline.
+- ACK-requesting upstreams never fall back to socket-write delivery. Disabled
+  or unsupported downstreams, Kafka failures and lost ACKs leave unconfirmed
+  source offsets uncommitted. ACK-enabled downstreams still accept legacy
+  connections with their existing guarantees.
+- ACK-enabled producers use `acks=all`. Recommend replication factor >=3 and
+  `min.insync.replicas` >=2; retries and restart replay can produce duplicates.
+- Added TC-57 with real Kafka and upstream/downstream binaries, covering ACK
+  batch sizes 1/16/32/64/128, Kafka rejection and unavailability, legacy peers,
+  lost return-channel ACKs and restart replay. Mid-transfer downstream crashes
+  also verify automatic recovery without restarting upstream: duplicates are
+  allowed, but every source event must arrive.
+
+### Graceful TCP shutdown
+
+- SIGTERM stops source polling/listening and drains accepted TCP/Kafka work,
+  including application ACK waits. `tcpShutdownTimeoutMs` defaults to one
+  30-second overall budget on each endpoint, configurable through properties,
+  command line and role-specific environment overrides.
+- Expiry interrupts blocked operations and reports incomplete shutdown.
+  Unconfirmed source offsets are not committed. Legacy TCP retains socket-write
+  semantics; closing a connection alone does not prove Kafka persistence.
+- TC-56 verifies concurrent shutdown with and without application ACKs,
+  unavailable-peer deadlines and shutdown during Kafka unavailability.
 
 ### Upgrade and validation
 

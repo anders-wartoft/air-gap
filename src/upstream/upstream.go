@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/mtu"
@@ -41,7 +42,14 @@ func NewTokenBucket(rate int) *TokenBucket {
 }
 
 func (tb *TokenBucket) Take() {
+	tb.TakeContext(context.Background())
+}
+
+func (tb *TokenBucket) TakeContext(ctx context.Context) bool {
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		now := time.Now()
 		elapsed := now.Sub(tb.lastRefill).Seconds()
 		refill := elapsed * tb.refillRate
@@ -51,9 +59,13 @@ func (tb *TokenBucket) Take() {
 		}
 		if tb.tokens >= 1 {
 			tb.tokens -= 1
-			return
+			return true
 		}
-		time.Sleep(time.Millisecond * 1)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
@@ -176,7 +188,11 @@ func RunUpstream(kafkaClient KafkaClient, udpClient UDPClient) {
 	runUpstream(context.Background(), kafkaClient, udpClient, false)
 }
 
-func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient, wait bool) {
+func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient, wait bool, deliveryContext ...context.Context) {
+	workContext := ctx
+	if len(deliveryContext) > 0 && deliveryContext[0] != nil {
+		workContext = deliveryContext[0]
+	}
 	var workers sync.WaitGroup
 	if wait {
 		defer workers.Wait()
@@ -378,6 +394,21 @@ func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClie
 		}
 	}
 
+	if config.tcpAck.Enabled() {
+		adapter, kafkaOK := kafkaClient.(*KafkaAdapter)
+		tcp, tcpOK := udpClient.(*TCPAdapter)
+		if !kafkaOK || !tcpOK {
+			Logger.Fatal(configInvalid("tcpAckMode", config.tcpAck.Mode), "TCP ACK mode requires Kafka and an ACK-capable transport")
+		}
+		adapter.settings.ConfirmDelivery = func(ctx context.Context, record *kgo.Record) error {
+			if record.Timestamp.Before(timeFrom) {
+				return nil // The configured start time intentionally excludes this record.
+			}
+			id := fmt.Sprintf("%s_%d_%d", record.Topic, record.Partition, record.Offset)
+			return tcp.ConfirmDelivery(ctx, transformMessageID(id))
+		}
+	}
+
 	// ----- Kafka handler -----
 	Logger.Debug(logging.Event(logging.EventAppStart,
 		logging.Str("messaging.destination.name", config.topic),
@@ -426,6 +457,9 @@ func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClie
 				bucket = NewTokenBucket(int(config.eps))
 			}
 			for name, offset := range thread {
+				if ctx.Err() != nil {
+					return
+				}
 				group := fmt.Sprintf("%s-%s", config.groupID, name)
 				Logger.Infof(logging.Event(logging.EventKafkaConsume,
 					logging.Str("airgap.kafka.consumer.name", name),
@@ -434,10 +468,10 @@ func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClie
 					logging.Str("messaging.destination.name", config.topic),
 				), "Kafka thread: %s offset %d", name, offset)
 				callbackHandler := func(id string, key []byte, t time.Time, received []byte) bool {
-					if bucket != nil {
-						bucket.Take()
+					if bucket != nil && !bucket.TakeContext(workContext) {
+						return false
 					}
-					return kafkaHandlerWithContext(ctx, timeFrom, udpClient, id, key, t, received)
+					return kafkaHandlerWithContext(workContext, timeFrom, udpClient, id, key, t, received)
 				}
 				Logger.Debugf(logging.Event(logging.EventKafkaConsume,
 					logging.Str("airgap.kafka.consumer.name", name),
@@ -516,7 +550,14 @@ func setTransportError(err error) {
 	}
 }
 
-func kafkaHandlerWithContext(ctx context.Context, timeFrom time.Time, udpClient UDPClient, id string, _ []byte, t time.Time, received []byte) bool {
+func kafkaHandlerWithContext(ctx context.Context, timeFrom time.Time, udpClient UDPClient, id string, _ []byte, t time.Time, received []byte) (delivered bool) {
+	defer func() {
+		if !delivered {
+			if tcp, ok := udpClient.(*TCPAdapter); ok {
+				tcp.recordDrainFailure(fmt.Errorf("Kafka event %q was not delivered during TCP shutdown", id))
+			}
+		}
+	}()
 	atomic.AddInt64(&receivedEvents, 1)
 	atomic.AddInt64(&totalReceived, 1)
 
@@ -694,7 +735,15 @@ func kafkaHandlerWithContext(ctx context.Context, timeFrom time.Time, udpClient 
 	var hadFailure bool
 
 	for attempt := 1; maxRetries == 0 || attempt <= maxRetries; attempt++ {
-		transportErr = udpClient.SendMessages(messages)
+		if config.tcpAck.Enabled() {
+			if tcp, ok := udpClient.(*TCPAdapter); ok {
+				transportErr = tcp.SendEvent(ctx, id, messages)
+			} else {
+				transportErr = fmt.Errorf("configured TCP ACK mode requires an ACK-capable transport")
+			}
+		} else {
+			transportErr = udpClient.SendMessages(messages)
+		}
 		if transportErr == nil {
 			// Success - update counters and status
 			atomic.AddInt64(&sentEvents, int64(len(messages))) // Count UDP fragments
@@ -982,7 +1031,7 @@ func Main(build string) {
 				), "Pinned TLS idle aging: role=server purged=%v; disk unchanged, SIGHUP restores pins", fingerprints)
 			})
 		}
-		adapter, errTCP := newTCPAdapter(address, tcpTLSConfig, manager, time.Duration(config.tcpRetryInterval)*time.Millisecond)
+		adapter, errTCP := newTCPAdapter(address, tcpTLSConfig, manager, time.Duration(config.tcpRetryInterval)*time.Millisecond, config.tcpAck)
 		if errTCP != nil {
 			if manager != nil {
 				manager.StopAging()
@@ -1054,6 +1103,16 @@ func Main(build string) {
 
 	// Run upstream
 	runContext, cancelRun := context.WithCancel(context.Background())
+	deliveryContext := runContext
+	cancelDelivery := func() {}
+	if config.transport == "tcp" {
+		deliveryContext, cancelDelivery = context.WithCancel(context.Background())
+		if adapter, ok := kafkaAdapter.(*KafkaAdapter); ok {
+			adapter.settings.DeliveryContext = deliveryContext
+		}
+	}
+	defer cancelRun()
+	defer cancelDelivery()
 	if adapter, ok := transportAdapter.(*UDPAdapter); ok && config.udpPacingDatagramsPerSecond > 0 {
 		if err := adapter.conn.ConfigurePacing(runContext, config.udpPacingDatagramsPerSecond,
 			config.udpPacingBytesPerSecond, config.udpPacingBurstDatagrams); err != nil {
@@ -1064,7 +1123,7 @@ func Main(build string) {
 	var reloadWorkers sync.WaitGroup
 	var reloadMu sync.Mutex
 	go func() {
-		runUpstream(runContext, kafkaAdapter, transportAdapter, true)
+		runUpstream(runContext, kafkaAdapter, transportAdapter, true, deliveryContext)
 		close(done)
 	}()
 
@@ -1076,6 +1135,31 @@ func Main(build string) {
 				logging.Str("airgap.signal", "SIGTERM"),
 				logging.Str("airgap.instance.id", config.id),
 			), "Received SIGTERM, shutting down")
+			if config.transport == "tcp" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.tcpShutdownTimeoutMs)*time.Millisecond)
+				stopCancellation := context.AfterFunc(ctx, cancelDelivery)
+				messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
+					fmt.Appendf(nil, "%s Upstream %s terminating by signal...", protocol.GetTimestamp(), config.id), config.payloadSize)
+				var finalStatus []byte
+				if len(messages) > 0 {
+					finalStatus = messages[0]
+				}
+				joined := make(chan struct{})
+				go func() {
+					<-done
+					reloadWorkers.Wait()
+					close(joined)
+				}()
+				if err := shutdownTCPUpstream(ctx, cancelRun, joined, transportAdapter, finalStatus); err != nil {
+					Logger.Errorf(logging.Event(logging.EventAppShutdown, logging.Failure()).Merge(logging.Err(err)),
+						"TCP shutdown incomplete; unsent Kafka events remain uncommitted: %v", err)
+				}
+				stopCancellation()
+				cancelDelivery()
+				cancel()
+				config.WarnProductionConfiguration("shutdown")
+				return
+			}
 			cancelRun()
 			<-done
 			reloadWorkers.Wait()

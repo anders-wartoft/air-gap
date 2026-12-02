@@ -11,6 +11,11 @@ import (
 )
 
 type ConsumerSettings struct {
+	ConfirmDelivery func(context.Context, *kgo.Record) error
+	DeliveryWindow  int
+	// DeliveryContext permits draining a fetched batch after the polling
+	// context stops. Its owner must cancel it at the shutdown deadline.
+	DeliveryContext      context.Context
 	TopicPattern         bool
 	FetchDefaultBytes    int32
 	FetchMaxBytes        int32

@@ -133,26 +133,98 @@ Upstream retries failed sends automatically. The strategy differs by transport:
 
 - For TCP with infinite retries (`tcpRetryTimes=0`): upstream retries a failed write until it succeeds or the process is stopped.
 - For TCP with finite retries or UDP: if all attempts fail, the Kafka message is not marked as consumed. The consumer session ends and consumption resumes from the committed offset in a new session.
-- A successful TCP write is not an application or downstream Kafka acknowledgment. Downstream Kafka producer errors are logged, but the failed records are not automatically requeued. Use deduplication, gap detection, `create` and `resend` to recover missing Kafka-source offsets; allow for detection and resend delays and upstream Kafka retention. A lost tail may need a later offset to expose the gap. Synthetic random traffic has no source Kafka record to resend.
+- In the default `tcpAckMode=0`, a successful TCP write is not a downstream Kafka acknowledgement. Failed downstream records are not automatically requeued. Use deduplication, gap detection, `create` and `resend` for missing offsets; a lost tail may need a later offset to expose the gap. Synthetic random traffic has no source Kafka record to resend.
 
-### TCP application acknowledgements (planned, not implemented)
+### TCP application acknowledgements
 
-There is currently no ACK-count setting: a positive value such as `20` is a
-[future proposal](todo.md#optional-tcp-application-acknowledgements), not an
-available mode. Upstream marks source offsets after successful socket writes.
-If downstream remains connected while its Kafka brokers are down, those writes
-can still succeed and upstream offsets can be committed even though downstream
-subsequently drops the events. TCP backpressure may delay writes, but it does
-not turn a successful write into a Kafka acknowledgement.
+Application ACKs are optional and require a bidirectional TCP connection. They
+cannot cross a strictly one-way diode. Configure both endpoints, initially with:
 
-The proposed ACK-every-20 mode must acknowledge only events successfully
-confirmed by downstream Kafka, never merely received or queued events. A crash
-before the twentieth successful delivery must not cause an ACK to cover failed
-or discarded events, nor let upstream commit past an unacknowledged source
-offset. ACKs for previously Kafka-confirmed events may still arrive after a
-broker crashes. Partial batches need a bounded flush time, and lost ACKs require
-replay with deduplication. The guarantee also depends on Kafka durability:
-the current producer uses leader-only acknowledgement, not `acks=all`.
+```properties
+transport=tcp
+tcpAckMode=32
+tcpAckMaxInFlight=256
+tcpAckTimeoutMs=5000
+tcpAckFlushIntervalMs=10
+```
+
+`tcpAckMode=0` is the default and preserves socket-write offset handling without
+application ACKs. A positive `N` batches up to `N` Kafka-confirmed events;
+`1` acknowledges each event. Negative values are invalid. Partial batches flush
+within the configured interval after Kafka confirmation, subject to scheduling and
+socket-write time. The in-flight bound is independent of batch size: a smaller
+window reduces the negotiated batch size. Downstream shares its event credits
+across all ACK connections and bounds per-connection fragment assembly.
+
+These four properties also support command-line overrides and the corresponding
+`AIRGAP_UPSTREAM_TCP_ACK_*` / `AIRGAP_DOWNSTREAM_TCP_ACK_*` environment variables:
+`MODE`, `MAX_IN_FLIGHT`, `TIMEOUT_MS`, and `FLUSH_INTERVAL_MS`.
+ACK mode requires upstream `source=kafka`, `lostEventGuard=true`, and downstream
+`target=kafka`. The start-time filter remains an intentional source-record skip.
+
+The endpoints negotiate a versioned, checksummed control protocol before data.
+An ACK-enabled downstream still accepts legacy upstreams, but those connections
+retain legacy guarantees. An upstream requesting ACKs **never falls back** when
+downstream disables ACKs, rejects negotiation, or is an older unsupported
+version. Its source offsets remain uncommitted and can replay after restart.
+
+Downstream sends event identities only after Kafka's producer callback reports
+success. Receiving, reassembling or queueing an event is not a confirmation.
+Upstream advances only the contiguous acknowledged prefix of each source
+partition. Kafka failures, dropped queues, partial writes, lost ACKs and
+connection replacement cannot advance past an unconfirmed record. Previously
+Kafka-confirmed ACKs may legitimately arrive after a broker failure, including
+in ACK-every-20 mode.
+
+ACK-enabled downstream uses Kafka `acks=all`; legacy configuration retains
+leader-only acknowledgements. For production durability, use replication factor
+at least **3** and `min.insync.replicas` at least **2**. A single-replica topic
+does not become redundant merely by selecting `acks=all`. Transactions are not
+required for these per-event confirmations.
+
+Kafka's `acks=all` waits for all current in-sync replicas, not every configured
+replica; writes fail when the in-sync replica count is below
+`min.insync.replicas`. Kafka acknowledgement does not require each replica to
+physically flush the record to disk. The producer acknowledgement level is
+selected automatically by ACK mode, not configured independently.
+
+ACK deadlines fail the connection and leave unconfirmed source offsets
+uncommitted. Reconnect/replay can duplicate events already persisted by Kafka,
+especially after losing the return channel; use deduplication and retain source
+Kafka data long enough for recovery. A TCP close alone proves no persistence.
+
+[TC-57](../tests/docs/TESTCASES.md#tc-57--kafka-confirmed-tcp-acknowledgements)
+tests real Kafka and both binaries, including outage and restart recovery.
+Its 1/16/32/64/128 batch sweep measures ACK latency and the flight bound, but
+is a functional calibration smoke test, not a production-capacity benchmark.
+
+### Graceful TCP shutdown
+
+Both endpoints use one overall SIGTERM drain budget, default **30 seconds**:
+
+```properties
+tcpShutdownTimeoutMs=30000
+```
+
+Override it with `AIRGAP_UPSTREAM_TCP_SHUTDOWN_TIMEOUT_MS` or
+`AIRGAP_DOWNSTREAM_TCP_SHUTDOWN_TIMEOUT_MS`, or `--tcpShutdownTimeoutMs=...`.
+This is a shutdown budget, not an additional per-event ACK timeout.
+
+Upstream stops Kafka polling but lets its already-fetched batch finish within
+the remaining budget, including pacing and application ACK waits. It attempts
+to commit only handled offsets, sends final status and closes TCP. ACK mode
+requires Kafka-confirmed receipts; legacy mode retains socket-write semantics.
+An ACK failure during draining is reported as incomplete shutdown, not success.
+
+Downstream closes its listener, lets existing connections drain, and waits for
+Kafka producer completion within the same budget. On expiry, blocked transport
+and producer operations are interrupted and incomplete shutdown is logged.
+Unconfirmed offsets remain uncommitted and may replay; ACK deadlines still
+apply during draining. Do not interpret TCP closure as proof of persistence.
+
+[TC-56](../tests/docs/TESTCASES.md#tc-56--graceful-tcp-shutdown) checks concurrent
+shutdown in legacy and ACK-every-20 modes, blocked writes, a 200 ms unavailable
+peer deadline and a stalled Kafka producer.
 
 ### Status Tracking
 

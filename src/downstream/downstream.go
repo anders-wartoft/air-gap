@@ -123,7 +123,7 @@ func UpdateKafkaStatus(newStatus string) {
 }
 
 // RunDownstream runs the downstream process
-func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}) {
+func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}, shutdownBudget ...func() context.Context) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	timeStart = time.Now().Unix()
@@ -184,12 +184,24 @@ func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}
 	// Wait for stop signal
 	<-stopChan
 	if config.transport == "tcp" {
-		if err := transportReceiver.Close(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.tcpShutdownTimeoutMs)*time.Millisecond)
+		defer cancel()
+		if len(shutdownBudget) > 0 {
+			ctx = shutdownBudget[0]()
+		}
+		var err error
+		if receiver, ok := transportReceiver.(interface{ Shutdown(context.Context) error }); ok {
+			err = receiver.Shutdown(ctx)
+		} else {
+			err = transportReceiver.Close()
+		}
+		if err != nil {
 			Logger.Errorf(logging.Event(logging.EventTCPClose,
 				logging.Failure(),
 				logging.ErrorType(err),
-			), "Failed to close TCP receiver: %v", err)
+			), "TCP receiver shutdown incomplete: %v", err)
 		}
+		return
 	}
 
 	// Give a small timeout to flush remaining messages
@@ -224,7 +236,11 @@ func handleUdpMessage(msg []byte) {
 		transportStatusMu.Unlock()
 		return
 	}
+	handleDecodedMessage(messageType, messageID, payload, kafkaWriter)
+}
 
+func handleDecodedMessage(messageType uint8, messageID string, payload []byte, writer KafkaWriter) {
+	var err error
 	// Message received successfully - restore running status if it was in error
 	transportStatusMu.Lock()
 	if transportStatus != "running" {
@@ -294,7 +310,7 @@ func handleUdpMessage(msg []byte) {
 		}
 		atomic.AddInt64(&receivedEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
-		if err := kafkaWriter.Write(messageID, topic, int32(partition), payload); err != nil {
+		if err := writer.Write(messageID, topic, int32(partition), payload); err != nil {
 			if !errors.Is(err, kafka.ErrMemoryPressure) && !errors.Is(err, kafka.ErrDispatcherUnavailable) && !errors.Is(err, errSourceTopicUnavailable) {
 				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
 			}
@@ -334,7 +350,7 @@ func handleUdpMessage(msg []byte) {
 		}
 		atomic.AddInt64(&receivedEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
-		if err := kafkaWriter.Write(messageID, topic, int32(partition), decrypted); err != nil {
+		if err := writer.Write(messageID, topic, int32(partition), decrypted); err != nil {
 			if !errors.Is(err, kafka.ErrMemoryPressure) && !errors.Is(err, kafka.ErrDispatcherUnavailable) && !errors.Is(err, errSourceTopicUnavailable) {
 				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
 			}
@@ -556,7 +572,13 @@ func Main(build string) {
 		), "Using UDP receiver adapter")
 		receiver = NewUDPAdapter(config)
 	}
-	defer receiver.Close()
+	shutdownRequested := false
+	defer func() {
+		receiver.Close()
+		if shutdownRequested {
+			config.WarnProductionConfiguration("shutdown")
+		}
+	}()
 
 	// Register shutdown before Kafka startup, which may wait for a local broker.
 	startupCtx, stopStartup := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -623,9 +645,43 @@ func Main(build string) {
 
 	stopChan := make(chan struct{})
 	done := make(chan struct{})
+	var shutdownContext context.Context
+	finish := func() {
+		shutdownRequested = true
+		if config.transport == "tcp" {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(config.tcpShutdownTimeoutMs)*time.Millisecond)
+			defer cancel()
+			shutdownContext = ctx
+			stopAbort := context.AfterFunc(ctx, kafka.AbortProducer)
+			defer stopAbort()
+			close(stopChan)
+			<-done
+			if ctx.Err() == nil {
+				sendMessage(protocol.TYPE_STATUS, "", config.topic,
+					fmt.Appendf(nil, "Downstream %s terminating by signal...", config.id))
+			}
+			if config.target == "kafka" {
+				if err := kafka.CloseProducerContext(ctx); err != nil {
+					Logger.Errorf(logging.Event(logging.EventAppShutdown, logging.Failure()).Merge(logging.Err(err)),
+						"Kafka shutdown incomplete: %v", err)
+				}
+			}
+			return
+		}
+		sendMessage(protocol.TYPE_STATUS, "", config.topic,
+			fmt.Appendf(nil, "Downstream %s terminating by signal...", config.id))
+		close(stopChan)
+		<-done
+		receiver.Close()
+		kafka.FlushCache()
+		kafka.StopBackgroundThread()
+		if config.target == "kafka" {
+			kafka.CloseProducer()
+		}
+	}
 
 	go func() {
-		RunDownstream(receiver, stopChan)
+		RunDownstream(receiver, stopChan, func() context.Context { return shutdownContext })
 		close(done)
 	}()
 
@@ -636,17 +692,7 @@ func Main(build string) {
 				logging.Str("airgap.shutdown.reason", "SIGTERM"),
 				logging.Str("airgap.instance.id", config.id),
 			), "Received SIGTERM, shutting down")
-			sendMessage(protocol.TYPE_STATUS, "", config.topic,
-				fmt.Appendf(nil, "Downstream %s terminating by signal...", config.id))
-			close(stopChan)
-			<-done
-			receiver.Close()
-			kafka.FlushCache()
-			kafka.StopBackgroundThread()
-			if config.target == "kafka" {
-				kafka.CloseProducer()
-			}
-			config.WarnProductionConfiguration("shutdown")
+			finish()
 			return
 		case <-hup:
 			hupAttrs := logging.Event(logging.EventAppReload,
@@ -691,16 +737,7 @@ func Main(build string) {
 			Logger.Info(logging.Event(logging.EventAppStop,
 				logging.Str("airgap.instance.id", config.id),
 			), "RunDownstream finished, exiting")
-			sendMessage(protocol.TYPE_STATUS, "", config.topic,
-				fmt.Appendf(nil, "Downstream %s shutting down", config.id))
-			close(stopChan)
-			receiver.Close()
-			kafka.FlushCache()
-			kafka.StopBackgroundThread()
-			if config.target == "kafka" {
-				kafka.CloseProducer()
-			}
-			config.WarnProductionConfiguration("shutdown")
+			finish()
 			return
 		}
 	}

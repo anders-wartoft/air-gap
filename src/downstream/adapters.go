@@ -2,8 +2,10 @@ package downstream
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
+	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
@@ -96,17 +99,20 @@ func (a *UDPAdapter) Close() error {
 // TCPAdapter implements TransportReceiver for TCP connections.
 // It listens for incoming TCP connections and parses messages from the same protocol format as UDP.
 type TCPAdapter struct {
-	listener       net.Listener
-	stopChan       <-chan struct{}
-	wg             sync.WaitGroup
-	closed         bool
-	closeMutex     sync.Mutex
-	connections    map[net.Conn]struct{}
-	activeConns    atomic.Int64
-	maxConnections int // configured via maxTCPConnections; caps goroutine exhaustion
-	readBufferSize int
-	tlsConfig      *tls.Config    // nil for plain TCP
-	clientCNRegex  *regexp.Regexp // nil if no CN validation required
+	ackSettings     tcpack.Settings
+	ackSlots        chan struct{}
+	ackMaxFragments uint16
+	listener        net.Listener
+	stopChan        <-chan struct{}
+	wg              sync.WaitGroup
+	closed          bool
+	closeMutex      sync.Mutex
+	connections     map[net.Conn]struct{}
+	activeConns     atomic.Int64
+	maxConnections  int // configured via maxTCPConnections; caps goroutine exhaustion
+	readBufferSize  int
+	tlsConfig       *tls.Config    // nil for plain TCP
+	clientCNRegex   *regexp.Regexp // nil if no CN validation required
 	// TLS cert hot-reload: file paths stored so ReloadTLSCert can re-read them on SIGHUP
 	certFile          string
 	keyFile           string
@@ -208,10 +214,15 @@ func parseDownstreamCipherSuites(csv string) ([]uint16, error) {
 // NewTCPAdapter creates a new TCP receiver adapter
 func NewTCPAdapter(config TransferConfiguration) *TCPAdapter {
 	adapter := &TCPAdapter{
+		ackSettings:       config.tcpAck,
+		ackMaxFragments:   uint16(config.maxNrMessages),
 		maxConnections:    config.maxTCPConnections,
 		pinned:            config.tcpTLSAuthMode == "pinned",
 		trustedDir:        config.tcpTLSTrustedKeysDir,
 		automaticRotation: config.tcpTLSAutomaticRotation,
+	}
+	if config.tcpAck.Enabled() {
+		adapter.ackSlots = make(chan struct{}, config.tcpAck.MaxInFlight)
 	}
 
 	if config.tcpTLSCertFile != "" {
@@ -623,18 +634,19 @@ func (t *TCPAdapter) handleConnection(conn net.Conn, callback func([]byte), stop
 	}
 	reader := bufio.NewReaderSize(conn, readBufferSize)
 	var rotation pinnedtls.RotationSession
+	var ackSession *tcpACKSession
+	defer func() {
+		if ackSession != nil {
+			ackSession.Close()
+		}
+	}()
+	legacyDataSeen := false
 	Logger.Infof(logging.Event(logging.EventTCPConnection,
 		logging.Str("client.address", remoteAddr),
 		logging.Int("airgap.tcp.connections.active", t.activeConns.Load()),
 	), "New TCP connection from %s", remoteAddr)
 
 	for {
-		select {
-		case <-stopChan:
-			return
-		default:
-		}
-
 		// An idle connection is healthy. Poll for shutdown until the first
 		// byte arrives, then bound completion of the entire frame.
 		var msg []byte
@@ -664,6 +676,18 @@ func (t *TCPAdapter) handleConnection(conn net.Conn, callback func([]byte), stop
 		}
 
 		if len(msg) > 0 {
+			if msg[0] == tcpack.FrameType {
+				if ackSession != nil || legacyDataSeen {
+					logACKFailure(conn, fmt.Errorf("TCP ACK negotiation must precede data"))
+					return
+				}
+				ackSession, err = t.negotiateACK(conn, msg)
+				if err != nil {
+					logACKFailure(conn, err)
+					return
+				}
+				continue
+			}
 			if pinnedtls.IsRotationFrame(msg) {
 				rotationAttrs := logging.Event(logging.EventTLSPinRotate,
 					logging.Str("client.address", remoteAddr),
@@ -704,7 +728,15 @@ func (t *TCPAdapter) handleConnection(conn net.Conn, callback func([]byte), stop
 					response.Kind, response.Peer, response.ID, response.Old, response.New, response.Reason)
 				continue
 			}
-			callback(msg)
+			if ackSession != nil {
+				if err := ackSession.Handle(msg); err != nil {
+					logACKFailure(conn, err)
+					return
+				}
+			} else {
+				legacyDataSeen = true
+				callback(msg)
+			}
 		}
 	}
 }
@@ -770,10 +802,6 @@ func (t *TCPAdapter) Close() error {
 	}
 	t.closeMutex.Lock()
 
-	if t.closed {
-		t.closeMutex.Unlock()
-		return nil
-	}
 	t.closed = true
 	connections := make([]net.Conn, 0, len(t.connections))
 	for conn := range t.connections {
@@ -785,7 +813,11 @@ func (t *TCPAdapter) Close() error {
 		t.listener.Close()
 	}
 	for _, conn := range connections {
-		conn.Close()
+		if tlsConn, ok := conn.(*tls.Conn); ok {
+			tlsConn.NetConn().Close()
+		} else {
+			conn.Close()
+		}
 	}
 
 	// Wait for all goroutines to finish (with timeout)
@@ -809,6 +841,41 @@ func (t *TCPAdapter) Close() error {
 	return nil
 }
 
+func (t *TCPAdapter) Shutdown(ctx context.Context) error {
+	if t.pinManager != nil {
+		t.pinManager.StopAging()
+	}
+	t.closeMutex.Lock()
+	t.closed = true
+	listener := t.listener
+	t.closeMutex.Unlock()
+	if listener != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return fmt.Errorf("stop TCP listener: %w", err)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return ctx.Err()
+	case <-ctx.Done():
+		t.closeMutex.Lock()
+		for conn := range t.connections {
+			if tlsConn, ok := conn.(*tls.Conn); ok {
+				tlsConn.NetConn().Close()
+			} else {
+				conn.Close()
+			}
+		}
+		t.closeMutex.Unlock()
+		return fmt.Errorf("TCP drain deadline reached with %d active connections: %w", t.activeConns.Load(), ctx.Err())
+	}
+}
+
 func (t *TCPAdapter) isClosed() bool {
 	t.closeMutex.Lock()
 	defer t.closeMutex.Unlock()
@@ -826,6 +893,10 @@ type KafkaAdapter struct {
 func NewKafkaAdapter() *KafkaAdapter { return &KafkaAdapter{} }
 
 func (a *KafkaAdapter) Write(key string, topic string, partition int32, message []byte) error {
+	return a.WriteConfirmed(key, topic, partition, message, nil)
+}
+
+func (a *KafkaAdapter) WriteConfirmed(key string, topic string, partition int32, message []byte, complete func(error)) error {
 	if config.sourceIDEnabled && len(strings.Split(key, "_")) == 4 {
 		expected, expectedPartition, err := sourceRoute(strings.Split(key, "_"), config.rawTopicPrefix)
 		if err != nil || topic != expected || partition != expectedPartition {
@@ -838,7 +909,7 @@ func (a *KafkaAdapter) Write(key string, topic string, partition int32, message 
 			return err
 		}
 	}
-	return kafka.WriteToKafka(key, topic, partition, message)
+	return kafka.WriteToKafkaConfirmed(key, topic, partition, message, complete)
 }
 
 func (a *KafkaAdapter) Flush() {

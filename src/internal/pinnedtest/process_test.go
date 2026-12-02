@@ -87,6 +87,9 @@ func (h *applicationHarness) startWithEnvironment(t *testing.T, role, configurat
 	}
 	// Lifecycle tests use individual log records to synchronize reloads.
 	cmd.Env = append(cmd.Env, "AIRGAP_LOG_REPEAT_INTERVAL=0")
+	// Peer fixtures deliberately keep sockets open or revoke them before cleanup.
+	cmd.Env = append(cmd.Env, "AIRGAP_UPSTREAM_TCP_SHUTDOWN_TIMEOUT_MS=200",
+		"AIRGAP_DOWNSTREAM_TCP_SHUTDOWN_TIMEOUT_MS=200")
 	cmd.Env = append(cmd.Env, environment...)
 	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {

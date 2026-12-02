@@ -5,12 +5,15 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/properties"
+	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
 )
@@ -96,9 +99,11 @@ type TransferConfiguration struct {
 	keyPasswordFile        string // File containing the password to decrypt the key file
 	maximumDecompressSize  int    // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
 	// Security limits - protect the downstream listening port from DoS
-	maxCacheEntries            int  // Maximum in-flight fragment-reassembly entries (OOM protection)
-	maxNrMessages              int  // Maximum nrMessages value accepted in a single packet
-	maxTCPConnections          int  // Maximum concurrent TCP connections
+	maxCacheEntries            int // Maximum in-flight fragment-reassembly entries (OOM protection)
+	maxNrMessages              int // Maximum nrMessages value accepted in a single packet
+	maxTCPConnections          int // Maximum concurrent TCP connections
+	tcpAck                     tcpack.Settings
+	tcpShutdownTimeoutMs       int  // overall TCP shutdown budget in milliseconds
 	keyExchangeMinIntervalSecs int  // Minimum seconds between accepted KEY_EXCHANGE messages
 	enableRxqOvfl              bool // Enable SO_RXQ_OVFL to track socket-level packet drops (has small performance overhead)
 	// TCP TLS settings
@@ -228,6 +233,8 @@ func defaultConfiguration() TransferConfiguration {
 	config.maxCacheEntries = int(protocol.DefaultMaxCacheEntries)
 	config.maxNrMessages = int(protocol.DefaultMaxNrMessages)
 	config.maxTCPConnections = 256
+	config.tcpAck = tcpack.Defaults()
+	config.tcpShutdownTimeoutMs = 30000
 	config.keyExchangeMinIntervalSecs = 1
 	config.enableRxqOvfl = false     // default: disabled for maximum performance
 	config.tcpTLSClientAuth = "none" // default: no client authentication
@@ -482,6 +489,10 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 			}
 			result.maxNrMessages = tmp
 			Logger.Infof(configInt(logging.EventConfigParse, "maxNrMessages", int64(result.maxNrMessages)), "maxNrMessages: %d", result.maxNrMessages)
+		case "tcpAckMode", "tcpAckMaxInFlight", "tcpAckTimeoutMs", "tcpAckFlushIntervalMs":
+			if err := result.tcpAck.Set(key, value); err != nil {
+				return result, err
+			}
 		case "maxTCPConnections":
 			// Maximum simultaneous TCP connections. Without a cap every connection spawns
 			// a goroutine; a flood of connections exhausts memory and goroutine stacks.
@@ -491,6 +502,12 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 			}
 			result.maxTCPConnections = tmp
 			Logger.Infof(configInt(logging.EventConfigParse, "maxTCPConnections", int64(result.maxTCPConnections)), "maxTCPConnections: %d", result.maxTCPConnections)
+		case "tcpShutdownTimeoutMs":
+			tmp, err := strconv.Atoi(value)
+			if err != nil || tmp <= 0 || int64(tmp) > math.MaxInt64/int64(time.Millisecond) {
+				return result, fmt.Errorf("invalid tcpShutdownTimeoutMs %q: must be positive milliseconds within time.Duration range", value)
+			}
+			result.tcpShutdownTimeoutMs = tmp
 		case "keyExchangeMinIntervalSecs":
 			// Minimum seconds between accepted KEY_EXCHANGE messages. Each KEY_EXCHANGE
 			// triggers RSA-OAEP decryption for every loaded private key; rate-limiting
@@ -567,6 +584,14 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigOverride), "Checking configuration from environment variables...")
 
 	prefix := "AIRGAP_DOWNSTREAM_"
+	for _, setting := range tcpack.Environment {
+		if value := os.Getenv(prefix + setting.Name); value != "" {
+			if err := config.tcpAck.Set(setting.Property, value); err != nil {
+				Logger.Fatal(configInvalid(setting.Property, value), err)
+			}
+			Logger.Info(configStr(logging.EventConfigOverride, setting.Property, value), "Overriding TCP acknowledgement configuration")
+		}
+	}
 	if value := os.Getenv(prefix + "SOURCE_ID_ENABLED"); value != "" {
 		if value != "true" && value != "false" {
 			Logger.Fatalf(configInvalid("sourceIdEnabled", value), "sourceIdEnabled must be true or false")
@@ -848,6 +873,14 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding maxTCPConnections with environment variable: "+prefix+"MAX_TCP_CONNECTIONS with value: "+v)
 		config.maxTCPConnections = tmp
 	}
+	if value := os.Getenv(prefix + "TCP_SHUTDOWN_TIMEOUT_MS"); value != "" {
+		v, err := strconv.Atoi(value)
+		if err != nil || v <= 0 || int64(v) > math.MaxInt64/int64(time.Millisecond) {
+			Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid %sTCP_SHUTDOWN_TIMEOUT_MS: %s", prefix, value)
+		}
+		Logger.Info(configStr(logging.EventConfigOverride, "tcpShutdownTimeoutMs", value), "Overriding TCP shutdown timeout")
+		config.tcpShutdownTimeoutMs = v
+	}
 	if v := os.Getenv(prefix + "KEY_EXCHANGE_MIN_INTERVAL_SECS"); v != "" {
 		tmp, err := strconv.Atoi(v)
 		if err != nil || tmp < 0 {
@@ -952,6 +985,9 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 
 // The current configuration
 func logConfiguration(config TransferConfiguration) {
+	Logger.Infof(configInt(logging.EventConfigApplied, "tcpAckMode", int64(config.tcpAck.Mode)),
+		"TCP ACK settings: mode=%d maxInFlight=%d timeoutMs=%d flushIntervalMs=%d",
+		config.tcpAck.Mode, config.tcpAck.MaxInFlight, config.tcpAck.TimeoutMs, config.tcpAck.FlushIntervalMs)
 	Logger.Infof(logging.Event(logging.EventConfigApplied,
 		logging.Str("airgap.build.number", BuildNumber),
 	), "Configuration for build number %s:", BuildNumber)
@@ -991,6 +1027,7 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configInt(logging.EventConfigApplied, "maxCacheEntries", int64(config.maxCacheEntries)), "  maxCacheEntries: %d", config.maxCacheEntries)
 	Logger.Infof(configInt(logging.EventConfigApplied, "maxNrMessages", int64(config.maxNrMessages)), "  maxNrMessages: %d", config.maxNrMessages)
 	Logger.Infof(configInt(logging.EventConfigApplied, "maxTCPConnections", int64(config.maxTCPConnections)), "  maxTCPConnections: %d", config.maxTCPConnections)
+	Logger.Infof(configInt(logging.EventConfigApplied, "tcpShutdownTimeoutMs", int64(config.tcpShutdownTimeoutMs)), "  tcpShutdownTimeoutMs: %d", config.tcpShutdownTimeoutMs)
 	Logger.Infof(configInt(logging.EventConfigApplied, "keyExchangeMinIntervalSecs", int64(config.keyExchangeMinIntervalSecs)), "  keyExchangeMinIntervalSecs: %d", config.keyExchangeMinIntervalSecs)
 	Logger.Infof(configBool(logging.EventConfigApplied, "enableRxqOvfl", config.enableRxqOvfl), "  enableRxqOvfl: %t", config.enableRxqOvfl)
 	if config.transport == "tcp" && config.tcpTLSCertFile != "" {
@@ -1189,12 +1226,22 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				Logger.Fatalf(configInvalid("maxNrMessages", value), "Error parsing --maxNrMessages: %s", value)
 			}
 			config.maxNrMessages = v
+		case "tcpAckMode", "tcpAckMaxInFlight", "tcpAckTimeoutMs", "tcpAckFlushIntervalMs":
+			if err := config.tcpAck.Set(key, value); err != nil {
+				Logger.Fatal(configInvalid(key, value), err)
+			}
 		case "maxTCPConnections":
 			v, err := strconv.Atoi(value)
 			if err != nil || v < 1 {
 				Logger.Fatalf(configInvalid("maxTCPConnections", value), "Error parsing --maxTCPConnections: %s", value)
 			}
 			config.maxTCPConnections = v
+		case "tcpShutdownTimeoutMs":
+			v, err := strconv.Atoi(value)
+			if err != nil || v <= 0 || int64(v) > math.MaxInt64/int64(time.Millisecond) {
+				Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid --tcpShutdownTimeoutMs: %s", value)
+			}
+			config.tcpShutdownTimeoutMs = v
 		case "keyExchangeMinIntervalSecs":
 			v, err := strconv.Atoi(value)
 			if err != nil || v < 0 {
@@ -1252,6 +1299,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 // Check the configuration. On fail, will terminate the application
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigLoad), "Validating the configuration...")
+	if err := result.tcpAck.Validate(); err != nil {
+		Logger.Fatal(configInvalid("tcpAck", fmt.Sprint(result.tcpAck)), err)
+	}
+	if result.tcpAck.Enabled() && (result.transport != "tcp" || result.target != "kafka") {
+		Logger.Fatal(configInvalid("tcpAckMode", strconv.Itoa(result.tcpAck.Mode)), "TCP application ACKs require transport=tcp and target=kafka")
+	}
 	if !validTopicComponent(result.rawTopicPrefix, true) {
 		Logger.Fatal(configInvalid("rawTopicPrefix", result.rawTopicPrefix), "rawTopicPrefix must be a nonempty Kafka topic component")
 	}

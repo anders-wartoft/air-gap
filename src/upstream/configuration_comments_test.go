@@ -8,6 +8,38 @@ import (
 	"testing"
 )
 
+func TestTCPShutdownTimeoutConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upstream.properties")
+	if err := os.WriteFile(path, []byte("tcpShutdownTimeoutMs=1234\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := ReadParameters(path, DefaultConfiguration())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.tcpShutdownTimeoutMs != 1234 {
+		t.Fatal("property timeout was not applied")
+	}
+	t.Setenv("AIRGAP_UPSTREAM_TCP_RETRY_INTERVAL", "")
+	t.Setenv("AIRGAP_UPSTREAM_TCP_SHUTDOWN_TIMEOUT_MS", "2345")
+	c = overrideConfiguration(c)
+	if c.tcpShutdownTimeoutMs != 2345 {
+		t.Fatal("shutdown environment override depends on unrelated retry configuration")
+	}
+	c = parseCommandLineOverrides([]string{"--tcpShutdownTimeoutMs=3456"}, c)
+	if c.tcpShutdownTimeoutMs != 3456 {
+		t.Fatal("command line did not override shutdown timeout")
+	}
+	for _, value := range []string{"0", "-1", "9223372036854775807"} {
+		if err := os.WriteFile(path, []byte("tcpShutdownTimeoutMs="+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadParameters(path, DefaultConfiguration()); err == nil {
+			t.Fatalf("accepted invalid shutdown timeout %s", value)
+		}
+	}
+}
+
 func TestConfigurationComments(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "upstream.properties")
 	contents := "# Configuration\n  # eps=invalid\n\n" +

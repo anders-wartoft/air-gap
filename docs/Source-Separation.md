@@ -46,9 +46,7 @@ Settings also support `--name=value` overrides and:
 | Property | Environment variable | Default |
 |---|---|---|
 | `sourceIdEnabled` | `AIRGAP_UPSTREAM_SOURCE_ID_ENABLED` | `false` |
-| `sourceId` | `AIRGAP_UPSTREAM_SOURCE_ID` | empty |
-| `sourceIdFile` | `AIRGAP_UPSTREAM_SOURCE_ID_FILE` | `source-id`, relative to the working directory |
-| `sourceIdConfirmed` | `AIRGAP_UPSTREAM_SOURCE_ID_CONFIRMED` | empty |
+| `sourceId` | `AIRGAP_UPSTREAM_SOURCE_ID` | `default` |
 | `topicPattern` | `AIRGAP_UPSTREAM_TOPIC_PATTERN` | empty |
 
 Explicit source IDs are 1..64 ASCII letters, digits, dots or hyphens, excluding
@@ -56,23 +54,34 @@ Explicit source IDs are 1..64 ASCII letters, digits, dots or hyphens, excluding
 Redundant upstream processes reading the same logical source must share one ID.
 Independent Kafka sources must use different IDs.
 
-### Generated identities
+### Default and managed identities
 
-When source-ID mode is enabled without an explicit `sourceId`:
+When `sourceId` is omitted, upstream uses `default`. Source-ID mode itself
+remains opt-in (`sourceIdEnabled=false` by default). No identity is generated
+or persisted, and no confirmation is required. An explicitly empty ID is invalid.
 
-1. Mount persistent storage and set `sourceIdFile` to a file there.
-2. The first startup writes a cryptographically random six-digit ID with mode
-   `0600` and stops before transmitting.
-3. Verify that ID against the site's source inventory. Six-digit random IDs
-   can collide: approximately 0.55% probability among 100 independent sources.
-4. Set `sourceIdConfirmed` to the exact generated value, then restart.
-5. Back up the identity file and retain it across upgrades and replacements.
+Single-source installations can retain `default`. Assign different IDs through
+deployment configuration, for example Ansible, before combining independent
+sources. Centrally coordinated short names such as `A` and `B` reduce per-frame
+overhead. Alternatively configure eight random ASCII letters/digits, optionally
+including `-` and `.`, and check uniqueness.
 
-A missing file with a configured confirmation is an error, not permission to
-generate a replacement. A changed file must match the configured confirmation.
-An unreadable, invalid or symlinked identity file is rejected. Do not remove
-both the file and confirmation during a routine restart: that starts a new
-enrolment, not recovery of the original source.
+#### Existing installations and manual changes
+
+If an earlier version generated an identity, copy its exact value into
+`sourceId` before upgrading. Remove the obsolete `sourceIdFile` and
+`sourceIdConfirmed` properties and their environment overrides. Old identity
+files are no longer read or updated; retain them only as migration records.
+Removing an explicit ID now selects `default`, not the previous persisted ID.
+
+Keep the configured ID stable across restarts and replacements. Changing it
+manually changes the event namespace and downstream raw-topic names; the new
+source has separate deduplication/gap state, so replayed records may appear as
+new events. Old gaps and resend bundles still refer to the old ID. Plan an ID
+change as a migration: stop redundant senders together, resolve or retain the
+old recovery path, coordinate routing and deduplication, and then restart all
+senders for that logical source with the new ID. Upstream does not retain
+historical IDs or automatically migrate data/state.
 
 Uniqueness is an operator responsibility; there is no collision registry.
 If two independent sources share an ID and topic name, their records can
@@ -244,8 +253,8 @@ or provision enough partitions in advance.
 
 ## Validation and remaining work
 
-Focused host and isolated Linux/Docker tests cover identity confirmation and
-restart, encrypted/empty/lost-event IDs, source routing, default topic creation,
+Focused host and isolated Linux/Docker tests cover default/configured identities
+across restarts, encrypted/empty/lost-event IDs, source routing, default topic creation,
 partition expansion, provisioning failure cooldown and races, discovery of
 retained records, two independent identities with identical source offsets,
 real upstream Kafka-to-UDP-to-downstream-Kafka forwarding, source-scoped resend,

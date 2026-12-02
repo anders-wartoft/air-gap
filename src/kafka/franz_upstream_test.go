@@ -117,6 +117,51 @@ func TestFranzBatchDoesNotMarkFailedDelivery(t *testing.T) {
 	}
 }
 
+func TestFranzBatchMarksOnlyTheConfirmedContiguousPrefix(t *testing.T) {
+	records := []*kgo.Record{
+		{Topic: "export", Offset: 0}, {Topic: "export", Offset: 1}, {Topic: "export", Offset: 2},
+	}
+	var marked []*kgo.Record
+	settings := ConsumerSettings{
+		DeliveryWindow: 3,
+		ConfirmDelivery: func(_ context.Context, record *kgo.Record) error {
+			if record.Offset == 1 {
+				return errors.New("Kafka did not confirm this offset")
+			}
+			return nil
+		},
+	}
+	err := deliverFranzBatch(context.Background(), 0, records, nil,
+		func(string, []byte, time.Time, []byte) bool { return true },
+		func(records ...*kgo.Record) { marked = append(marked, records...) }, settings)
+	if err == nil || len(marked) != 1 || marked[0].Offset != 0 {
+		t.Fatalf("unconfirmed offset was crossed: error=%v marked=%v", err, marked)
+	}
+}
+
+func TestFranzBatchPipelinesBeforeWaitingForACKs(t *testing.T) {
+	records := []*kgo.Record{
+		{Topic: "export", Offset: 0}, {Topic: "export", Offset: 1}, {Topic: "export", Offset: 2},
+	}
+	sent := 0
+	settings := ConsumerSettings{
+		DeliveryWindow: 3,
+		ConfirmDelivery: func(context.Context, *kgo.Record) error {
+			if sent != 3 {
+				return errors.New("partition was serialized while waiting for a partial ACK batch")
+			}
+			return nil
+		},
+	}
+	var marked int64 = -1
+	err := deliverFranzBatch(context.Background(), 0, records, nil,
+		func(string, []byte, time.Time, []byte) bool { sent++; return true },
+		func(records ...*kgo.Record) { marked = records[0].Offset }, settings)
+	if err != nil || marked != 2 {
+		t.Fatalf("ACK pipeline error=%v marked=%d", err, marked)
+	}
+}
+
 func TestFranzBatchCancelsBeforeDelayedDelivery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()

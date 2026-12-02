@@ -15,6 +15,7 @@ import (
 	"sitia.nu/airgap/src/inputfilter"
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/properties"
+	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
 )
@@ -22,8 +23,6 @@ import (
 type TransferConfiguration struct {
 	sourceIDEnabled                     bool
 	sourceID                            string
-	sourceIDFile                        string
-	sourceIDConfirmed                   string
 	topicPattern                        string
 	id                                  string                   // unique id for this upstream
 	nic                                 string                   // network interface card
@@ -66,6 +65,8 @@ type TransferConfiguration struct {
 	logStatistics                       int32  // log statistics every n seconds, 0 means no logging
 	compressWhenLengthExceeds           int    // compress messages when length exceeds this value, 0 means no compression
 	tcpRetryInterval                    int    // milliseconds between TCP send retries (default 1000)
+	tcpAck                              tcpack.Settings
+	tcpShutdownTimeoutMs                int    // overall TCP shutdown budget in milliseconds
 	tcpRetryTimes                       int    // max TCP send retries, 0 = infinite (default 0)
 	tcpRetryErrorLevel                  string // log level for TCP retry messages (default "WARN")
 	tcpTLSEnabled                       bool   // enable TLS for TCP transport (default false)
@@ -108,7 +109,7 @@ type TransferConfiguration struct {
 
 func DefaultConfiguration() TransferConfiguration {
 	config := TransferConfiguration{}
-	config.sourceIDFile = "source-id"
+	config.sourceID = "default"
 	config.source = "random"
 	config.logLevel = "INFO"
 	config.encryption = false
@@ -125,7 +126,9 @@ func DefaultConfiguration() TransferConfiguration {
 	config.compressWhenLengthExceeds = 0 // default: no compression
 	config.inputFilterTimeout = 100      // default: 100ms regex timeout
 	config.partitionStartValue = 0
-	config.tcpRetryInterval = 1000     // default: 1 second between retries
+	config.tcpRetryInterval = 1000 // default: 1 second between retries
+	config.tcpAck = tcpack.Defaults()
+	config.tcpShutdownTimeoutMs = 30000
 	config.tcpRetryTimes = 0           // default: infinite retries
 	config.tcpRetryErrorLevel = "WARN" // default: warn level for retry errors
 	config.tcpTLSEnabled = false       // default: plain TCP
@@ -575,6 +578,10 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 					Logger.Infof(configApplied("partitionStartValue", result.partitionStartValue), "partitionStartValue: %d", result.partitionStartValue)
 				}
 			}
+		case "tcpAckMode", "tcpAckMaxInFlight", "tcpAckTimeoutMs", "tcpAckFlushIntervalMs":
+			if err := result.tcpAck.Set(key, value); err != nil {
+				return result, err
+			}
 		case "tcpRetryInterval":
 			tmp, err := strconv.Atoi(value)
 			if err != nil || tmp <= 0 {
@@ -583,6 +590,12 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 				result.tcpRetryInterval = tmp
 				Logger.Infof(configApplied("tcpRetryInterval", tmp), "tcpRetryInterval: %d", tmp)
 			}
+		case "tcpShutdownTimeoutMs":
+			tmp, err := strconv.Atoi(value)
+			if err != nil || tmp <= 0 || int64(tmp) > math.MaxInt64/int64(time.Millisecond) {
+				return result, fmt.Errorf("invalid tcpShutdownTimeoutMs %q: must be positive milliseconds within time.Duration range", value)
+			}
+			result.tcpShutdownTimeoutMs = tmp
 		case "tcpRetryTimes":
 			tmp, err := strconv.Atoi(value)
 			if err != nil || tmp < 0 {
@@ -672,9 +685,16 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.source", "environment"),
 	), "Checking configuration from environment variables...")
 	prefix := "AIRGAP_UPSTREAM_"
+	for _, setting := range tcpack.Environment {
+		if value := os.Getenv(prefix + setting.Name); value != "" {
+			if err := config.tcpAck.Set(setting.Property, value); err != nil {
+				Logger.Fatal(configInvalid(setting.Property, value), err)
+			}
+			Logger.Info(configOverride(setting.Property, prefix+setting.Name, value), "Overriding TCP acknowledgement configuration")
+		}
+	}
 	for setting, suffix := range map[string]string{
 		"sourceIdEnabled": "SOURCE_ID_ENABLED", "sourceId": "SOURCE_ID",
-		"sourceIdFile": "SOURCE_ID_FILE", "sourceIdConfirmed": "SOURCE_ID_CONFIRMED",
 		"topicPattern": "TOPIC_PATTERN",
 	} {
 		if value, ok := os.LookupEnv(prefix + suffix); ok {
@@ -915,6 +935,14 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			Logger.Info(configOverride("tcpRetryInterval", prefix+"TCP_RETRY_INTERVAL", tcpRetryInterval), "Overriding tcpRetryInterval with environment variable: "+prefix+"TCP_RETRY_INTERVAL"+" with value: "+tcpRetryInterval)
 			config.tcpRetryInterval = v
 		}
+	}
+	if value := os.Getenv(prefix + "TCP_SHUTDOWN_TIMEOUT_MS"); value != "" {
+		v, err := strconv.Atoi(value)
+		if err != nil || v <= 0 || int64(v) > math.MaxInt64/int64(time.Millisecond) {
+			Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid %sTCP_SHUTDOWN_TIMEOUT_MS: %s", prefix, value)
+		}
+		Logger.Info(configOverride("tcpShutdownTimeoutMs", prefix+"TCP_SHUTDOWN_TIMEOUT_MS", value), "Overriding TCP shutdown timeout")
+		config.tcpShutdownTimeoutMs = v
 	}
 	if tcpRetryTimes := os.Getenv(prefix + "TCP_RETRY_TIMES"); tcpRetryTimes != "" {
 		if v, err := strconv.Atoi(tcpRetryTimes); err == nil && v >= 0 {
@@ -1254,12 +1282,22 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				Logger.Fatalf(configInvalid("eps", value), "Error parsing --eps: %s. Legal values are float >= -1", value)
 			}
 			config.eps = v
+		case "tcpAckMode", "tcpAckMaxInFlight", "tcpAckTimeoutMs", "tcpAckFlushIntervalMs":
+			if err := config.tcpAck.Set(key, value); err != nil {
+				Logger.Fatal(configInvalid(key, value), err)
+			}
 		case "tcpRetryInterval":
 			v, err := strconv.Atoi(value)
 			if err != nil || v <= 0 {
 				Logger.Fatalf(configInvalid("tcpRetryInterval", value), "Error parsing --tcpRetryInterval: %s", value)
 			}
 			config.tcpRetryInterval = v
+		case "tcpShutdownTimeoutMs":
+			v, err := strconv.Atoi(value)
+			if err != nil || v <= 0 || int64(v) > math.MaxInt64/int64(time.Millisecond) {
+				Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid --tcpShutdownTimeoutMs: %s", value)
+			}
+			config.tcpShutdownTimeoutMs = v
 		case "tcpRetryTimes":
 			v, err := strconv.Atoi(value)
 			if err != nil || v < 0 {
@@ -1317,6 +1355,13 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 // Check the configuration. On fail, will terminate the application
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigParse), "Validating the configuration...")
+	if err := result.tcpAck.Validate(); err != nil {
+		Logger.Fatal(configInvalid("tcpAck", fmt.Sprint(result.tcpAck)), err)
+	}
+	if result.tcpAck.Enabled() && (result.transport != "tcp" || result.source != "kafka" || !result.lostEventGuard) {
+		Logger.Fatal(configInvalid("tcpAckMode", result.tcpAck.Mode),
+			"TCP application ACKs require transport=tcp, source=kafka and lostEventGuard=true")
+	}
 
 	// Must have an id
 	if result.id == "" {
@@ -1623,6 +1668,9 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 }
 
 func logConfiguration(config TransferConfiguration) {
+	Logger.Infof(configApplied("tcpAckMode", config.tcpAck.Mode),
+		"TCP ACK settings: mode=%d maxInFlight=%d timeoutMs=%d flushIntervalMs=%d",
+		config.tcpAck.Mode, config.tcpAck.MaxInFlight, config.tcpAck.TimeoutMs, config.tcpAck.FlushIntervalMs)
 	Logger.Infof(configApplied("sourceIdEnabled", config.sourceIDEnabled), "sourceIdEnabled: %t", config.sourceIDEnabled)
 	if config.sourceIDEnabled {
 		Logger.Infof(configApplied("sourceId", config.sourceID), "sourceId: %s", config.sourceID)
@@ -1704,6 +1752,7 @@ func logConfiguration(config TransferConfiguration) {
 			tcpRetryTimesStr = strconv.Itoa(config.tcpRetryTimes)
 		}
 		Logger.Infof(configApplied("tcpRetryInterval", config.tcpRetryInterval), "  tcpRetryInterval: %dms", config.tcpRetryInterval)
+		Logger.Infof(configApplied("tcpShutdownTimeoutMs", config.tcpShutdownTimeoutMs), "  tcpShutdownTimeoutMs: %d", config.tcpShutdownTimeoutMs)
 		Logger.Infof(configApplied("tcpRetryTimes", tcpRetryTimesStr), "  tcpRetryTimes: %s", tcpRetryTimesStr)
 		Logger.Infof(configApplied("tcpRetryErrorLevel", config.tcpRetryErrorLevel), "  tcpRetryErrorLevel: %s", config.tcpRetryErrorLevel)
 		Logger.Infof(configApplied("tcpTLSEnabled", config.tcpTLSEnabled), "  tcpTLSEnabled: %t", config.tcpTLSEnabled)

@@ -9,6 +9,9 @@
 #   --log-dir DIR  retain per-case logs and live overview.log in DIR
 # UDP pacing is calibrated once per batch and used as a fallback for UDP
 # upstreams. Explicit settings and manifests with TC_UDP_CALIBRATION=0 win.
+# Before calibration or testcase execution, all airgap-tc* containers are
+# stopped and removed, including retained stacks from other runs.
+# Volumes and images are preserved. Do not run batches concurrently.
 #   Report paths are relative to the caller's working directory.
 #   Reports require Python 3 (standard library only).
 #   Exit: 0 = no failed cases (skips allowed), 1 = testcase failure,
@@ -457,6 +460,31 @@ overview_case() {
         exit 2
     fi
 }
+
+for id in "${IDS[@]}"; do
+    tc_has_auto_exit "$id" || continue
+    echo "runner: stopping and removing all airgap-tc* containers before the batch"
+    overview "  Container cleanup: stopping and removing all airgap-tc* containers"
+    if ! containers="$(docker ps -a --filter 'name=^/airgap-tc' --format '{{.ID}} {{.Names}}')"; then
+        echo "run-testcases: container cleanup failed while listing containers; no testcases started" >&2
+        exit 2
+    fi
+    container_ids=()
+    while read -r container_id container_name; do
+        case "$container_name" in
+            airgap-tc*) container_ids+=("$container_id") ;;
+        esac
+    done <<< "$containers"
+    if (( ${#container_ids[@]} )); then
+        if ! docker stop --timeout 30 "${container_ids[@]}" ||
+            ! docker rm "${container_ids[@]}"; then
+            echo "run-testcases: container cleanup failed; no testcases started" >&2
+            exit 2
+        fi
+    fi
+    overview "  Container cleanup: ready (${#container_ids[@]} containers removed)"
+    break
+done
 
 unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS
 for id in "${IDS[@]}"; do

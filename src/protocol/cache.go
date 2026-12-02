@@ -141,14 +141,20 @@ func (m *MessageCache) SetLimits(maxEntries int, maxNrMessages uint16) {
 }
 
 func CreateMessageCache() *MessageCache {
+	cache := CreateUnmanagedMessageCache()
+	cache.StartCleaning()
+	return cache
+}
+
+// Connection-owned caches need no permanent cleanup goroutine: their owner
+// drops the entire cache when the connection closes.
+func CreateUnmanagedMessageCache() *MessageCache {
 	cache := &MessageCache{
 		entries:       make(map[string]*MessageCacheEntry),
 		mu:            sync.RWMutex{},
 		maxEntries:    DefaultMaxCacheEntries,
 		maxNrMessages: DefaultMaxNrMessages,
 	}
-	// Start empty old items from the cache
-	cache.StartCleaning()
 	return cache
 }
 

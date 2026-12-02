@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -42,49 +41,49 @@ func TestSourceIdentityTopicPatternConfiguration(t *testing.T) {
 	}
 }
 
-func TestSourceIdentityGeneratedRequiresExactConfirmation(t *testing.T) {
-	conf := DefaultConfiguration()
-	conf.sourceIDEnabled = true
-	conf.sourceIDFile = filepath.Join(t.TempDir(), "source-id")
-	if err := conf.resolveSourceIdentity(); err == nil || !strings.Contains(err.Error(), "verify uniqueness") {
-		t.Fatalf("generation must stop before transmission: %v", err)
-	}
-	data, err := os.ReadFile(conf.sourceIDFile)
-	if err != nil {
+func TestSourceIdentityDefaultsWithoutPersistentState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "upstream.properties")
+	if err := os.WriteFile(path, []byte("sourceIdEnabled=true\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	id := strings.TrimSpace(string(data))
-	if !regexp.MustCompile(`^[1-9][0-9]{5}$`).MatchString(id) {
-		t.Fatalf("generated identity = %q", id)
-	}
-	info, err := os.Stat(conf.sourceIDFile)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("source identity permissions = %v, error %v", info, err)
-	}
-	if err := conf.resolveSourceIdentity(); err == nil {
-		t.Fatal("restart accepted unconfirmed identity")
-	}
-	conf.sourceIDConfirmed = id
-	for i := 0; i < 2; i++ {
-		conf.sourceID = ""
-		if err := conf.resolveSourceIdentity(); err != nil || conf.sourceID != id {
-			t.Fatalf("restart identity=%q, err=%v; want %s", conf.sourceID, err, id)
+	saved := config
+	t.Cleanup(func() { config = saved })
+	for range 2 {
+		conf, err := ReadParameters(path, DefaultConfiguration())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conf.resolveSourceIdentity(); err != nil {
+			t.Fatalf("default source identity required enrolment: %v", err)
+		}
+		SetConfig(conf)
+		if got := transformMessageID("transfer_0_42"); got != "default_transfer_0_42" {
+			t.Fatalf("default source event ID = %q", got)
 		}
 	}
-	conf.sourceID = ""
-	if err := os.Remove(conf.sourceIDFile); err != nil {
-		t.Fatal(err)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("source configuration created persistent state: entries=%v error=%v", entries, err)
 	}
-	if err := conf.resolveSourceIdentity(); err == nil || !strings.Contains(err.Error(), "restore") {
-		t.Fatalf("missing confirmed identity was replaced: %v", err)
-	}
-	if _, err := os.Stat(conf.sourceIDFile); !os.IsNotExist(err) {
-		t.Fatalf("missing confirmed file was recreated: %v", err)
+}
+
+func TestSourceIdentityRejectsRemovedEnrolmentSettings(t *testing.T) {
+	for _, setting := range []string{"sourceIdFile=source-id", "sourceIdConfirmed=133742"} {
+		t.Run(setting, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "upstream.properties")
+			if err := os.WriteFile(path, []byte(setting+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadParameters(path, DefaultConfiguration()); err == nil {
+				t.Fatal("removed identity-enrolment setting was silently accepted")
+			}
+		})
 	}
 }
 
 func TestSourceIdentityRejectsInvalidConfiguration(t *testing.T) {
-	for _, id := range []string{"bad_id", ".", "..", "contains space", strings.Repeat("x", 65)} {
+	for _, id := range []string{"", "bad_id", ".", "..", "contains space", strings.Repeat("x", 65)} {
 		conf := DefaultConfiguration()
 		conf.sourceIDEnabled, conf.sourceID = true, id
 		if err := conf.resolveSourceIdentity(); err == nil {

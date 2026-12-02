@@ -21,6 +21,122 @@ type saturatedTestProducer struct {
 	blocking, nonblocking, unbounded atomic.Int64
 }
 
+type shutdownTestProducer struct {
+	flushStarted chan struct{}
+	release      chan struct{}
+	failure      error
+	promise      func()
+	closed       bool
+}
+
+func (*shutdownTestProducer) Ping(context.Context) error { return nil }
+func (p *shutdownTestProducer) Produce(_ context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	p.promise = func() { promise(record, p.failure) }
+}
+func (p *shutdownTestProducer) Flush(ctx context.Context) error {
+	close(p.flushStarted)
+	select {
+	case <-p.release:
+		if p.promise != nil {
+			p.promise()
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (p *shutdownTestProducer) Close() { p.closed = true }
+
+func TestProducerShutdownWaitsForResultsAndReportsFailures(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("broker failed during shutdown")} {
+		p := &shutdownTestProducer{
+			flushStarted: make(chan struct{}), release: make(chan struct{}), failure: failure,
+		}
+		SetProducer(p, 1)
+		if err := WriteToKafka("event", "topic", 0, []byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		done := make(chan error, 1)
+		go func() { done <- CloseProducerContext(ctx) }()
+		<-p.flushStarted
+		select {
+		case <-done:
+			t.Fatal("shutdown returned before a Kafka delivery result")
+		default:
+		}
+		close(p.release)
+		err := <-done
+		cancel()
+		if (failure == nil) != (err == nil) {
+			t.Fatalf("shutdown error = %v for delivery failure %v", err, failure)
+		}
+		if !p.closed {
+			t.Fatal("producer was not closed")
+		}
+	}
+}
+
+func TestProducerShutdownUsesRemainingBudget(t *testing.T) {
+	p := &shutdownTestProducer{flushStarted: make(chan struct{}), release: make(chan struct{})}
+	SetProducer(p, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := CloseProducerContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("flush error = %v, want deadline exceeded", err)
+	}
+	if time.Since(start) > time.Second || !p.closed {
+		t.Fatal("producer shutdown exceeded its budget or left producer open")
+	}
+}
+
+type blockedShutdownProducer struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (*blockedShutdownProducer) Ping(context.Context) error { return nil }
+func (p *blockedShutdownProducer) Produce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	p.once.Do(func() { close(p.started) })
+	<-ctx.Done()
+	promise(record, ctx.Err())
+}
+func (*blockedShutdownProducer) Flush(ctx context.Context) error { return ctx.Err() }
+func (*blockedShutdownProducer) Close()                          {}
+
+func TestProducerShutdownCancelsBlockedAdmission(t *testing.T) {
+	p := &blockedShutdownProducer{started: make(chan struct{})}
+	SetProducer(p, 1)
+	t.Cleanup(CloseProducer)
+	if err := WriteToKafka("first", "topic", 0, []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	<-p.started
+	if err := WriteToKafka("queued", "topic", 0, []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	writer := make(chan error, 1)
+	go func() { writer <- WriteToKafka("waiting", "topic", 0, []byte("payload")) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := CloseProducerContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked shutdown error = %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("shutdown waited for the normal five-second produce deadline")
+	}
+	select {
+	case err := <-writer:
+		if !errors.Is(err, ErrDispatcherUnavailable) {
+			t.Fatalf("waiting receiver admission error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown left a receiver blocked in Kafka admission")
+	}
+}
+
 func (*saturatedTestProducer) Ping(context.Context) error { return nil }
 func (p *saturatedTestProducer) Produce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
 	p.blocking.Add(1)

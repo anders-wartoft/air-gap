@@ -15,12 +15,11 @@ still requires the full Linux suite before production enablement.
 - [x] Define source-ID provisioning, uniqueness and migration. Upgrade the
   deduplicator and related tools before enabling the new format; older
   deduplicators may pass new-format IDs through without deduplicating.
-  Allow a configured ID or generate a six-digit random ID when none is
-  configured. Generated IDs must remain stable across restarts; upstreams
-  reading the same Kafka source need the same ID. Six-digit IDs can collide,
-  so operators must verify uniqueness before enabling a new source. Require
-  explicit confirmation after generation; never silently replace a lost ID
-  and start transmitting with a new one.
+  Default to `sourceId=default`, with unique manually configured IDs for
+  independent sources. Upstreams reading the same Kafka source need the same
+  stable ID. Do not generate or persist identities or require confirmation.
+  Existing generated IDs must be explicitly configured before upgrading;
+  manual changes require a coordinated namespace/recovery migration.
 - [x] Enable automatic discovery of new upstream topics and apply the
   upstream's stable `sourceId` to their events. Define the topic-selection
   pattern and permissions. `topicPattern` is an alternative to an explicit
@@ -71,43 +70,43 @@ See [Source separation](./Source-Separation.md) for the detailed proposal.
 
 ## Graceful TCP shutdown
 
-- [ ] On upstream SIGTERM, stop fetching new Kafka events, drain already
+- [x] On upstream SIGTERM, stop fetching new Kafka events, drain already
   accepted work, and close the connection in an orderly way. Decide how long
   to wait and leave unsent events uncommitted on timeout or failure.
-- [ ] On downstream SIGTERM, stop accepting new connections and coordinate
+- [x] On downstream SIGTERM, stop accepting new connections and coordinate
   draining active connections before closing them. Wait for in-flight Kafka
   produce results and report failures explicitly.
-- [ ] Test shutdown during writes, Kafka failures, timeouts and concurrent
+- [x] Test shutdown during writes, Kafka failures, timeouts and concurrent
   upstream/downstream shutdown. Document that a TCP close alone does not prove
   downstream Kafka persistence.
 
 ## Optional TCP application acknowledgements
 
-- [ ] Add compatible upstream and downstream TCP acknowledgement settings:
-  `-1` retains the current socket-write behavior; `0` acknowledges each
-  event; a positive value `N` batches up to `N` events. Use `-1` by default
+- [x] Add compatible upstream and downstream TCP acknowledgement settings:
+  `0` retains the current socket-write behavior; `1` acknowledges each
+  event; a positive value `N` batches up to `N` events. Use `0` by default
   for compatibility, and require a return channel for application ACKs.
-- [ ] Acknowledge only after downstream Kafka confirms successful production.
+- [x] Acknowledge only after downstream Kafka confirms successful production.
   Start with `N=32` and a 10 ms maximum wait for a partial batch; measure
   both throughput and acknowledgement latency before choosing a default.
-- [ ] Keep the maximum number of in-flight events independently configurable
+- [x] Keep the maximum number of in-flight events independently configurable
   and bounded. Negotiate or validate compatible settings between endpoints,
   including behavior when connecting to an older version.
-- [ ] Design batched ACKs identifying the successfully produced events or
+- [x] Design batched ACKs identifying the successfully produced events or
   contiguous offsets per source partition after downstream Kafka acknowledges
   their production. Upstream must wait for the corresponding ACK before
   marking an event as handled, and must not commit an offset past an event that
   has not been acknowledged.
-- [ ] Define Kafka acknowledgement and replication requirements, timeouts,
+- [x] Define Kafka acknowledgement and replication requirements, timeouts,
   reconnects, retries, backpressure and shutdown behavior. A Kafka transaction
   is not automatically required; use one only if atomic writes are needed.
-- [ ] Test lost ACKs, duplicate delivery, crashes on either side, Kafka errors
+- [x] Test lost ACKs, duplicate delivery, crashes on either side, Kafka errors
   and restart recovery. Document that retries can produce duplicates and that
   guarantees depend on Kafka durability and retained source data. In an
   ACK-every-20 outage case, never acknowledge queued/dropped events or commit
   past an unacknowledged source offset; distinguish delayed ACKs for earlier
   Kafka-confirmed events from false delivery confirmations.
-- [ ] Evaluate ACK batch sizes 1, 16, 32, 64 and 128 during calibration,
+- [x] Evaluate ACK batch sizes 1, 16, 32, 64 and 128 during calibration,
   including partial-batch timeouts, in-flight limits and latency measurements.
 
 SIGSTOP pauses a process rather than shutting it down; it cannot be handled as

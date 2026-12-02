@@ -73,6 +73,42 @@ export AIRGAP_UPSTREAM_TRANSPORT=tcp
 ./upstream config/upstream.properties
 ```
 
+#### Source IDs and topic-name length
+
+With `sourceIdEnabled=true`, `sourceId` defaults to `default`. No automatic
+identity generation, identity file or confirmation is needed. Independent
+logical sources sharing downstream infrastructure must have different IDs.
+
+On busy systems, you can manually assign a short source ID:
+
+```properties
+sourceIdEnabled=true
+sourceId=A
+```
+
+Use `A`, `B`, or another small, **unique** name for each independent logical
+Kafka source. Redundant upstreams reading the same source must share its ID.
+Coordinate these names in deployment/Ansible configuration; reusing one ID for
+independent sources can make deduplication discard legitimate events. Keep an
+existing deployed ID stable rather than renaming it just for performance.
+Changing it changes the source namespace and raw-topic names, and requires a
+coordinated migration of senders and recovery workflows; no historical ID is
+remembered. Existing generated IDs must be copied into `sourceId` before
+upgrading. See [Source separation](Source-Separation.md#existing-installations-and-manual-changes).
+
+Short, meaningful topic names are also reasonable. The full event identity
+contains source ID, topic, partition and offset and is repeated in **every
+transport fragment**. Shorter IDs/topics reduce wire bytes and leave more room
+for payload at a fixed MTU, sometimes avoiding an extra fragment. This is a
+wire-overhead optimization, not a guarantee of higher throughput: Kafka, CPU,
+pacing and network capacity can still dominate. Measure representative traffic
+before sacrificing useful names.
+
+IDs and forwarded topic names must use Kafka-safe ASCII letters, digits, `-`
+or `.`; underscores are not supported by the identity format. For independent
+flows without centrally coordinated short names, an eight-character random
+alphanumeric ID provides a much larger naming pool.
+
 ### Downstream
 
 Edit your downstream config file (e.g., `config/downstream.properties`):

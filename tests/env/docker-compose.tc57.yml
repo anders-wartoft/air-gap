@@ -1,0 +1,33 @@
+services:
+  kafka:
+    image: ${KAFKA_IMAGE:-docker.io/confluentinc/confluent-local:7.6.1}
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:9092 --list >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+  tests:
+    image: ${UPSTREAM_BASE_IMAGE:-docker.io/library/rockylinux:9}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
+    environment:
+      AIRGAP_TEST_BIN_DIR: /airgap/work/bin
+      AIRGAP_FRANZ_KAFKA_BROKER: kafka:9092
+      AIRGAP_ACK_CONTROL_DIR: /airgap/work
+    entrypoint: ["/airgap/work/ack.test", "-test.v", "-test.timeout=180s"]
