@@ -14,6 +14,7 @@ services:
     environment:
       AIRGAP_LOG_REPEAT_INTERVAL: "0"
       AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
+      AIRGAP_DOWNSTREAM_BATCH_SIZE: ${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}
     restart: "no"
 
   upstream:
@@ -30,5 +31,6 @@ services:
     command: ["/airgap/work/upstream.properties"]
     environment:
       AIRGAP_TEST_UDP_PACING: ${AIRGAP_TEST_UDP_PACING:-}
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
       AIRGAP_LOG_REPEAT_INTERVAL: "0"
     restart: "no"

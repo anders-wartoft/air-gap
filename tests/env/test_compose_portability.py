@@ -179,6 +179,50 @@ class ComposePortabilityTests(unittest.TestCase):
                     elif "image" in before:
                         self.assertNotEqual(before["image"], after["image"], name)
 
+    def render_kafka_model(self, filename, **overrides):
+        command = ["docker", "compose", "--env-file", os.devnull, "--profile", "*"]
+        if Path(filename).stem.split(".")[-1] in TRANSFER_OVERRIDES:
+            command += ["-f", str(HERE / "docker-compose.kafka-transfer.yml")]
+        elif Path(filename).stem.split(".")[-1] == "tc50":
+            command += ["-f", str(HERE / "docker-compose.yml")]
+        command += ["-f", str(HERE / filename), "config", "--format", "json"]
+        environment = dict(self.environment, AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE="128",
+                           AIRGAP_DOWNSTREAM_BATCH_SIZE="32", **overrides)
+        completed = subprocess.run(command, cwd=HERE, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def test_calibrated_kafka_settings_reach_every_application_service(self):
+        checked = 0
+        for filename in self.models:
+            model = self.render_kafka_model(filename)
+            for name, service in model["services"].items():
+                command = service.get("command") or []
+                entrypoint = service.get("entrypoint") or []
+                roles = []
+                if command and command[0] in ("upstream", "downstream"):
+                    roles.append(command[0])
+                elif entrypoint and Path(entrypoint[0]).name in ("upstream", "downstream"):
+                    roles.append(Path(entrypoint[0]).name)
+                elif filename in ("docker-compose.tc56.yml", "docker-compose.tc57.yml") and name == "tests":
+                    roles = ["upstream", "downstream"]
+                for role in roles:
+                    with self.subTest(file=filename, service=name, role=role):
+                        variable, expected = (
+                            ("AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE", "128") if role == "upstream"
+                            else ("AIRGAP_DOWNSTREAM_BATCH_SIZE", "32")
+                        )
+                        self.assertEqual(service.get("environment", {}).get(variable), expected)
+                        checked += 1
+        self.assertGreater(checked, 30, "Check actual application services, not only helper containers")
+
+    def test_stress_and_batching_test_overrides_win_over_calibration(self):
+        stress = self.render_kafka_model("docker-compose.tc52.yml", TC52_KAFKA_POLL_SIZE="7", TC52_BATCH_SIZE="64")
+        self.assertEqual(stress["services"]["upstream"]["environment"]["AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE"], "7")
+        self.assertEqual(stress["services"]["downstream"]["environment"]["AIRGAP_DOWNSTREAM_BATCH_SIZE"], "64")
+        batching = self.render_kafka_model("docker-compose.tc53.yml", TC53_BATCH_SIZE="16")
+        self.assertEqual(batching["services"]["downstream"]["environment"]["AIRGAP_DOWNSTREAM_BATCH_SIZE"], "16")
+
     def test_loggenerator_uses_readonly_script_mount_and_shell(self):
         for filename in ("docker-compose.yml", "docker-compose.tc16.yml"):
             model = self.models[filename]

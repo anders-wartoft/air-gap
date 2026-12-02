@@ -28,6 +28,8 @@ services:
       - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
     environment:
       AIRGAP_TEST_BIN_DIR: /airgap/work/bin
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
+      AIRGAP_DOWNSTREAM_BATCH_SIZE: ${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}
       AIRGAP_FRANZ_KAFKA_BROKER: kafka:9092
       AIRGAP_SHUTDOWN_CONTROL_DIR: /airgap/work
     entrypoint: ["/airgap/work/shutdown.test", "-test.v", "-test.timeout=90s"]

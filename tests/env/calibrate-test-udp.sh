@@ -86,7 +86,7 @@ for candidate in normal "${candidates[@]}"; do
     else
         trial_workers="$candidate"
         [[ "$trial_workers" != normal ]] || trial_workers=10
-        airgap_write_stress_downstream_config udp "${TC52_BATCH_SIZE:-512}" "$trial_workers" >"$work/downstream.properties"
+        airgap_write_stress_downstream_config udp "${TC52_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}}" "$trial_workers" >"$work/downstream.properties"
         cp "$work/downstream.properties" "$results/downstream-$candidate.properties"
         compose up -d --no-deps --force-recreate downstream
         deadline=$((SECONDS + 90))

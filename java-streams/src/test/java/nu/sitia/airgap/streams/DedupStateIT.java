@@ -9,6 +9,7 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
@@ -24,6 +25,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -269,6 +273,119 @@ class DedupStateIT {
         send(newTopic, marker, new byte[] {2});
         List<String> received = readThrough(marker);
         assertEquals(1, java.util.Collections.frequency(received, key));
+    }
+
+    private Process startEndpoint(String role, String name, int port, String settings) throws Exception {
+        String bin = System.getenv("AIRGAP_DISCOVERY_BIN_DIR");
+        assertNotNull(bin, "Run via bash tests/env/verify-dedup-state.sh");
+        String nic = NetworkInterface.getByInetAddress(InetAddress.getByName("127.0.0.1")).getName();
+        Path config = directory.resolve(name + ".properties");
+        Files.writeString(config, "id=" + name + "\nnic=" + nic + "\n"
+                + "targetIP=127.0.0.1\ntargetPort=" + port + "\ntransport=tcp\n"
+                + "bootstrapServers=" + bootstrap + "\nsourceIdEnabled=true\n"
+                + "logLevel=INFO\nlogStatistics=0\n" + settings);
+        Path log = directory.resolve(name + ".log");
+        ProcessBuilder builder = new ProcessBuilder(Path.of(bin, role).toString(), config.toString());
+        String kafkaSetting = role.equals("upstream")
+                ? "AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE" : "AIRGAP_DOWNSTREAM_BATCH_SIZE";
+        String kafkaValue = System.getenv(kafkaSetting);
+        builder.environment().keySet().removeIf(k -> k.startsWith("AIRGAP_"));
+        if (kafkaValue != null) builder.environment().put(kafkaSetting, kafkaValue);
+        Process process = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        processes.add(process);
+        String ready = role.equals("upstream") ? "now up and running" : "TCP listener started";
+        await(() -> {
+            assertTrue(process.isAlive(), () -> read(log));
+            return read(log).contains(ready);
+        }, name + " startup");
+        if (kafkaValue != null && !kafkaValue.isEmpty()) {
+            String property = role.equals("upstream") ? "kafkaChannelBufferSize" : "batchSize";
+            assertTrue(read(log).contains(property + ": " + kafkaValue), "Kafka batch setting must reach " + name);
+        }
+        return process;
+    }
+
+    @Test
+    void discoversUpstreamTopicAfterSighupAndDeduplicatesToCommonOutput() throws Exception {
+        String prefix = "raw-" + id;
+        Process dedup = start("end-to-end", "600000", "100", input, true, true, prefix, false);
+        int port;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            port = socket.getLocalPort();
+        }
+        Process downstream = startEndpoint("downstream", "discovery-ds", port,
+                "target=kafka\ntopic=" + output + "\ninternalTopic=\n"
+                + "rawTopicPrefix=" + prefix + "\nrawDefaultPartitions=1\n");
+        List<Process> upstreams = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            upstreams.add(startEndpoint("upstream", "discovery-us-" + i, port,
+                    "source=kafka\nsourceId=B\ntopicPattern=^" + id + "-(input|new)$\n"
+                    + "groupID=" + id + "-sender-" + i + "\nfrom=1970-01-01T00:00:00+00:00\n"
+                    + "sendingThreads=[{\"now\":0}]\nencryption=false\neps=-1\n"));
+        }
+        String initialKey = "B_" + input + "_0_0";
+        String initialRaw = prefix + "-B-" + input;
+        extraTopics.add(initialRaw);
+        send(input, "original-key", new byte[] {1});
+        assertEquals(List.of(initialKey), readThrough(initialKey));
+
+        String newTopic = id + "-new";
+        String newRaw = prefix + "-B-" + newTopic;
+        assertFalse(admin.listTopics().names().get(30, TimeUnit.SECONDS).contains(newRaw));
+        admin.createTopics(List.of(new NewTopic(newTopic, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
+        extraTopics.addAll(List.of(newTopic, newRaw));
+        for (int i = 0; i < 3; i++) send(newTopic, "original-key-" + i, new byte[] {(byte) (i + 2)});
+        for (int i = 0; i < upstreams.size(); i++) {
+            Process upstream = upstreams.get(i);
+            Process signal = new ProcessBuilder("kill", "-HUP", Long.toString(upstream.pid())).start();
+            assertTrue(signal.waitFor(5, TimeUnit.SECONDS), "SIGHUP command did not finish");
+            assertEquals(0, signal.exitValue());
+            Path log = directory.resolve("discovery-us-" + i + ".log");
+            await(() -> {
+                assertTrue(upstream.isAlive(), () -> read(log));
+                return read(log).contains("SIGHUP handling completed");
+            }, "upstream SIGHUP completion");
+        }
+        List<String> expected = List.of(initialKey, "B_" + newTopic + "_0_0",
+                "B_" + newTopic + "_0_1", "B_" + newTopic + "_0_2");
+        assertEquals(expected, readThrough(expected.get(expected.size() - 1)));
+        for (String raw : List.of(initialRaw, newRaw)) {
+            int recordCount = raw.equals(initialRaw) ? 2 : 6;
+            try (KafkaConsumer<String, byte[]> rawConsumer = consumer(raw)) {
+                TopicPartition partition = new TopicPartition(raw, 0);
+                await(() -> rawConsumer.endOffsets(List.of(partition)).get(partition) == recordCount,
+                        "both redundant upstreams delivered to " + raw);
+            }
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            boolean committed = false;
+            while (System.nanoTime() < deadline) {
+                Map<TopicPartition, OffsetAndMetadata> offsets = admin.listConsumerGroupOffsets(id).partitionsToOffsetAndMetadata()
+                        .get(5, TimeUnit.SECONDS);
+                OffsetAndMetadata offset = offsets.get(new TopicPartition(raw, 0));
+                if (offset != null && offset.offset() == recordCount) {
+                    committed = true;
+                    break;
+                }
+                Thread.sleep(100);
+            }
+            assertTrue(committed, "Dedup must commit both copies from " + raw);
+        }
+        List<String> actual = new ArrayList<>();
+        try (KafkaConsumer<String, byte[]> clean = consumer(output)) {
+            TopicPartition partition = new TopicPartition(output, 0);
+            long end = clean.endOffsets(List.of(partition)).get(partition);
+            await(() -> {
+                clean.poll(Duration.ofMillis(200)).forEach(record -> {
+                    actual.add(record.key());
+                    assertArrayEquals(new byte[] {(byte) (expected.indexOf(record.key()) + 1)}, record.value());
+                });
+                return clean.position(partition) >= end;
+            }, "all committed clean output");
+        }
+        assertEquals(expected, actual, "Both raw topics share one clean topic with no duplicate output");
+        assertTrue(dedup.isAlive(), "The original deduplicator must remain running");
+        assertTrue(downstream.isAlive(), "The original downstream must remain running");
+        upstreams.forEach(process -> assertTrue(process.isAlive(), "Original upstream must remain running"));
     }
 
     @Test

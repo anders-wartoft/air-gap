@@ -49,6 +49,7 @@ services:
       - ../../config/testcases:/airgap/config:ro,z
     environment:
       AIRGAP_CONFIG: /airgap/config/downstream.properties
+      AIRGAP_DOWNSTREAM_BATCH_SIZE: ${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}
       AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
     command: ["downstream"]
     restart: on-failure:3
@@ -72,6 +73,7 @@ services:
     environment:
       AIRGAP_TEST_UDP_PACING: ${AIRGAP_TEST_UDP_PACING:-}
       AIRGAP_CONFIG: /airgap/config/upstream.properties
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
     command: ["upstream"]
     restart: on-failure:3
 

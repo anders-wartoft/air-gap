@@ -64,6 +64,7 @@ services:
       - ${TC30_WORK:?TC30_WORK is required}:/airgap/work:z
     environment:
       AIRGAP_CONFIG: /airgap/config/upstream-airgap-30-docker.properties
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
     command: ["upstream"]
     restart: on-failure:3
 

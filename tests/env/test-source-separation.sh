@@ -11,3 +11,5 @@ trap 'rc=$?; report_summary "TC-55 source separation and scoped resend" "$rc"; e
 bash "$HERE/test-upstream-topic-validation.sh"
 bash "$HERE/test-source-routing.sh"
 bash "$HERE/test-source-topic-provisioning.sh"
+bash "$HERE/verify-dedup-state.sh" \
+    '-Dit.test=DedupStateIT#discoversUpstreamTopicAfterSighupAndDeduplicatesToCommonOutput'

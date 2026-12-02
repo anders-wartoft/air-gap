@@ -6761,7 +6761,11 @@ TC52_DURATION=8 TC52_WARMUP=3 ./run-testcase.sh 52
 TC52_BIN_DIR=/absolute/linux-binary-directory TC52_PROTOCOLS="tcp tls" ./run-testcase.sh 52
 ```
 
-`TC52_BATCH_SIZE` defaults to the maximum currently accepted value, 512.
+`TC52_BATCH_SIZE` defaults to the batch-calibrated downstream setting, or
+the maximum currently accepted value, 512, outside a calibrated batch.
+`TC52_KAFKA_POLL_SIZE` controls upstream `kafkaChannelBufferSize`, retaining
+the batch-calibrated upstream setting, or the application default of 4 outside
+a calibrated batch. Explicit testcase settings override calibrated defaults.
 `TC52_WINDOW` defaults to 10,000; increase it if the measured active
 window limits the pipeline rather than the applications. Keep both settings
 identical between comparisons. `TC52_LOAD_BIN` can supply a frozen Linux load
@@ -6770,6 +6774,19 @@ The unmodified 0.1.20 downstream dispatcher sent at most one batch per 10 ms
 tick, nominally capping a batch of 512 at 51,200 Kafka records/s and a batch of
 32 at 3,200/s. The new dispatcher instead wakes immediately for full batches
 and bounds pending storage; the 10 ms tick flushes partial batches.
+
+`bash tests/env/calibrate-test-kafka.sh RESULTS_DIR [BIN_DIR]` reuses this
+strict workload over TCP to compare upstream poll limits and downstream buffer
+sizes. It retains all trials, repeats combinations and selects smaller
+settings within 5% of the fastest median delivered EPS. See
+[Kafka buffering calibration](../../README.md#calibrating-kafka-buffering-in-docker).
+It is also run once by the batch runner, before UDP calibration and testcase
+execution. Start and selected/effective settings appear in the terminal and
+live `overview.log`; evidence is retained under `kafka-calibration/`.
+Recommendations are inherited by the batch's Kafka-backed application paths,
+including standalone Docker/native test runners. Deliberate test-specific
+environment/CLI overrides are preserved. Failure aborts batch setup, not an
+individual testcase. Production defaults are not changed.
 
 For a historical health-probe comparison, freeze the unmodified
 `0.1.19-SNAPSHOT` (`3cfd517b066d8214b65a5d489a3cf2db7ea5007c`) applications
@@ -6904,7 +6921,9 @@ Pacing does not change `eps` or require a return path across the diode.
 ## TC-55 — Source separation and scoped resend
 
 * Runner: `./run-testcases.sh --log-dir tmp/logs 55`
-* No UDP calibration or exposed host Kafka ports; does not support `-pause`.
+* No UDP calibration; does not support `-pause`.
+* The common-clean-topic flow requires Maven and a JDK, and uses the TC-46
+  broker fixture's loopback port (`DEDUP_TEST_KAFKA_PORT`, default 19092).
 
 Compiles Linux upstream/resend binaries and focused Go test binaries. Isolated
 Docker tests verify default/configured source IDs across restarts without
@@ -6920,6 +6939,16 @@ before the source topic exists. They read identical source offsets under two
 different IDs and must land in different raw topics. An actual resend binary
 replays only its source's entry from a mixed-source bundle. A separate consumer
 test discovers a topic created after startup and reads its retained record.
+
+An additional end-to-end test uses native upstream/downstream binaries, a
+dedup child JVM and Docker Kafka. Two independent consumer groups represent
+redundant upstreams with the same source ID. A new matching source topic is
+created after startup, retained records are produced, and SIGHUP is sent to
+both upstreams. The test verifies both copies in the automatically created
+raw topic, waits for dedup to commit all raw copies, and verifies exactly one
+copy of every identity and payload in the existing common clean topic.
+Neither downstream nor dedup is restarted. Discovery uses metadata refresh;
+SIGHUP is handled but is not required to discover matching topics.
 
 Deduplicator discovery, missing-gap-topic startup, raw partition growth,
 changelog expansion, cold restore and active-owner failover are covered by

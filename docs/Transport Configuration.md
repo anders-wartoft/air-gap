@@ -198,6 +198,14 @@ tests real Kafka and both binaries, including outage and restart recovery.
 Its 1/16/32/64/128 batch sweep measures ACK latency and the flight bound, but
 is a functional calibration smoke test, not a production-capacity benchmark.
 
+Kafka buffering is calibrated separately with
+[`calibrate-test-kafka.sh`](../tests/env/calibrate-test-kafka.sh), which measures
+upstream `kafkaChannelBufferSize` and downstream `batchSize` using verified
+Kafka-to-TCP-to-Kafka delivery. These are consumer poll and producer-buffer
+limits, distinct from `tcpAckMode`'s application ACK batch.
+See [Kafka buffering calibration](../README.md#calibrating-kafka-buffering-in-docker)
+for settings, selection criteria and limitations.
+
 ### Graceful TCP shutdown
 
 Both endpoints use one overall SIGTERM drain budget, default **30 seconds**:

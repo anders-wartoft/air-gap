@@ -46,21 +46,22 @@ still requires the full Linux suite before production enablement.
   changelog expansion and cold restore are tested. Clean/gap sinks do not need
   to mirror input partition counts. Basic two-instance active-owner crash and
   cold failover has been tested; warm standby still needs deployment testing.
-- [ ] Preserve the existing single clean-topic option. If separate clean
-  topics are needed, define their naming and routing and document Logstash
-  Kafka input `topics_pattern` subscription, permissions, offset reset and
-  `read_committed` isolation for transactional output.
-- [ ] Investigate upstream topic metadata announcements containing source
-  identity, topic and partition count. Design for a one-way link: announcements
-  can be lost, duplicated, reordered or arrive after data, and the sender
-  cannot know they were received. Consider periodic idempotent announcements
-  and a safe fallback based on observed partition IDs; retries do not prove
-  delivery. Define expansion, authentication, stale metadata, recreation,
-  permissions, and bounded buffering or gap/resend behavior when provisioning
-  fails. Kafka partition counts cannot be decreased in place.
+- [x] Retain the existing single common clean topic; no separate clean-topic
+  routing in 0.2.3. Document Logstash subscriptions, including optional
+  `topics_pattern`, permissions, offset reset and `read_committed` isolation.
+- [x] Decide against topic/partition metadata announcements for 0.2.3.
+  Continue creating and expanding raw topics from observed source partition
+  IDs, independently of any control message. Unused source partitions are
+  not pre-provisioned; Kafka partition counts cannot decrease in place.
+- [x] Add an end-to-end Docker-backed test that creates a source topic after
+  startup, sends SIGHUP to the existing upstreams, verifies downstream raw-topic
+  creation, and verifies duplicate input is emitted once to the common clean
+  topic without restarting dedup. Covered by TC-55 and TC-46.
 - [ ] Test new topics and partition increases, missing or delayed
-  announcements, Kafka outages and permission failures, restarts, retained
-  records, source-ID collisions, migration, and recovery without silent loss.
+  discovery, Kafka outages and permission failures, restarts, retained records,
+  source-ID collisions, migration, and recovery without silent loss. Focused
+  discovery, growth and retained-record tests exist; complete the remaining
+  site failure/recovery matrix before production enablement.
 - [x] Reconcile the detailed proposal with these goals and the two-instance
   redundancy baseline.
 - [ ] Run the full Linux suite, deployment-scale multi-source soak, warm standby,
@@ -114,8 +115,14 @@ a graceful-shutdown signal.
 
 ## Kafka calibration
 
-- [ ] Extend the calibrate script to measure optimal batch sizes for upstream
-  and downstream Kafka communication.
+- [x] Add `calibrate-test-kafka.sh` to measure upstream Kafka poll limits and
+  downstream batch/buffer sizes against a verified Kafka-to-TCP-to-Kafka
+  workload. Compare repeated throughput and latency, emit role-specific
+  recommendations, and leave production defaults unchanged.
+- [x] Run Kafka calibration once before batch testcase execution and UDP
+  calibration. Report start and selected/effective parameters in the terminal
+  and `overview.log`; propagate the defaults to all Kafka-backed application
+  paths while preserving deliberate testcase environment/CLI overrides.
 
 ## UDP receive performance
 

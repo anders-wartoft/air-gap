@@ -21,6 +21,7 @@ EOF
 
 rc=0
 docker run --rm --network none \
+    -e AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE -e AIRGAP_DOWNSTREAM_BATCH_SIZE \
     -v "$WORK:/fixture:ro" \
     "${AIRGAP_BASE_IMAGE:-docker.io/library/rockylinux:9}" \
     timeout 5s /fixture/upstream /fixture/upstream.properties >"$WORK/output" 2>&1 || rc=$?
@@ -40,7 +41,9 @@ for mode in environment command-line; do
     else
         app_args=(--topic=invalid_topic)
     fi
-    docker run --rm --network none ${docker_args[@]+"${docker_args[@]}"} \
+    docker run --rm --network none \
+        -e AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE -e AIRGAP_DOWNSTREAM_BATCH_SIZE \
+        ${docker_args[@]+"${docker_args[@]}"} \
         -v "$WORK:/fixture:ro" \
         "${AIRGAP_BASE_IMAGE:-docker.io/library/rockylinux:9}" \
         timeout 5s /fixture/upstream /fixture/valid.properties ${app_args[@]+"${app_args[@]}"} >"$WORK/output" 2>&1 || rc=$?

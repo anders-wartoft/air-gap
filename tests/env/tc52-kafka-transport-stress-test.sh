@@ -19,12 +19,13 @@ fi
 [[ "${TC_PAUSE:-0}" == 0 ]] || { echo "TC-$case_id does not support -pause" >&2; exit 2; }
 export TC52_DURATION="${TC52_DURATION:-300}" TC52_WARMUP="${TC52_WARMUP:-20}"
 export TC52_WINDOW="${TC52_WINDOW:-10000}"
-TC52_BATCH_SIZE="${TC52_BATCH_SIZE:-512}"
-for value in "$TC52_DURATION" "$TC52_WINDOW" "$TC52_BATCH_SIZE"; do
+export TC52_BATCH_SIZE="${TC52_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}}"
+export TC52_KAFKA_POLL_SIZE="${TC52_KAFKA_POLL_SIZE:-${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-4}}"
+for value in "$TC52_DURATION" "$TC52_WINDOW" "$TC52_BATCH_SIZE" "$TC52_KAFKA_POLL_SIZE"; do
     [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "TC-52 requires positive integer settings" >&2; exit 2; }
 done
-[[ "$TC52_WARMUP" =~ ^[0-9]+$ && "$TC52_BATCH_SIZE" -le 512 ]] || {
-    echo "TC-52: invalid warmup or batch size (maximum 512)" >&2; exit 2;
+[[ "$TC52_WARMUP" =~ ^[0-9]+$ && "$TC52_BATCH_SIZE" -le 512 && "$TC52_KAFKA_POLL_SIZE" -le 65536 ]] || {
+    echo "TC-52: invalid warmup, batch size (maximum 512), or Kafka poll size (maximum 65536)" >&2; exit 2;
 }
 if (( case_id == 54 )); then
     modes=(udp-unpaced udp-paced udp-calibrated)
@@ -226,6 +227,7 @@ logLevel=INFO
 logStatistics=1
 tcpRetryTimes=0
 tcpRetryInterval=100
+kafkaChannelBufferSize=$TC52_KAFKA_POLL_SIZE
 EOF
     if [[ "$mode" == udp-paced || "$mode" == udp-calibrated ]]; then
         pacing_datagrams="$TC54_DATAGRAMS_PER_SECOND"
@@ -257,8 +259,8 @@ tcpTLSKeyFile=/airgap/work/server.key
 EOF
     fi
     cp "$WORK/upstream.properties" "$WORK/downstream.properties" "$TC52_RESULTS/"
-    printf 'protocol=%s partitions=10 sendingThreads=1 payload=400-1600 duration=%ss warmup=%ss window=%s batchSize=%s\n' \
-        "$protocol" "$TC52_DURATION" "$TC52_WARMUP" "$TC52_WINDOW" "$TC52_BATCH_SIZE" | tee "$TC52_RESULTS/workload.txt"
+    printf 'protocol=%s partitions=10 sendingThreads=1 payload=400-1600 duration=%ss warmup=%ss window=%s batchSize=%s kafkaChannelBufferSize=%s\n' \
+        "$protocol" "$TC52_DURATION" "$TC52_WARMUP" "$TC52_WINDOW" "$TC52_BATCH_SIZE" "$TC52_KAFKA_POLL_SIZE" | tee "$TC52_RESULTS/workload.txt"
     STARTED=1
     compose up -d --wait source-kafka target-kafka
     compose exec -T source-kafka kafka-topics --bootstrap-server localhost:9092 --create --topic stress --partitions 10 \

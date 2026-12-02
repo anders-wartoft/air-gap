@@ -1,5 +1,38 @@
 # Release Notes
 
+## 0.2.3-SNAPSHOT
+
+### Kafka calibration
+
+- Added `tests/env/calibrate-test-kafka.sh` to compare upstream Kafka poll
+  limits (`kafkaChannelBufferSize`) and downstream buffering (`batchSize`)
+  using the existing real Kafka-to-TCP-to-Kafka stress workload.
+- Trials verify delivery, payloads and process survival. Recommendations use
+  repeated median delivered throughput, preferring smaller settings within
+  5% of the fastest tested combination. Results include p99 latency and
+  separate upstream/downstream properties; production defaults are unchanged.
+- The batch runner now calibrates Kafka once before UDP pacing and testcase
+  execution. It reports startup, selected parameters and effective batch
+  defaults to both the terminal and live `overview.log`, retaining full
+  calibration evidence. All Kafka-backed testcase application paths inherit
+  the settings; deliberate test-specific environment/CLI overrides remain
+  supported. Calibration failure aborts setup before testcases start.
+
+### Source separation
+
+- Extended TC-55 and TC-46 with end-to-end topic discovery: redundant upstreams
+  discover a newly created source topic, survive SIGHUP, and populate a new
+  downstream raw topic. The running deduplicator discovers it and emits each
+  event once to the existing common clean topic.
+- Retain one common clean topic and observed-partition topic provisioning.
+  No topic/partition announcements are required or planned for this release.
+- Documented metadata-refresh-based discovery and Logstash subscription
+  settings. Full Linux, deployment-scale, warm-standby and site ACL/outage
+  validation remain outstanding.
+
+Development builds now use the Maven project version by default for both
+Go and Java artifacts. `GIT_VERSION` remains explicitly overridable.
+
 ## 0.2.2-SNAPSHOT
 
 ### Source separation and topic discovery

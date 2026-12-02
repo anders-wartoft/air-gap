@@ -27,10 +27,20 @@ class BatchRunnerTests(unittest.TestCase):
         (self.runner / "lib").mkdir()
         shutil.copy2(HERE / "run-testcases.sh", self.runner)
         shutil.copy2(HERE / "lib/chain-report.py", self.runner / "lib")
-        for name in ("docker-test.sh", "docker-images.sh", "udp-calibration.sh"):
+        for name in ("docker-test.sh", "docker-images.sh", "udp-calibration.sh", "kafka-calibration.sh"):
             shutil.copy2(HERE / "lib" / name, self.runner / "lib")
+        (self.runner / "calibrate-test-kafka.sh").write_text(
+            'printf "preflight\\n" >> kafka-calls\n'
+            'printf "kafka\\n" >> calibration-order\n'
+            'mkdir -p "$1"\n'
+            'printf "kafkaChannelBufferSize=128\\n" > "$1/upstream.properties"\n'
+            'printf "batchSize=32\\n" > "$1/downstream.properties"\n'
+            'echo "Kafka calibration trial progress"\n'
+        )
         (self.runner / "calibrate-test-udp.sh").write_text(
             'printf "preflight\\n" >> pacing-calls\n'
+            'printf "udp=%s,%s\\n" "$AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE" '
+            '"$AIRGAP_DOWNSTREAM_BATCH_SIZE" >> calibration-order\n'
             'printf "%s\\n" udpPacingDatagramsPerSecond=10000 udpPacingBytesPerSecond=14000000 '
             'udpPacingBurstDatagrams=32 > "$1/pacing.properties"\n'
             'printf "numWorkers=4\\n" > "$1/worker-recommendation.properties"\n'
@@ -48,9 +58,13 @@ class BatchRunnerTests(unittest.TestCase):
         )
         stub = self.runner / "run-testcase.sh"
         stub.write_text(
-            '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> calls\n'
+            '#!/usr/bin/env bash\n'
+            'set -a; source "testcases/$(printf "%02d" "$1").env"; set +a\n'
+            'printf "%s\\n" "$*" >> calls\n'
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_UDP_PACING:-}" >> pacing-calls\n'
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_NUM_WORKERS:-}" >> worker-calls\n'
+            'printf "%s=%s,%s\\n" "$1" "${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}" '
+            '"${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}" >> kafka-calls\n'
             'printf "\\033[31mcase <failure> & output\\001\\033[0m\\n"\n'
             'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
             '  echo "AIRGAP_PATH_GAP udp upstream_to_downstream"; exit 7\n'
@@ -59,6 +73,9 @@ class BatchRunnerTests(unittest.TestCase):
         )
         stub.chmod(0o755)
         self.environment = dict(os.environ)
+        for name in ("AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE", "AIRGAP_DOWNSTREAM_BATCH_SIZE",
+                     "AIRGAP_TEST_KAFKA_POLL_SIZE", "AIRGAP_TEST_KAFKA_BATCH_SIZE"):
+            self.environment.pop(name, None)
         self.environment["NO_COLOR"] = "1"
         # A stub case must never reach Docker, even on a machine without it.
         docker = self.root / "docker"
@@ -433,6 +450,57 @@ class BatchRunnerTests(unittest.TestCase):
         ])
         self.assertIn("4 workers", (self.root / "logs/overview.log").read_text())
 
+    def test_kafka_calibration_is_logged_once_and_reaches_every_runnable_case(self):
+        (self.runner / "testcases/03.env").write_text("TC_RUNNER=stub\nTC_UDP_CALIBRATION=0\n")
+        completed = self.run_batch("--log-dir", "logs", "1,3,16,2")
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "kafka-calls").read_text().splitlines(), [
+            "preflight", "1=128,32", "3=128,32", "2=128,32",
+        ])
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), [
+            "kafka", "udp=128,32",
+        ])
+        for output in (completed.stdout, (self.root / "logs/overview.log").read_text()):
+            self.assertEqual(output.count("Kafka calibration: running once before the batch"), 1)
+            self.assertIn("selected upstream kafkaChannelBufferSize=128; downstream batchSize=32", output)
+            self.assertLess(output.index("Kafka calibration: selected"), output.index("testcase 1"))
+        self.assertIn("Kafka calibration trial progress", completed.stdout)
+        self.assertTrue((self.root / "logs/kafka-calibration/preflight.log").is_file())
+
+    def test_kafka_calibration_preserves_explicit_environment_overrides(self):
+        self.environment.update(AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE="7", AIRGAP_DOWNSTREAM_BATCH_SIZE="64")
+        completed = self.run_batch("3")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "kafka-calls").read_text().splitlines(), ["preflight", "3=7,64"])
+        self.assertIn("selected upstream kafkaChannelBufferSize=128; downstream batchSize=32", completed.stdout)
+        self.assertIn("batch defaults upstream kafkaChannelBufferSize=7; downstream batchSize=64", completed.stdout)
+
+    def test_failed_or_invalid_kafka_calibration_starts_neither_udp_nor_cases(self):
+        script = self.runner / "calibrate-test-kafka.sh"
+        for command in (
+            "exit 7",
+            'mkdir -p "$1"; echo malformed > "$1/upstream.properties"; echo batchSize=32 > "$1/downstream.properties"',
+            'mkdir -p "$1"; echo kafkaChannelBufferSize=128 > "$1/upstream.properties"; echo batchSize=513 > "$1/downstream.properties"',
+        ):
+            with self.subTest(command=command):
+                script.write_text(command + "\n")
+                completed = self.run_batch("--log-dir", "logs", "1")
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertFalse((self.runner / "calls").exists())
+                self.assertFalse((self.runner / "pacing-calls").exists())
+                self.assertIn("Kafka calibration: FAILED", (self.root / "logs/overview.log").read_text())
+
+    def test_deliberate_fixed_poll_fixtures_override_batch_defaults(self):
+        fixed_polls = {30: 1, 31: 64, 32: 2, 33: 2, 34: 1, 49: 1}
+        for number in fixed_polls:
+            shutil.copy2(HERE / f"testcases/{number:02}.env", self.runner / f"testcases/{number:02}.env")
+        completed = self.run_batch("1," + ",".join(str(number) for number in fixed_polls))
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "kafka-calls").read_text().splitlines(), [
+            "preflight", "1=128,32",
+            *[f"{number}={poll},32" for number, poll in fixed_polls.items()],
+        ])
+
     def stub_container_cleanup(self):
         (self.root / "docker").write_text(
             '#!/usr/bin/env bash\n'
@@ -497,6 +565,7 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, expected_code,
                                  completed.stdout + completed.stderr)
                 self.assertFalse((self.runner / "docker-calls").exists())
+                self.assertFalse((self.runner / "kafka-calls").exists())
 
     def test_failed_or_invalid_preflight_starts_no_cases(self):
         script = self.runner / "calibrate-test-udp.sh"

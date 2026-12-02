@@ -13,6 +13,7 @@ services:
     environment:
       AIRGAP_TEST_UDP_PACING: ${AIRGAP_TEST_UDP_PACING:-}
       AIRGAP_CONFIG: ${TC_WORK}/upstream.properties
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
     command: ["upstream"]
     restart: "no"
 

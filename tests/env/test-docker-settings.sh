@@ -57,5 +57,6 @@ docker() { printf '%s\n' "$*"; }
 output="$(airgap_docker_run --rm "$BUSYBOX_IMAGE" true)"
 [[ "$output" == *"com.docker.compose.project=$PROJECT"* ]]
 [[ "$output" == *"com.docker.compose.service=test-helper"* ]]
+[[ "$output" == *"-e AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE -e AIRGAP_DOWNSTREAM_BATCH_SIZE"* ]]
 CHECK
 echo "PASS: role-specific overrides and helper container project labels"

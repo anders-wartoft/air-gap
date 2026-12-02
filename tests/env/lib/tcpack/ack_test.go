@@ -68,6 +68,13 @@ func start(t *testing.T, role, config string) *process {
 			}
 		}
 	})
+	setting, property := "AIRGAP_DOWNSTREAM_BATCH_SIZE", "batchSize"
+	if role == "upstream" {
+		setting, property = "AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE", "kafkaChannelBufferSize"
+	}
+	if value := os.Getenv(setting); value != "" {
+		p.waitLog(t, property+": "+value+"\n")
+	}
 	return p
 }
 

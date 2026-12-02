@@ -154,6 +154,18 @@ namespace. A narrower wildcard such as `raw-1337-*` selects one source without
 changing the namespace. Without a wildcard, explicit topic-list behavior is
 unchanged and `RAW_TOPICS` still defaults to `transfer`.
 
+Kafka Streams reevaluates the pattern when consumer metadata is refreshed,
+not on every record fetch. Matching new topics trigger subscription updates
+and rebalancing without restarting dedup. Kafka's default
+`metadata.max.age.ms` is five minutes; set
+`KAFKA_CONSUMER_METADATA_MAX_AGE_MS=10000` for a ten-second metadata refresh
+interval when quicker discovery is needed. Discovery and rebalancing can
+take longer than one interval.
+Upstream's `topicPattern` also discovers matching source topics automatically,
+with a ten-second metadata refresh. SIGHUP is not required for discovery and
+does not reload topic selection: it reopens logs and reloads configured TLS
+credentials. Keep new topic names within the already configured pattern.
+
 Clean, gap and application-internal topics are excluded from discovery.
 Reserve this namespace exclusively for source-tagged records.
 Three-part IDs in it, or IDs inconsistent with the raw topic, fail explicitly.
@@ -223,11 +235,31 @@ also be independently selected as unrenamed source topics.
    retained identities or outstanding recovery requests depend on them.
 
 The default clean topic remains a single topic, so Logstash can keep consuming
-it explicitly. If a deployment separately provisions multiple clean topics,
+it explicitly:
+
+```ruby
+input {
+  kafka {
+    bootstrap_servers => "kafka.example:9092"
+    topics => ["export"]
+    group_id => "airgap-logstash"
+    auto_offset_reset => "earliest"
+    isolation_level => "read_committed"
+  }
+}
+```
+
+Keep the group ID stable. `auto_offset_reset` applies only when there is no
+valid committed group offset; `earliest` includes retained history, whereas
+`latest` can skip records produced before subscription.
+If a deployment separately provisions multiple clean topics,
 Logstash Kafka input supports `topics_pattern`, for example `clean-.*`.
+Use `topics_pattern => "^clean-.*$"` instead of `topics` in the input above.
 Use an exclusive clean namespace, appropriate `auto_offset_reset`, and
 `isolation_level => "read_committed"` for transactional dedup output. This
-feature does not automatically create one clean topic per source.
+release deliberately retains the common clean topic; it does not create one
+clean topic per source. Logstash needs `Read`/`Describe` on the selected clean
+topic(s) and `Read` on its consumer group, not access to raw or internal topics.
 
 ## Kafka permissions
 
@@ -259,11 +291,20 @@ partition expansion, provisioning failure cooldown and races, discovery of
 retained records, two independent identities with identical source offsets,
 real upstream Kafka-to-UDP-to-downstream-Kafka forwarding, source-scoped resend,
 empty dedup startup, grown-partition cold restore and active-owner failover.
+The end-to-end discovery test starts two redundant real upstream processes
+with the same source ID and independent consumer groups. After creating a new
+source topic and sending SIGHUP, both copies must reach an automatically
+created raw topic. The existing deduplicator must commit both copies but
+produce each identity and its original payload exactly once to the same clean
+topic used before discovery.
 
 Run the full Linux suite and deployment-scale soak/capacity tests before
 production enablement. In particular, cold failover has been tested; warm
 standby recovery and site ACL/outage scenarios still require deployment testing.
-TC-55 runs the source identity/discovery/provisioning/resend Docker cases;
-TC-46 includes dedup discovery, growth and failover.
-Periodic authenticated source/partition announcements and binary frame
-optimization remain optional future work, not dependencies of discovery.
+TC-55 runs the source identity/discovery/provisioning/resend Docker cases and
+the end-to-end common-clean-topic test; TC-46 also includes that test alongside
+dedup discovery, growth and failover. The end-to-end test uses Docker Kafka
+with native Go processes and a child dedup JVM.
+Source/partition announcements are not planned for this release. Observed
+partition IDs already provide the safe provisioning fallback; unused source
+partitions are only provisioned when data reaches them.

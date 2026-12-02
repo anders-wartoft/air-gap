@@ -47,5 +47,6 @@ airgap_init_test() {
 
 airgap_docker_run() {
     docker run --label "com.docker.compose.project=${COMPOSE_PROJECT_NAME:?Initialize the testcase project first}" \
-        --label "com.docker.compose.service=test-helper" "$@"
+        --label "com.docker.compose.service=test-helper" \
+        -e AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE -e AIRGAP_DOWNSTREAM_BATCH_SIZE "$@"
 }

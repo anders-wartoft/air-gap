@@ -71,6 +71,7 @@ services:
       - ${TC31_WORK:?TC31_WORK is required}:/airgap/work:z
     environment:
       AIRGAP_CONFIG: /airgap/config/upstream-airgap-31-docker.properties
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
     # Hold the application until the backlog, pressure and sampler are ready.
     entrypoint:
       - bash

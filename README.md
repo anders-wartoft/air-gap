@@ -1331,6 +1331,76 @@ Command-line overrides take precedence over environment variables, which take
 precedence over the properties file. The older `AIRGAP_UPSTREAM_UDPPACING...`
 names remain supported when the corresponding underscore-separated name is unset.
 
+### Calibrating Kafka buffering in Docker
+
+Before tuning UDP pacing, compare upstream Kafka poll limits and downstream
+producer buffering with a separate, isolated Kafka-to-TCP-to-Kafka workload:
+
+```sh
+bash tests/env/calibrate-test-kafka.sh /tmp/airgap-kafka-calibration
+```
+
+Use a fresh results directory. This requires Go, Docker, OpenSSL and Python 3.
+It builds private Linux binaries, uses separate source/target brokers with ten
+partitions, and verifies every delivered sequence and payload using TC-52.
+No existing test containers are removed, and no production defaults are changed.
+Do not run competing benchmarks or the global batch runner at the same time.
+
+Defaults compare `kafkaChannelBufferSize=4,32,128,512` upstream and
+`batchSize=32,128,512` downstream, with two repetitions, three warmup seconds
+and ten measured seconds per combination. The first is a record-count limit
+per consumer poll, not Kafka fetch-response bytes. The second bounds the
+downstream dispatcher and producer record buffers, not a guaranteed on-wire
+Kafka batch size. TCP avoids UDP loss/pacing masking these comparisons;
+application TCP ACKs remain disabled in this workload.
+
+Every trial must deliver all source-acknowledged records, preserve payloads,
+and keep both applications healthy. Any failed trial aborts without a
+recommendation. Selection compares median delivered EPS and prefers smaller
+upstream, then downstream settings within 5% of the fastest combination to
+avoid spending extra memory for small differences.
+`batch-comparison.csv` also reports each combination's worst trial p99 latency.
+Full properties, workload summaries, build metadata, statistics and service
+logs remain under each trial directory.
+
+Apply the generated `upstream.properties` and `downstream.properties` to their
+respective production application configurations manually. Recheck latency and memory
+under representative load, then calibrate UDP pacing against the selected
+downstream settings. This is the best tested combination on that Docker host
+for this workload, not a universal optimum or a production-capacity guarantee.
+
+Override `KAFKA_CALIBRATION_UPSTREAM`, `KAFKA_CALIBRATION_DOWNSTREAM`,
+`KAFKA_CALIBRATION_REPEATS`, `KAFKA_CALIBRATION_DURATION` and
+`KAFKA_CALIBRATION_WARMUP` for longer or narrower comparisons. Candidate lists
+must be increasing, contain at most six values, and stay within 1..65536
+upstream and 1..512 downstream. Repetitions are 1..5, duration 1..99 seconds,
+warmup 0..9 seconds. An optional second argument supplies existing Linux
+upstream/downstream binaries, as with the UDP calibration script.
+
+`run-testcases.sh` performs this calibration once at batch startup, before
+UDP pacing calibration or any runnable testcase. The terminal and live
+`overview.log` report when Kafka calibration starts, its selected parameters,
+and the effective batch defaults. Trial progress is streamed to the terminal;
+`kafka-calibration/preflight.log` and a fresh `kafka-calibration/run.*/results/`
+directory retain the evidence. Reusing the batch log directory does not reuse
+old recommendations. Allow several minutes for the default sweep.
+
+The selected values reach all Kafka-backed test application paths, including
+Compose services, Docker helper subprocesses and native source-discovery
+endpoints, through `AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE` and
+`AIRGAP_DOWNSTREAM_BATCH_SIZE`. UDP calibration therefore measures the selected
+Kafka buffering too. Deliberate testcase environment/CLI overrides still win,
+including explicit `TC52_KAFKA_POLL_SIZE`, `TC52_BATCH_SIZE` and
+`TC53_BATCH_SIZE` comparisons. Existing explicit role environment overrides
+are preserved and reported as the effective batch defaults.
+TC-30/31/32/33/34/49 explicitly retain their fixture-defined upstream poll
+limits in their manifests: those limits are part of the memory/OOM,
+lost-event, retention or slow/delayed-subscription assertions. Their downstream
+settings still inherit calibration.
+Failed or malformed Kafka recommendations abort setup before any testcase
+starts. Help, invalid selections and skip-only batches do not calibrate.
+Running an individual testcase directly does not trigger batch calibration.
+
 ### UDP Broadcast
 
 #### Sending on a Specific Interface
@@ -1355,7 +1425,8 @@ See <https://fabianlee.org/2022/10/29/golang-running-a-go-binary-as-a-systemd-se
 
 ## Compile
 
-There is a Makefile that will get the latest tag from git and save in version.go, then build upstream and downstream.
+The Makefile reads the development version from `java-streams/pom.xml` and
+saves it in `src/version/version.go` before building the Go binaries.
 
 ## Build System
 
@@ -1363,13 +1434,9 @@ The project uses a modular Makefile-based build system that supports building Go
 
 ### Prerequisites
 
-Before building, ensure you have fetched all git tags (required for version detection):
-
-```bash
-git fetch --tags
-```
-
-The build system uses git tags to determine the version for all artifacts (Go binaries, Java JAR, and system packages).
+The Maven project version is the default for all artifacts (Go binaries, Java
+JARs and system packages). Override it explicitly for a release build, for
+example `make all GIT_VERSION=0.2.3`.
 
 ### Quick Build Commands
 

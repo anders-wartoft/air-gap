@@ -28,6 +28,7 @@ services:
     mem_limit: 512m
     environment:
       AIRGAP_DOWNSTREAM_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
+      AIRGAP_DOWNSTREAM_BATCH_SIZE: ${TC53_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}}
     entrypoint: ["/airgap/bin/downstream", "/airgap/work/downstream.properties"]
     volumes:
       - ${TC53_WORK}/bin:/airgap/bin:ro,z

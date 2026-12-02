@@ -9,6 +9,8 @@
 #   --log-dir DIR  retain per-case logs and live overview.log in DIR
 # UDP pacing is calibrated once per batch and used as a fallback for UDP
 # upstreams. Explicit settings and manifests with TC_UDP_CALIBRATION=0 win.
+# Kafka poll/buffer parameters are calibrated first, once per batch, and
+# inherited by all application paths. Deliberate testcase env/CLI overrides win.
 # Before calibration or testcase execution, all airgap-tc* containers are
 # stopped and removed, including retained stacks from other runs.
 # Volumes and images are preserved. Do not run batches concurrently.
@@ -74,6 +76,7 @@ CALLER_DIR="$PWD"
 cd "$HERE"
 source "$HERE/lib/docker-test.sh"
 source "$HERE/lib/udp-calibration.sh"
+source "$HERE/lib/kafka-calibration.sh"
 
 usage() { sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; p; }' "$0"; exit "${1:-1}"; }
 
@@ -486,7 +489,30 @@ for id in "${IDS[@]}"; do
     break
 done
 
-unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS
+unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS AIRGAP_TEST_KAFKA_POLL_SIZE AIRGAP_TEST_KAFKA_BATCH_SIZE
+for id in "${IDS[@]}"; do
+    tc_has_auto_exit "$id" || continue
+    calibration_dir="$CASE_LOGDIR/kafka-calibration"
+    mkdir -p "$calibration_dir"
+    calibration_run="$(mktemp -d "$calibration_dir/run.XXXXXX")"
+    message="Kafka calibration: running once before the batch"
+    echo "$message"
+    overview "  $message"
+    if ! bash "$HERE/calibrate-test-kafka.sh" "$calibration_run/results" 2>&1 | tee "$calibration_dir/preflight.log" ||
+        ! airgap_load_kafka_calibration "$calibration_run/results"; then
+        echo "run-testcases: Kafka calibration failed; no testcases started" >&2
+        overview "  Kafka calibration: FAILED; see kafka-calibration/preflight.log"
+        exit 2
+    fi
+    message="Kafka calibration: selected upstream kafkaChannelBufferSize=$AIRGAP_TEST_KAFKA_POLL_SIZE; downstream batchSize=$AIRGAP_TEST_KAFKA_BATCH_SIZE"
+    echo "$message"
+    overview "  $message"
+    message="Kafka calibration: batch defaults upstream kafkaChannelBufferSize=$AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE; downstream batchSize=$AIRGAP_DOWNSTREAM_BATCH_SIZE (explicit testcase env/CLI overrides win)"
+    echo "$message"
+    overview "  $message"
+    overview "  Kafka calibration results: $calibration_run/results"
+    break
+done
 for id in "${IDS[@]}"; do
     if tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; then
         calibration_dir="$CASE_LOGDIR/udp-calibration"
