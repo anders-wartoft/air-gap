@@ -3,12 +3,133 @@ package kafka
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"sitia.nu/airgap/src/internal/productiontest"
+	"sitia.nu/airgap/src/logging"
 )
+
+type saturatedTestProducer struct {
+	blocking, nonblocking, unbounded atomic.Int64
+}
+
+func (*saturatedTestProducer) Ping(context.Context) error { return nil }
+func (p *saturatedTestProducer) Produce(ctx context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	p.blocking.Add(1)
+	if _, bounded := ctx.Deadline(); !bounded {
+		p.unbounded.Add(1)
+	}
+	promise(record, kgo.ErrMaxBuffered)
+}
+func (p *saturatedTestProducer) TryProduce(_ context.Context, record *kgo.Record, promise func(*kgo.Record, error)) {
+	p.nonblocking.Add(1)
+	promise(record, kgo.ErrMaxBuffered)
+}
+func (*saturatedTestProducer) Flush(context.Context) error { return nil }
+func (*saturatedTestProducer) Close()                      {}
+
+func TestKafkaDispatcherBoundsProducerCapacityWait(t *testing.T) {
+	p := &saturatedTestProducer{}
+	SetProducer(p, 32)
+	t.Cleanup(CloseProducer)
+	done := make(chan struct{})
+	go func() {
+		for i := range 10000 {
+			WriteToKafka(fmt.Sprint(i), "topic", 0, []byte("payload"))
+		}
+		FlushCache()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("saturated Kafka blocked the dispatcher")
+	}
+	if p.blocking.Load() == 0 || p.nonblocking.Load() != 0 || p.unbounded.Load() != 0 {
+		t.Fatalf("producer calls: blocking=%d nonblocking=%d unbounded=%d",
+			p.blocking.Load(), p.nonblocking.Load(), p.unbounded.Load())
+	}
+}
+
+func TestKafkaDeliveryFailureDropsQueueAndGroupsHighCardinalityErrors(t *testing.T) {
+	CloseProducer()
+	droppedBefore := deliveryDrops.Load()
+	cache.mu.Lock()
+	cache.entries = []MessageCacheEntry{{key: "queued-1"}, {key: "queued-2"}, {key: "queued-3"}}
+	cache.mu.Unlock()
+	t.Cleanup(func() {
+		cache.mu.Lock()
+		cache.entries = nil
+		cache.mu.Unlock()
+	})
+	output := productiontest.Capture(t, "ERROR", func() {
+		for i := range 10000 {
+			reportKafkaDelivery(&kgo.Record{
+				Topic: fmt.Sprint("topic-", i), Key: []byte(fmt.Sprint(i)),
+				Partition: int32(i), Value: []byte(strings.Repeat("x", i%100)),
+			}, errors.New(fmt.Sprint("Kafka unavailable at broker ", i)))
+		}
+		logging.Logger.FlushRepeated()
+	})
+	cache.mu.RLock()
+	pending := len(cache.entries)
+	cache.mu.RUnlock()
+	if pending != 0 {
+		t.Fatalf("Kafka failure retained %d queued events", pending)
+	}
+	if dropped := deliveryDrops.Load() - droppedBefore; dropped != 10003 {
+		t.Fatalf("counted %d dropped events, want 10000 failures and 3 queued events", dropped)
+	}
+	if lines := strings.Count(strings.TrimSpace(output), "\n") + 1; lines != 2 {
+		t.Fatalf("10000 delivery failures produced %d log lines, want original and summary", lines)
+	}
+	if !strings.Contains(output, "[ERROR]") || !strings.Contains(output, "Message repeated 9999 times") {
+		t.Fatalf("missing ERROR summary: %s", output)
+	}
+}
+
+func TestKafkaMissingTopicDoesNotDiscardQueuedTraffic(t *testing.T) {
+	CloseProducer()
+	droppedBefore, failuresBefore := deliveryDrops.Load(), deliveryFailures.Load()
+	cache.mu.Lock()
+	cache.entries = []MessageCacheEntry{
+		{key: "transfer_0_1", topic: "transfer"},
+		{key: "transfer_0_2", topic: "transfer"},
+	}
+	cache.mu.Unlock()
+	t.Cleanup(func() {
+		cache.mu.Lock()
+		cache.entries = nil
+		cache.mu.Unlock()
+	})
+	output := productiontest.Capture(t, "ERROR", func() {
+		reportKafkaDelivery(&kgo.Record{Topic: "airgap-internal", Key: []byte("startup")},
+			fmt.Errorf("no partitions available after attempting to refresh metadata 4 times, last err: %w",
+				kerr.UnknownTopicOrPartition))
+		logging.Logger.FlushRepeated()
+	})
+	cache.mu.RLock()
+	pending := len(cache.entries)
+	cache.mu.RUnlock()
+	if pending != 2 || deliveryFailures.Load() != failuresBefore {
+		t.Fatalf("topic-local failure discarded queued traffic: pending=%d failure generation=%d, want %d",
+			pending, deliveryFailures.Load(), failuresBefore)
+	}
+	if dropped := deliveryDrops.Load() - droppedBefore; dropped != 1 {
+		t.Fatalf("missing topic counted %d dropped events, want only the failed event", dropped)
+	}
+	if !strings.Contains(output, "[ERROR]") || !strings.Contains(output, "airgap-internal") {
+		t.Fatalf("missing explicit topic failure diagnostic: %s", output)
+	}
+}
 
 type dispatchTestProducer struct {
 	records chan *kgo.Record

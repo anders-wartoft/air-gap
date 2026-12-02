@@ -89,12 +89,13 @@ func newKafkaProducerWithRetry(ctx context.Context, brokers string, interval tim
 			return nil, err
 		}
 		UpdateKafkaStatus(fmt.Sprintf("Kafka producer unavailable: %v", err))
-		Logger.Warnf(logging.Event(logging.EventKafkaConnect,
+		Logger.ErrorT(logging.Event(logging.EventKafkaConnect,
 			logging.Failure(),
 			logging.Str("server.address", brokers),
+		), "Kafka producer unavailable: {error.message}. Retrying in {airgap.retry.delay_ms} ms",
 			logging.Int("airgap.retry.count", attempt),
 			logging.Int("airgap.retry.delay_ms", interval.Milliseconds()),
-		).Merge(logging.Err(err)), "Kafka producer unavailable: %v. Retrying in %s...", err, interval)
+			logging.ErrorType(err), logging.ErrMessage(err))
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():

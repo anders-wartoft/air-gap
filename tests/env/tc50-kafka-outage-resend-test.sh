@@ -132,17 +132,13 @@ produce 5
 deadline=$((SECONDS + 120))
 while (( SECONDS < deadline )); do
     compose logs --no-color --no-log-prefix downstream >"$WORK/downstream-current.log"
-    failures=0
-    for offset in 4 5 6 7 8; do
-        if grep -Fq "Failed to send message: topic=transfer partition=0 key=transfer_0_$offset " "$WORK/downstream-current.log"; then
-            failures=$((failures + 1))
-        fi
-    done
-    (( failures == 5 )) && break
+    if grep -Fq "Kafka unavailable; dropped events=5;" "$WORK/downstream-current.log"; then
+        break
+    fi
     sleep 2
 done
-if (( failures != 5 )); then
-    echo "TC-50: observed failures for $failures of the five outage records" >&2
+if ! grep -Fq "Kafka unavailable; dropped events=5;" "$WORK/downstream-current.log"; then
+    echo "TC-50: downstream did not report dropping all five outage records" >&2
     exit 1
 fi
 

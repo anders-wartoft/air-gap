@@ -819,11 +819,25 @@ func (t *TCPAdapter) isClosed() bool {
 // ────────────────────────────── Kafka Adapter ───────────────────────────────
 //
 
-type KafkaAdapter struct{}
+type KafkaAdapter struct {
+	provisioner *sourceTopicProvisioner
+}
 
 func NewKafkaAdapter() *KafkaAdapter { return &KafkaAdapter{} }
 
 func (a *KafkaAdapter) Write(key string, topic string, partition int32, message []byte) error {
+	if config.sourceIDEnabled && len(strings.Split(key, "_")) == 4 {
+		expected, expectedPartition, err := sourceRoute(strings.Split(key, "_"), config.rawTopicPrefix)
+		if err != nil || topic != expected || partition != expectedPartition {
+			return fmt.Errorf("source routing mismatch for %q", key)
+		}
+		if a.provisioner == nil {
+			return fmt.Errorf("source topic provisioner is not initialized")
+		}
+		if err := a.provisioner.ensure(topic, partition); err != nil {
+			return err
+		}
+	}
 	return kafka.WriteToKafka(key, topic, partition, message)
 }
 

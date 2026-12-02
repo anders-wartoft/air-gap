@@ -129,8 +129,7 @@ public class JmxSupport {
                 attrList.add(new MBeanAttributeInfo("NoGapDetectors", "java.lang.String", "No GapDetectors registered yet", true, false, false));
             } else {
                 for (String name : gapDetectors.keySet()) {
-                    String[] parts = name.split("_");
-                    String detectorPartition = parts[1];
+                    String detectorPartition = name.substring(name.lastIndexOf('_') + 1);
                     long partition = Long.parseLong(detectorPartition);
                     if (processor.getPartition() != partition) {
                         continue;
@@ -145,7 +144,7 @@ public class JmxSupport {
             // Dynamically create one operation per partition for getAllGaps and purge
             java.util.List<MBeanOperationInfo> opList = new java.util.ArrayList<>();
             for (String name : gapDetectors.keySet()) {
-                String detectorPartition = name.split("_")[1];
+                String detectorPartition = name.substring(name.lastIndexOf('_') + 1);
                 long partition = Long.parseLong(detectorPartition);
                 if (processor.getPartition() != partition) {
                     continue;

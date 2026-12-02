@@ -89,9 +89,9 @@ compose build downstream
 compose up -d --no-deps downstream
 cid="$(compose ps -q downstream)"
 started="$(docker inspect -f '{{.State.StartedAt}}' "$cid")"
-wait_for_log "[WARN] Kafka producer unavailable:" 2
+wait_for_log "[ERROR] Kafka producer unavailable:" 2
 assert_no_fatal
-report_check "Kafka absent" "multiple WARN retries without FATAL" "observed" 0
+report_check "Kafka absent" "multiple ERROR retries without FATAL" "observed" 0
 
 compose up -d kafka
 compose run --rm topic-init
@@ -117,7 +117,7 @@ bootstrapServers=127.0.0.1:1
 kafkaRetryInterval=60000
 EOF
 compose up -d --no-deps --force-recreate downstream
-wait_for_log "Retrying in 1m0s"
+wait_for_log "Retrying in 60000 ms"
 cid="$(compose ps -q downstream)"
 compose stop -t 10 downstream
 if [[ "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" != 0 ]]; then

@@ -110,6 +110,9 @@ func ReadUpstreamWithFranz(ctx context.Context, name string, offsetSeconds int, 
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.AutoCommitMarks(), kgo.AutoCommitInterval(time.Second),
 		kgo.BlockRebalanceOnPoll(),
 	}...)
+	if settings.TopicPattern {
+		opts = append(opts, kgo.ConsumeRegex(), kgo.MetadataMaxAge(10*time.Second))
+	}
 	if settings.FetchDefaultBytes > 0 {
 		opts = append(opts, kgo.FetchMaxBytes(settings.FetchDefaultBytes))
 	}
@@ -258,6 +261,9 @@ func deliverFranzBatch(ctx context.Context, delay time.Duration, records []*kgo.
 		}
 	}()
 	for _, record := range records {
+		if strings.Contains(record.Topic, "_") {
+			return fmt.Errorf("Kafka topic %q contains an unsupported underscore; migrate the topic before forwarding", record.Topic)
+		}
 		if !waitForFranzDelivery(ctx, record.Timestamp.Add(delay)) {
 			return ctx.Err()
 		}

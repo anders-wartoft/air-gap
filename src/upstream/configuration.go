@@ -20,6 +20,11 @@ import (
 )
 
 type TransferConfiguration struct {
+	sourceIDEnabled                     bool
+	sourceID                            string
+	sourceIDFile                        string
+	sourceIDConfirmed                   string
+	topicPattern                        string
 	id                                  string                   // unique id for this upstream
 	nic                                 string                   // network interface card
 	targetIP                            string                   // target IP address
@@ -103,6 +108,7 @@ type TransferConfiguration struct {
 
 func DefaultConfiguration() TransferConfiguration {
 	config := TransferConfiguration{}
+	config.sourceIDFile = "source-id"
 	config.source = "random"
 	config.logLevel = "INFO"
 	config.encryption = false
@@ -259,6 +265,12 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := result.setSourceSetting(key, value); handled {
+			if err != nil {
+				return result, err
+			}
+			continue
+		}
 		if dest := pacingSettings[key]; dest != nil {
 			result.explicitUDPPacing = true
 			if err := setUDPPacingSetting(key, value, dest); err != nil {
@@ -660,6 +672,17 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.source", "environment"),
 	), "Checking configuration from environment variables...")
 	prefix := "AIRGAP_UPSTREAM_"
+	for setting, suffix := range map[string]string{
+		"sourceIdEnabled": "SOURCE_ID_ENABLED", "sourceId": "SOURCE_ID",
+		"sourceIdFile": "SOURCE_ID_FILE", "sourceIdConfirmed": "SOURCE_ID_CONFIRMED",
+		"topicPattern": "TOPIC_PATTERN",
+	} {
+		if value, ok := os.LookupEnv(prefix + suffix); ok {
+			if _, err := config.setSourceSetting(setting, value); err != nil {
+				Logger.Fatal(configInvalid(setting, value), err)
+			}
+		}
+	}
 	pacingSettings := config.udpPacingSettings()
 	for key, suffix := range map[string]string{
 		"udpPacingDatagramsPerSecond": "UDP_PACING_DATAGRAMS_PER_SECOND",
@@ -1025,6 +1048,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 		}
 		key := kv[0]
 		value := kv[1]
+		if handled, err := config.setSourceSetting(key, value); handled {
+			if err != nil {
+				Logger.Fatal(configInvalid(key, value), err)
+			}
+			continue
+		}
 		if dest := pacingSettings[key]; dest != nil {
 			config.explicitUDPPacing = true
 			if err := setUDPPacingSetting(key, value, dest); err != nil {
@@ -1329,8 +1358,16 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 		if result.bootstrapServers == "" {
 			Logger.Fatal(configInvalid("bootstrapServers", nil), "Missing required configuration: bootstrapServers")
 		}
-		if result.topic == "" {
+		if err := result.validateTopicSelection(); err != nil {
+			Logger.Fatal(configInvalid("topicPattern", result.topicPattern), err)
+		}
+		if result.topic == "" && result.topicPattern == "" {
 			Logger.Fatal(configInvalid("topic", nil), "Missing required configuration: topic")
+		}
+		for _, topic := range strings.Split(result.topic, ",") {
+			if strings.Contains(topic, "_") {
+				Logger.Fatalf(configInvalid("topic", topic), "Kafka topic name %q contains an underscore; underscores are not supported", strings.TrimSpace(topic))
+			}
 		}
 		if result.groupID == "" {
 			Logger.Fatal(configInvalid("groupID", nil), "Missing required configuration: groupID")
@@ -1586,6 +1623,11 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 }
 
 func logConfiguration(config TransferConfiguration) {
+	Logger.Infof(configApplied("sourceIdEnabled", config.sourceIDEnabled), "sourceIdEnabled: %t", config.sourceIDEnabled)
+	if config.sourceIDEnabled {
+		Logger.Infof(configApplied("sourceId", config.sourceID), "sourceId: %s", config.sourceID)
+		Logger.Infof(configApplied("topicPattern", config.topicPattern), "topicPattern: %s", config.topicPattern)
+	}
 	Logger.Info(logging.Event(logging.EventConfigLoad), "Configuration:")
 	Logger.Infof(configApplied("id", config.id), "  id: %s", config.id)
 	Logger.Infof(configApplied("nic", config.nic), "  nic: %s", config.nic)

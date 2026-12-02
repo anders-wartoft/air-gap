@@ -16,6 +16,9 @@ import (
 )
 
 type TransferConfiguration struct {
+	sourceIDEnabled              bool
+	sourceID                     string
+	sourceTopicTranslations      map[string]string
 	id                           string                   // unique id for this resend
 	nic                          string                   // network interface card
 	targetIP                     string                   // target IP address
@@ -183,6 +186,12 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := result.setSourceSetting(key, value); handled {
+			if err != nil {
+				return result, err
+			}
+			continue
+		}
 		switch key {
 		case "id":
 			result.id = value
@@ -358,6 +367,16 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 
 func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	prefix := "AIRGAP_RESEND_"
+	for setting, suffix := range map[string]string{
+		"sourceId": "SOURCE_ID", "sourceIdEnabled": "SOURCE_ID_ENABLED",
+		"topicTranslations": "TOPIC_TRANSLATIONS",
+	} {
+		if value, ok := os.LookupEnv(prefix + suffix); ok {
+			if _, err := config.setSourceSetting(setting, value); err != nil {
+				Logger.Fatal(configInvalid(setting, value), err)
+			}
+		}
+	}
 
 	Logger.Info(logging.Event(logging.EventConfigOverride,
 		logging.Str("airgap.config.source", "environment"),
@@ -583,6 +602,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			}
 			key := kv[0]
 			value := kv[1]
+			if handled, err := config.setSourceSetting(key, value); handled {
+				if err != nil {
+					Logger.Fatal(configInvalid(key, value), err)
+				}
+				continue
+			}
 			found := true
 			switch key {
 			case "id":
@@ -950,6 +975,10 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 }
 
 func logConfiguration(config TransferConfiguration) {
+	Logger.Infof(configApplied("sourceIdEnabled", strconv.FormatBool(config.sourceIDEnabled)), "sourceIdEnabled: %t", config.sourceIDEnabled)
+	if config.sourceIDEnabled {
+		Logger.Infof(configApplied("sourceId", config.sourceID), "sourceId: %s", config.sourceID)
+	}
 	Logger.Info(logging.Event(logging.EventConfigApplied),
 		"Configuration:")
 	Logger.Infof(configApplied("id", config.id),

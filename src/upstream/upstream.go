@@ -137,6 +137,9 @@ func transformMessageID(id string) string {
 	}
 	parts[1] = strconv.Itoa(partition)
 
+	if config.sourceIDEnabled {
+		parts = append([]string{config.sourceID}, parts...)
+	}
 	return strings.Join(parts, "_")
 }
 
@@ -880,6 +883,9 @@ func Main(build string) {
 		}
 	}
 	conf = checkConfiguration(conf)
+	if err := conf.resolveSourceIdentity(); err != nil {
+		Logger.Fatal(configInvalid("sourceId", conf.sourceID), err)
+	}
 	config = conf
 
 	// Setup logging to file

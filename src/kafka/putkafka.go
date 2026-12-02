@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/logging"
 )
@@ -47,6 +48,8 @@ var (
 	cacheSpace          = sync.NewCond(&cache.mu)
 	memoryPressure      atomic.Bool
 	memoryPressureDrops atomic.Uint64
+	deliveryFailures    atomic.Uint64
+	deliveryDrops       atomic.Uint64
 )
 
 func SetProducer(p Producer, cfgBatchSize int, updateStatus ...func(string)) {
@@ -64,6 +67,8 @@ func SetProducer(p Producer, cfgBatchSize int, updateStatus ...func(string)) {
 	}
 	batchSize = cfgBatchSize
 	cache.entries = nil
+	deliveryFailures.Store(0)
+	deliveryDrops.Store(0)
 	cache.mu.Unlock()
 	startBackgroundThread()
 }
@@ -150,11 +155,7 @@ func WriteToKafka(key, topic string, partition int32, val []byte) error {
 	}
 	if !cache.running {
 		cache.mu.Unlock()
-		Logger.Errorf(logging.Event(logging.EventKafkaProduce,
-			logging.Failure(),
-			logging.Str("airgap.message.id", key),
-			logging.Str("messaging.destination.name", topic),
-		), "Kafka dispatcher is stopped; message %s was not queued", key)
+		dropKafkaMessages(&kgo.Record{Topic: topic, Key: []byte(key), Partition: partition}, ErrDispatcherUnavailable, 1)
 		return ErrDispatcherUnavailable
 	}
 	enqueueLocked(key, topic, partition, val)
@@ -210,7 +211,12 @@ func sendBatch() {
 	cacheSpace.Broadcast()
 	cache.mu.Unlock()
 
-	for _, message := range toSend {
+	failures := deliveryFailures.Load()
+	for i, message := range toSend {
+		if deliveryFailures.Load() != failures {
+			dropKafkaMessages(nil, ErrDispatcherUnavailable, len(toSend)-i)
+			break
+		}
 		if p != nil {
 			record := &kgo.Record{
 				Topic:     message.topic,
@@ -218,7 +224,11 @@ func sendBatch() {
 				Value:     message.val,
 				Partition: message.partition,
 			}
-			p.Produce(context.Background(), record, reportKafkaDelivery)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			p.Produce(ctx, record, func(record *kgo.Record, err error) {
+				cancel()
+				reportKafkaDelivery(record, err)
+			})
 		}
 	}
 	cache.mu.Lock()
@@ -228,32 +238,55 @@ func sendBatch() {
 }
 
 func reportKafkaDelivery(record *kgo.Record, err error) {
-	if record == nil {
-		updateKafkaStatus("Kafka producer error: unknown producer error")
-		Logger.Errorf(logging.Event(logging.EventKafkaProduce, logging.Failure()),
-			"Failed to send message: unknown producer error")
-		return
-	}
-	attrs := logging.Event(logging.EventKafkaProduce,
-		logging.Str("messaging.destination.name", record.Topic),
-		logging.Decimal("messaging.destination.partition.id", int64(record.Partition)),
-		logging.Str("airgap.message.id", string(record.Key)),
-		logging.Int("airgap.message.size", int64(len(record.Value))),
-	)
-	if err != nil {
-		updateKafkaStatus("Kafka producer error: " + err.Error())
-		Logger.ErrorT(attrs.With(logging.Failure(), logging.ErrorType(err), logging.ErrMessage(err)),
-			"Failed to send message: topic={messaging.destination.name} partition={messaging.destination.partition.id} key={airgap.message.id} error={error.message}")
+	if err != nil || record == nil {
+		if err == nil {
+			err = errors.New("unknown producer error")
+		}
+		dropKafkaMessages(record, err, 1)
 		return
 	}
 	updateKafkaStatus("running")
 	if Logger.CanLog(logging.DEBUG) {
+		attrs := logging.Event(logging.EventKafkaProduce,
+			logging.Str("messaging.destination.name", record.Topic),
+			logging.Decimal("messaging.destination.partition.id", int64(record.Partition)),
+			logging.Str("airgap.message.id", string(record.Key)),
+			logging.Int("airgap.message.size", int64(len(record.Value))),
+		)
 		preview := string(record.Value)
 		if len(preview) > 120 {
 			preview = preview[:120] + "..."
 		}
 		Logger.Debugf(attrs, "Message sent: key=%s partition=%d %s", string(record.Key), record.Partition, preview)
 	}
+}
+
+func dropKafkaMessages(record *kgo.Record, err error, count int) {
+	missingTopic := record != nil && errors.Is(err, kerr.UnknownTopicOrPartition)
+	if !missingTopic {
+		deliveryFailures.Add(1)
+		cache.mu.Lock()
+		count += len(cache.entries)
+		cache.entries = nil
+		cacheSpace.Broadcast()
+		cache.mu.Unlock()
+	}
+	total := deliveryDrops.Add(uint64(count))
+	updateKafkaStatus("Kafka producer error: " + err.Error())
+	params := []logging.Attr{
+		logging.ErrMessage(err), logging.ErrorType(err),
+		logging.Int("airgap.dropped.events", int64(total)),
+	}
+	if record != nil {
+		params = append(params, logging.Str("messaging.destination.name", record.Topic),
+			logging.Decimal("messaging.destination.partition.id", int64(record.Partition)),
+			logging.Str("airgap.message.id", string(record.Key)))
+	}
+	template := "Kafka unavailable; dropped events={airgap.dropped.events}; latest error={error.message}"
+	if missingTopic {
+		template = "Kafka topic unavailable: topic={messaging.destination.name}; dropped events={airgap.dropped.events}; latest error={error.message}"
+	}
+	Logger.ErrorT(logging.Event(logging.EventKafkaProduce, logging.Failure()), template, params...)
 }
 
 func updateKafkaStatus(message string) {

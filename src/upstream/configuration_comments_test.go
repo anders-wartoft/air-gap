@@ -2,7 +2,9 @@ package upstream
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +22,38 @@ func TestConfigurationComments(t *testing.T) {
 	}
 	if config.id != "tcp#1" || config.eps != 10 {
 		t.Fatalf("unexpected configuration: id=%q, eps=%v", config.id, config.eps)
+	}
+}
+
+func TestKafkaTopicNamesRejectUnderscores(t *testing.T) {
+	if topic, ok := os.LookupEnv("AIRGAP_TEST_TOPIC_VALIDATION"); ok {
+		c := DefaultConfiguration()
+		c.id, c.nic, c.targetIP, c.targetPort = "test", "lo", "127.0.0.1", 1234
+		c.source, c.bootstrapServers, c.topic, c.groupID = "kafka", "127.0.0.1:9092", topic, "test"
+		checkConfiguration(c)
+		return
+	}
+
+	for _, tc := range []struct {
+		topic string
+		valid bool
+	}{
+		{"transfer", true},
+		{"transfer,another-topic", true},
+		{"bad_topic", false},
+		{"transfer,bad_topic", false},
+	} {
+		t.Run(tc.topic, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestKafkaTopicNamesRejectUnderscores$")
+			cmd.Env = append(os.Environ(), "AIRGAP_TEST_TOPIC_VALIDATION="+tc.topic)
+			output, err := cmd.CombinedOutput()
+			if tc.valid && err != nil {
+				t.Fatalf("valid topic rejected: %v\n%s", err, output)
+			}
+			if !tc.valid && (err == nil || !strings.Contains(string(output), "underscore")) {
+				t.Fatalf("invalid topic not rejected with an explicit error: %v\n%s", err, output)
+			}
+		})
 	}
 }
 

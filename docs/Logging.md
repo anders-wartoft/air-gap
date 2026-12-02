@@ -131,18 +131,30 @@ Logger.ErrorT(logging.Event(logging.EventKafkaProduce,
 - Formatted calls (`Errorf` and so on) keep exact-match grouping. Templates are
   opt-in per call site.
 
-During a 60-second Kafka outage at 20 events/s (TC-44), downstream writes 17
-lines for about 700 failed sends. An excerpt (keys and counts vary per run):
+Downstream producer outages intentionally group changing topics, keys and error
+causes together. Those values are parameters, not record identity, so a busy
+outage cannot create one log group per event. Broker-unavailability failures
+discard the dispatcher's queued events. An `UNKNOWN_TOPIC_OR_PARTITION`
+metadata failure drops only its failed record and reports the affected topic at
+ERROR level; it does not purge unrelated queued traffic. Healthy traffic retains
+backpressure when the bounded producer buffer fills, with a five-second admission/delivery deadline
+rather than an unlimited wait. Records also have a five-second delivery timeout
+subject to request and backoff timing. Detected interior gaps are recovered with
+create/resend; there is no special missing-tail recovery.
+
+Set `AIRGAP_LOG_REPEAT_INTERVAL=60000` for one-minute ERROR summaries (the
+existing default is ten seconds; `0` explicitly disables suppression).
+The drop count is cumulative since producer initialization and includes queued
+events discarded with failed sends; repeat count counts diagnostic calls, not
+necessarily individual events. For example:
 
 ```text
-[ERROR] Failed to send message: topic=transfer partition=0 key=tc44-random_0_2163 error=kafka: client has run out of available brokers to talk to
-[ERROR] Failed to send message: topic=transfer partition=0 key=tc44-random_0_2171 error=circuit breaker is open
-[ERROR] Message repeated 199 times: Failed to send message: topic=transfer partition=0 key=tc44-random_0_2370 error=circuit breaker is open
-[ERROR] Message repeated 7 times: Failed to send message: topic=transfer partition=0 key=tc44-random_0_2178 error=kafka: client has run out of available brokers to talk to
+[ERROR] Kafka unavailable; dropped events=32; latest error=...
+[ERROR] Message repeated 9999 times: Kafka unavailable; dropped events=120000; latest error=...
 ```
 
 Templated call sites: downstream Kafka send failures, upstream consumer errors
-and Kafka startup retries, and upstream Kafka status changes.
+and Kafka startup retries, and upstream/downstream Kafka status changes.
 
 OTLP repeat records preserve the original body, event name, severity, resource,
 and semantic attributes. The integer attribute `airgap.repeat.count` gives the

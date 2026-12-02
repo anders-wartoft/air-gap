@@ -98,6 +98,12 @@ values containing a literal space/tab followed by `#` will now be truncated
 there; supply such values through a supported environment or command-line
 override instead.
 
+Upstream Kafka topic names must not contain underscores (`_`). Upstream rejects
+such configured names at startup because underscores delimit event identities;
+otherwise deduplication can pass those events through without deduplicating
+them. Renaming or replacing an existing source topic requires a migration plan.
+Topic settings cannot be changed through TLS certificate reload.
+
 ### Very simple use case
 
 To enable users to get started without Kafka and without hardware diode, use the following properties files:

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,91 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
+func TestFranzBatchRejectsUnderscoreTopic(t *testing.T) {
+	err := deliverFranzBatch(context.Background(), 0, []*kgo.Record{{Topic: "bad_topic"}}, nil,
+		func(string, []byte, time.Time, []byte) bool {
+			t.Error("unsupported discovered topic was delivered")
+			return true
+		}, func(...*kgo.Record) { t.Error("unsupported discovered topic was committed") })
+	if err == nil || !strings.Contains(err.Error(), "underscore") {
+		t.Fatalf("unsupported discovered topic error = %v", err)
+	}
+}
+
+func TestFranzUpstreamDiscoversTopicsWithKafka(t *testing.T) {
+	broker := os.Getenv("AIRGAP_FRANZ_KAFKA_BROKER")
+	if broker == "" {
+		t.Skip("AIRGAP_FRANZ_KAFKA_BROKER is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	admin, err := kgo.NewClient(kgo.SeedBrokers(broker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	prefix := fmt.Sprintf("airgap-discovery-%d", time.Now().UnixNano())
+	topics := []string{prefix + "-initial", prefix + "-new"}
+	defer func() {
+		req := kmsg.NewPtrDeleteTopicsRequest()
+		req.TopicNames = topics
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, err := req.RequestWith(cleanupCtx, admin); err != nil {
+			t.Errorf("delete discovery topics: %v", err)
+		}
+	}()
+	produce := func(topic string) {
+		t.Helper()
+		req := kmsg.NewPtrCreateTopicsRequest()
+		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 1, ReplicationFactor: 1}}
+		resp, err := req.RequestWith(ctx, admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Topics) != 1 || resp.Topics[0].ErrorCode != 0 {
+			t.Fatalf("create discovery topic: %+v", resp.Topics)
+		}
+		if err := admin.ProduceSync(ctx, &kgo.Record{Topic: topic, Value: []byte("retained")}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	produce(topics[0])
+	got, done := make(chan string, 2), make(chan struct{})
+	go func() {
+		defer close(done)
+		ReadUpstreamWithFranz(ctx, prefix, 0, broker, "^"+regexp.QuoteMeta(prefix)+"-.*$", prefix, "",
+			func(id string, _ []byte, _ time.Time, _ []byte) bool {
+				select {
+				case got <- id:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			}, ConsumerSettings{TopicPattern: true})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			t.Error("discovery consumer did not stop")
+		}
+	}()
+	for i, topic := range topics {
+		if i > 0 {
+			produce(topic)
+		}
+		select {
+		case id := <-got:
+			if id != topic+"_0_0" {
+				t.Fatalf("discovered record = %q, want %s_0_0", id, topic)
+			}
+		case <-ctx.Done():
+			t.Fatalf("topic %s was not discovered: %v", topic, ctx.Err())
+		}
+	}
+}
 func TestFranzBatchDoesNotMarkFailedDelivery(t *testing.T) {
 	records := []*kgo.Record{
 		{Topic: "export", Partition: 2, Offset: 5},

@@ -63,7 +63,7 @@ java -jar java-streams/target/air-gap-deduplication-fat-<version>.jar
 | ------------------------------ | ----------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `WINDOW_SIZE`                  | Number of events each window can hold                                                           | `1000`                              |
 | `MAX_WINDOWS`                  | Maximum number of windows to keep in memory                                                     | `5`                                 |
-| `RAW_TOPICS`                   | Input topic(s) to read from                                                                     | `transfer`                          |
+| `RAW_TOPICS`                   | Explicit comma-separated input topics, or one literal prefix with a trailing `*` for discovery (for example `raw-*`; requires source-ID mode) | `transfer` |
 | `CLEAN_TOPIC`                  | Output topic for deduplicated events                                                            | `dedup`                             |
 | `GAP_TOPIC`                    | Topic to write gaps to                                                                          | `gaps`                              |
 | `BOOTSTRAP_SERVERS`            | Kafka bootstrap servers                                                                         | `kafka-downstream.sitia.nu:9092`    |
@@ -226,6 +226,46 @@ Each deduplication instance handles one or more partitions of the received topic
 > systems, see the
 > [source separation design proposal](Source-Separation.md), which also
 > addresses partition multiplication from `partitionStartValue`.
+
+Source-ID support is opt-in and still requires the full Linux migration and
+deployment-scale validation before production enablement. Upstream identity,
+discovery, downstream provisioning and source-scoped resend are implemented;
+see [Source separation](Source-Separation.md) for settings and migration.
+The deduplicator defaults `SOURCE_ID_ENABLED` to `false` to
+preserve legacy passthrough behavior. When enabled for testing, it recognizes
+`<sourceId>_<topic>_<partition>_<offset>` only in the reserved raw topic
+`<RAW_TOPIC_PREFIX>-<sourceId>-<topic>` (`RAW_TOPIC_PREFIX` defaults to `raw`).
+Existing topics must remain outside that namespace during migration.
+Experimental prefix discovery is selected directly with `RAW_TOPICS='raw-*'`
+and requires `SOURCE_ID_ENABLED=true`; there is no separate discovery switch.
+`*` is a trailing wildcard, not a regular expression. Explicit topic lists
+remain supported; mixing a list with wildcards or using multiple/mid-name
+wildcards is rejected. The selection must stay within the
+`<RAW_TOPIC_PREFIX>-` source namespace; set `RAW_TOPIC_PREFIX` to match downstream
+when using a custom namespace. A narrower selection such as `raw-1337-*` is
+also supported. Discovery excludes the clean, gap and application-internal
+topics and reads new partitions from the earliest retained offset when no
+committed offset exists. With no raw topics, a missing compacted gap topic is
+created with one partition. The state changelog is created/expanded to match
+the maximum raw partition count; a growth-related Streams error triggers
+verified expansion and thread replacement. Clean/gap sinks use key partitioning
+and need not mirror raw partition counts. Discovery and source-ID mode remain
+experimental pending the full Linux suite.
+
+Downstream has experimental `sourceIdEnabled=true` and `rawTopicPrefix=raw`
+settings (also `AIRGAP_DOWNSTREAM_SOURCE_ID_ENABLED` and
+`AIRGAP_DOWNSTREAM_RAW_TOPIC_PREFIX`). They route four-part event IDs to
+`<rawTopicPrefix>-<sourceId>-<topic>` and preserve legacy three-part routing.
+`rawDefaultPartitions` (default `1`, environment
+`AIRGAP_DOWNSTREAM_RAW_DEFAULT_PARTITIONS`) controls initial creation; observed
+higher source partitions trigger expansion. Provisioning failures drop events
+with periodic ERROR diagnostics, not durable buffering. Broker-outage failures also
+discard the dispatcher's pending queue; use create/resend for detected interior
+gaps. Set `AIRGAP_LOG_REPEAT_INTERVAL=60000` for one-minute producer error
+summaries. Source topic and source ID components must
+not contain underscores; legacy source topics with underscores must be migrated
+before enabling this mode. Downstream topic translations do not rename these
+source-specific raw topics.
 
 - If the next id equals nextExpectedId, this is the expected event. Increase nextExpectedId and return 'Ok to deliver''
 - If the next id is less than nextExpectedId, it may be a duplicate or a previously missing event. Check the gap list. If the next id is within any gap, update the gap list and return 'Ok to deliver'. If the next id is not in the gap list, it's already delivered. Return 'Do not deliver'.

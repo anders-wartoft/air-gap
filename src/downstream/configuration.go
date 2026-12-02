@@ -65,6 +65,9 @@ type TransferConfiguration struct {
 	targetPort             int               // local port to listen on
 	bootstrapServers       string            // Kafka bootstrap servers to deliver to
 	topic                  string            // default Kafka topic when the message carries none
+	sourceIDEnabled        bool              // interpret four-part IDs as source identities
+	rawTopicPrefix         string            // namespace for source-specific raw topics
+	rawDefaultPartitions   int32             // initial partition count for source-specific raw topics
 	mtu                    uint16            // maximum transmission unit used to size the UDP read buffer
 	key                    []byte            // symmetric
 	keyInfos               []KeyInfo         // array of private keys
@@ -216,9 +219,11 @@ func defaultConfiguration() TransferConfiguration {
 	// none avoids native codec libraries in Java consumers of the raw topic
 	// (snappy-java needs an executable temp directory on W^X-hardened hosts).
 	config.producerCompression = "none"
-	config.readBufferMultiplier = 16                 // default 16 times mtu as memory buffer
-	config.rcvBufSize = 4 * 1024 * 1024              // default 4MB OS receive buffer for UDP sockets
-	config.topic = ""                                // default disabled (empty = no internal Kafka logging)
+	config.readBufferMultiplier = 16    // default 16 times mtu as memory buffer
+	config.rcvBufSize = 4 * 1024 * 1024 // default 4MB OS receive buffer for UDP sockets
+	config.topic = ""                   // default disabled (empty = no internal Kafka logging)
+	config.rawTopicPrefix = "raw"
+	config.rawDefaultPartitions = 1
 	config.maximumDecompressSize = 256 * 1024 * 1024 // default 256 MiB
 	config.maxCacheEntries = int(protocol.DefaultMaxCacheEntries)
 	config.maxNrMessages = int(protocol.DefaultMaxNrMessages)
@@ -321,6 +326,19 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 		case "topic":
 			result.topic = value
 			Logger.Infof(configStr(logging.EventConfigParse, "topic", value), "topic: %s", value)
+		case "sourceIdEnabled":
+			if value != "true" && value != "false" {
+				return result, fmt.Errorf("sourceIdEnabled must be true or false")
+			}
+			result.sourceIDEnabled = value == "true"
+		case "rawTopicPrefix":
+			result.rawTopicPrefix = value
+		case "rawDefaultPartitions":
+			partitions, err := parseRawDefaultPartitions(value)
+			if err != nil {
+				return result, err
+			}
+			result.rawDefaultPartitions = partitions
 		case "privateKeyFiles": // glob
 			result.privateKeyGlob = value
 			Logger.Infof(configStr(logging.EventConfigParse, "privateKeyGlob", value), "privateKeyGlob: %s", value)
@@ -549,6 +567,22 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigOverride), "Checking configuration from environment variables...")
 
 	prefix := "AIRGAP_DOWNSTREAM_"
+	if value := os.Getenv(prefix + "SOURCE_ID_ENABLED"); value != "" {
+		if value != "true" && value != "false" {
+			Logger.Fatalf(configInvalid("sourceIdEnabled", value), "sourceIdEnabled must be true or false")
+		}
+		config.sourceIDEnabled = value == "true"
+	}
+	if value := os.Getenv(prefix + "RAW_TOPIC_PREFIX"); value != "" {
+		config.rawTopicPrefix = value
+	}
+	if value := os.Getenv(prefix + "RAW_DEFAULT_PARTITIONS"); value != "" {
+		partitions, err := parseRawDefaultPartitions(value)
+		if err != nil {
+			Logger.Fatal(configInvalid("rawDefaultPartitions", value).Merge(logging.Err(err)), err)
+		}
+		config.rawDefaultPartitions = partitions
+	}
 	if id := os.Getenv(prefix + "ID"); id != "" {
 		Logger.Info(configStr(logging.EventConfigOverride, "id", id).With(
 			logging.Str("airgap.config.source", prefix+"ID"),
@@ -936,6 +970,9 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Info(configStr(logging.EventConfigApplied, "keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configStr(logging.EventConfigApplied, "caFile", config.caFile), "  caFile: %s", config.caFile)
 	Logger.Infof(configStr(logging.EventConfigApplied, "topicTranslations", config.topicTranslations), "  topicTranslations: %s", config.topicTranslations)
+	Logger.Infof(configBool(logging.EventConfigApplied, "sourceIdEnabled", config.sourceIDEnabled), "  sourceIdEnabled: %t", config.sourceIDEnabled)
+	Logger.Infof(configStr(logging.EventConfigApplied, "rawTopicPrefix", config.rawTopicPrefix), "  rawTopicPrefix: %s", config.rawTopicPrefix)
+	Logger.Infof(configInt(logging.EventConfigApplied, "rawDefaultPartitions", int64(config.rawDefaultPartitions)), "  rawDefaultPartitions: %d", config.rawDefaultPartitions)
 	Logger.Infof(configInt(logging.EventConfigApplied, "logStatistics", int64(config.logStatistics)), "  logStatistics: %d", config.logStatistics)
 	Logger.Infof(configInt(logging.EventConfigApplied, "numWorkers", int64(config.udpWorkers())), "  numWorkers: %d", config.udpWorkers())
 	Logger.Infof(configInt(logging.EventConfigApplied, "channelBufferSize", int64(config.channelBufferSize)), "  channelBufferSize: %d", config.channelBufferSize)
@@ -1001,6 +1038,19 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 		case "id":
 			config.id = value
 			logging.Logger.SetInstanceID(value)
+		case "sourceIdEnabled":
+			if value != "true" && value != "false" {
+				Logger.Fatalf(configInvalid("sourceIdEnabled", value), "sourceIdEnabled must be true or false")
+			}
+			config.sourceIDEnabled = value == "true"
+		case "rawTopicPrefix":
+			config.rawTopicPrefix = value
+		case "rawDefaultPartitions":
+			partitions, err := parseRawDefaultPartitions(value)
+			if err != nil {
+				Logger.Fatal(configInvalid("rawDefaultPartitions", value).Merge(logging.Err(err)), err)
+			}
+			config.rawDefaultPartitions = partitions
 		case logging.OptionFormat, logging.OptionHash, logging.OptionHashChain,
 			logging.OptionSigningCertificate, logging.OptionSigningKey,
 			logging.OptionSignerID, logging.OptionSigningEKU:
@@ -1202,6 +1252,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 // Check the configuration. On fail, will terminate the application
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigLoad), "Validating the configuration...")
+	if !validTopicComponent(result.rawTopicPrefix, true) {
+		Logger.Fatal(configInvalid("rawTopicPrefix", result.rawTopicPrefix), "rawTopicPrefix must be a nonempty Kafka topic component")
+	}
+	if result.rawDefaultPartitions <= 0 {
+		Logger.Fatal(configInvalid("rawDefaultPartitions", strconv.FormatInt(int64(result.rawDefaultPartitions), 10)), "rawDefaultPartitions must be a positive int32")
+	}
 
 	// Must have an id
 	if result.id == "" {

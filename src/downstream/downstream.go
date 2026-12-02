@@ -67,6 +67,39 @@ func translateTopic(input string) string {
 	return input
 }
 
+func validTopicComponent(value string, allowUnderscore bool) bool {
+	if value == "" || value == "." || value == ".." {
+		return false
+	}
+	for _, c := range value {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.' || (allowUnderscore && c == '_')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sourceRoute(parts []string, prefix string) (string, int32, error) {
+	if len(parts) != 4 || !validTopicComponent(prefix, true) ||
+		!validTopicComponent(parts[0], false) || !validTopicComponent(parts[1], false) {
+		return "", 0, fmt.Errorf("invalid source identity")
+	}
+	partition, err := strconv.ParseInt(parts[2], 10, 32)
+	if err != nil || partition < 0 {
+		return "", 0, fmt.Errorf("invalid source partition %q", parts[2])
+	}
+	offset, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || offset < 0 {
+		return "", 0, fmt.Errorf("invalid source offset %q", parts[3])
+	}
+	topic := prefix + "-" + parts[0] + "-" + parts[1]
+	if len(topic) > 249 {
+		return "", 0, fmt.Errorf("source raw topic exceeds Kafka's 249-byte limit")
+	}
+	return topic, int32(partition), nil
+}
+
 // UpdateKafkaStatus updates the Kafka connection status and logs changes
 func UpdateKafkaStatus(newStatus string) {
 	kafkaStatusMu.Lock()
@@ -74,16 +107,16 @@ func UpdateKafkaStatus(newStatus string) {
 		previousKafkaStatus = kafkaStatus
 		kafkaStatus = newStatus
 		if newStatus == "running" {
-			Logger.Infof(logging.Event(logging.EventKafkaConnectionRestored,
+			Logger.InfoT(logging.Event(logging.EventKafkaConnectionRestored,
 				logging.Str("airgap.kafka.status", newStatus),
-				logging.Str("airgap.kafka.status.previous", previousKafkaStatus),
-			), "Kafka status restored to running (was: %s)", previousKafkaStatus)
+			), "Kafka status restored to running (was: {airgap.kafka.status.previous})",
+				logging.Str("airgap.kafka.status.previous", previousKafkaStatus))
 		} else {
-			Logger.Errorf(logging.Event(logging.EventKafkaConnect,
+			Logger.ErrorT(logging.Event(logging.EventKafkaConnect,
 				logging.Failure(),
+			), "Kafka status changed to error: {airgap.kafka.status} (was: {airgap.kafka.status.previous})",
 				logging.Str("airgap.kafka.status", newStatus),
-				logging.Str("airgap.kafka.status.previous", previousKafkaStatus),
-			), "Kafka status changed to error: %s (was: %s)", newStatus, previousKafkaStatus)
+				logging.Str("airgap.kafka.status.previous", previousKafkaStatus))
 		}
 	}
 	kafkaStatusMu.Unlock()
@@ -205,14 +238,27 @@ func handleUdpMessage(msg []byte) {
 	transportStatusMu.Unlock()
 
 	topic, partitionStr, _, err := protocol.ParseMessageId(messageID)
-	if err != nil {
-		topic = config.topic
-		partitionStr = "0"
+	partition := 0
+	parts := strings.Split(messageID, "_")
+	isData := protocol.IsMessageType(messageType, protocol.TYPE_CLEARTEXT) ||
+		protocol.IsMessageType(messageType, protocol.TYPE_MESSAGE)
+	if config.sourceIDEnabled && isData && len(parts) == 4 {
+		var sourcePartition int32
+		topic, sourcePartition, err = sourceRoute(parts, config.rawTopicPrefix)
+		if err != nil {
+			Logger.Errorf(logging.Event(logging.EventProtocolDecode, logging.Failure(),
+				logging.Str("airgap.message.id", messageID)).Merge(logging.Err(err)), "Invalid source identity: %v", err)
+			return
+		}
+		partition = int(sourcePartition)
+	} else {
+		if err != nil {
+			topic = config.topic
+			partitionStr = "0"
+		}
+		topic = translateTopic(topic)
+		partition, _ = strconv.Atoi(partitionStr)
 	}
-	topic = translateTopic(topic)
-	// Safe: partitionStr is parsed from Kafka message ID and checked above; conversion to int32 is safe.
-	// codeql[integer-type-incorrect-conversion]: partition is always a valid int from Kafka, and fatal error terminates on parse failure
-	partition, _ := strconv.Atoi(partitionStr)
 
 	switch {
 	case protocol.IsMessageType(messageType, protocol.TYPE_CLEARTEXT):
@@ -249,7 +295,7 @@ func handleUdpMessage(msg []byte) {
 		atomic.AddInt64(&receivedEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
 		if err := kafkaWriter.Write(messageID, topic, int32(partition), payload); err != nil {
-			if !errors.Is(err, kafka.ErrMemoryPressure) {
+			if !errors.Is(err, kafka.ErrMemoryPressure) && !errors.Is(err, kafka.ErrDispatcherUnavailable) && !errors.Is(err, errSourceTopicUnavailable) {
 				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
 			}
 			return
@@ -289,7 +335,7 @@ func handleUdpMessage(msg []byte) {
 		atomic.AddInt64(&receivedEvents, 1)
 		atomic.AddInt64(&totalReceived, 1)
 		if err := kafkaWriter.Write(messageID, topic, int32(partition), decrypted); err != nil {
-			if !errors.Is(err, kafka.ErrMemoryPressure) {
+			if !errors.Is(err, kafka.ErrMemoryPressure) && !errors.Is(err, kafka.ErrDispatcherUnavailable) && !errors.Is(err, errSourceTopicUnavailable) {
 				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
 			}
 			return

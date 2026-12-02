@@ -83,6 +83,69 @@ class DedupPersistenceTest {
     }
 
     @Test
+    void sourceIdsAreDeduplicatedOnlyInTheirRawTopicNamespace() {
+        MockProcessorContext<String, byte[]> ctx = context(store(Map.of()));
+        PartitionDedupApp.DedupAndGapProcessor processor = new PartitionDedupApp.DedupAndGapProcessor(true, "raw");
+        processor.init(ctx);
+        ctx.setRecordMetadata("raw-A-transfer", 0, 0);
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        ctx.setRecordMetadata("raw-B-transfer", 0, 0);
+        processor.process(new Record<>("B_transfer_0_1", new byte[] {2}, 0));
+        processor.process(new Record<>("B_transfer_0_1", new byte[] {2}, 0));
+        assertEquals(2, ctx.forwarded().size(), "Each source must be deduplicated independently");
+        javax.management.MBeanInfo info = new JmxSupport.GapDetectorsDynamicMBean(processor).getMBeanInfo();
+        assertTrue(java.util.Arrays.stream(info.getAttributes()).anyMatch(a -> a.getName().equals("A_transfer_0")));
+        assertTrue(java.util.Arrays.stream(info.getAttributes()).anyMatch(a -> a.getName().equals("B_transfer_0")));
+        ctx.setRecordMetadata("legacy", 0, 0);
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        assertEquals(4, ctx.forwarded().size(), "Legacy four-part keys remain passthrough");
+        processor.close();
+    }
+
+    @Test
+    void sourceIdentityHandlingIsDisabledByDefault() {
+        MockProcessorContext<String, byte[]> ctx = context(store(Map.of()));
+        PartitionDedupApp.DedupAndGapProcessor processor = new PartitionDedupApp.DedupAndGapProcessor();
+        processor.init(ctx);
+        ctx.setRecordMetadata("raw-A-transfer", 0, 0);
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0));
+        assertEquals(2, ctx.forwarded().size(), "Existing topics must retain legacy passthrough behavior");
+        processor.close();
+    }
+
+    @Test
+    void sourceNamespaceRejectsMismatchedOrMalformedIdentity() {
+        MockProcessorContext<String, byte[]> ctx = context(store(Map.of()));
+        PartitionDedupApp.DedupAndGapProcessor processor = new PartitionDedupApp.DedupAndGapProcessor(true, "raw");
+        processor.init(ctx);
+        ctx.setRecordMetadata("raw-A-transfer", 0, 0);
+        assertThrows(IllegalArgumentException.class,
+                () -> processor.process(new Record<>("B_transfer_0_1", new byte[] {1}, 0)));
+        assertThrows(IllegalArgumentException.class,
+                () -> processor.process(new Record<>("A_transfer_bad_1", new byte[] {1}, 0)));
+        assertThrows(IllegalArgumentException.class,
+                () -> processor.process(new Record<>("transfer_0_1", new byte[] {1}, 0)));
+        assertThrows(IllegalArgumentException.class,
+                () -> processor.process(new Record<>("A_extra_transfer_0_1", new byte[] {1}, 0)));
+        assertTrue(ctx.forwarded().isEmpty());
+        processor.close();
+    }
+
+    @Test
+    void sourceIdentityModeRequiresRecordMetadata() {
+        MockProcessorContext<String, byte[]> ctx = context(store(Map.of()));
+        PartitionDedupApp.DedupAndGapProcessor processor = new PartitionDedupApp.DedupAndGapProcessor(true, "raw");
+        processor.init(ctx);
+        assertThrows(IllegalStateException.class,
+                () -> processor.process(new Record<>("A_transfer_0_1", new byte[] {1}, 0)));
+        assertTrue(ctx.forwarded().isEmpty());
+        processor.close();
+    }
+
+    @Test
     void largeFragmentedLegacyStateMigratesToBoundedRecordsWithoutLosingHistory() throws Exception {
         GapDetector legacy = DetectorFixtures.largeDetector();
         byte[] oldValue = legacy(legacy);

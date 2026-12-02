@@ -21,11 +21,15 @@ import (
 )
 
 type KafkaAdapter struct {
-	settings kafka.ConsumerSettings
-	memory   *memoryController
+	settings     kafka.ConsumerSettings
+	memory       *memoryController
+	topicPattern string
 }
 
 func kafkaConsumerSettings(config TransferConfiguration) (kafka.ConsumerSettings, error) {
+	if err := config.validateTopicSelection(); err != nil {
+		return kafka.ConsumerSettings{}, err
+	}
 	if config.kafkaFetchDefaultBytes <= 0 || config.kafkaFetchDefaultBytes > math.MaxInt32 {
 		return kafka.ConsumerSettings{}, fmt.Errorf("kafkaFetchDefaultBytes must be between 1 and %d", math.MaxInt32)
 	}
@@ -46,6 +50,7 @@ func kafkaConsumerSettings(config TransferConfiguration) (kafka.ConsumerSettings
 		MaxProcessingTime:    time.Duration(int64(config.kafkaMaxProcessingTimeMs)) * time.Millisecond,
 		LegacyDelayedRead:    !config.kafkaDelayedReadBuffer,
 		StartupRetryInterval: time.Duration(int64(config.kafkaRetryInterval)) * time.Millisecond,
+		TopicPattern:         config.topicPattern != "",
 	}, nil
 }
 
@@ -67,7 +72,7 @@ func NewKafkaAdapter(config TransferConfiguration) (*KafkaAdapter, error) {
 			logging.Failure(),
 			logging.Error("memory.limit.unavailable"),
 		), "Memory-pressure throttling disabled because no usable memory limit could be detected: %v", err)
-		return &KafkaAdapter{settings: settings}, nil
+		return &KafkaAdapter{settings: settings, topicPattern: config.topicPattern}, nil
 	}
 
 	if config.goMemoryLimitPercent > 0 {
@@ -109,12 +114,15 @@ func NewKafkaAdapter(config TransferConfiguration) (*KafkaAdapter, error) {
 		},
 	)
 	settings.BeforeMessage = controller.Wait
-	return &KafkaAdapter{settings: settings, memory: controller}, nil
+	return &KafkaAdapter{settings: settings, memory: controller, topicPattern: config.topicPattern}, nil
 }
 
 func (k *KafkaAdapter) Read(ctx context.Context, name string, offset int,
 	bootstrapServers, topic, group, from string,
 	handler kafka.KafkaHandler) {
+	if k.topicPattern != "" {
+		topic = k.topicPattern
+	}
 	// Pass UpdateKafkaStatus as error callback to report Kafka issues
 	kafka.ReadFromKafkaWithContextSettings(ctx, name, offset, bootstrapServers, topic, group, from, handler, k.settings, UpdateKafkaStatus)
 }

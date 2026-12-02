@@ -30,7 +30,8 @@ Air-gap supports both UDP and TCP as transport protocols for sending messages be
 - Connection-oriented protocol
 - Connection state validation before each send
 - Automatic reconnection on connection loss
-- Guaranteed delivery confirmation at transport level
+- Ordered byte stream; a successful write confirms socket acceptance, not
+  downstream application processing or Kafka persistence
 - Better for unreliable networks with temporary disconnections
 
 **When to use TCP:**
@@ -133,6 +134,25 @@ Upstream retries failed sends automatically. The strategy differs by transport:
 - For TCP with infinite retries (`tcpRetryTimes=0`): upstream retries a failed write until it succeeds or the process is stopped.
 - For TCP with finite retries or UDP: if all attempts fail, the Kafka message is not marked as consumed. The consumer session ends and consumption resumes from the committed offset in a new session.
 - A successful TCP write is not an application or downstream Kafka acknowledgment. Downstream Kafka producer errors are logged, but the failed records are not automatically requeued. Use deduplication, gap detection, `create` and `resend` to recover missing Kafka-source offsets; allow for detection and resend delays and upstream Kafka retention. A lost tail may need a later offset to expose the gap. Synthetic random traffic has no source Kafka record to resend.
+
+### TCP application acknowledgements (planned, not implemented)
+
+There is currently no ACK-count setting: a positive value such as `20` is a
+[future proposal](todo.md#optional-tcp-application-acknowledgements), not an
+available mode. Upstream marks source offsets after successful socket writes.
+If downstream remains connected while its Kafka brokers are down, those writes
+can still succeed and upstream offsets can be committed even though downstream
+subsequently drops the events. TCP backpressure may delay writes, but it does
+not turn a successful write into a Kafka acknowledgement.
+
+The proposed ACK-every-20 mode must acknowledge only events successfully
+confirmed by downstream Kafka, never merely received or queued events. A crash
+before the twentieth successful delivery must not cause an ACK to cover failed
+or discarded events, nor let upstream commit past an unacknowledged source
+offset. ACKs for previously Kafka-confirmed events may still arrive after a
+broker crashes. Partial batches need a bounded flush time, and lost ACKs require
+replay with deduplication. The guarantee also depends on Kafka durability:
+the current producer uses leader-only acknowledgement, not `acks=all`.
 
 ### Status Tracking
 

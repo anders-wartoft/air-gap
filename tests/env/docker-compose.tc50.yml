@@ -7,7 +7,7 @@ services:
 
   downstream:
     environment:
-      AIRGAP_LOG_REPEAT_INTERVAL: "0"
+      AIRGAP_LOG_REPEAT_INTERVAL: "1000"
 
   create:
     volumes:

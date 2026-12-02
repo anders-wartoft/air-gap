@@ -2,14 +2,31 @@ package downstream
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"sitia.nu/airgap/src/internal/productiontest"
 	"sitia.nu/airgap/src/kafka"
+	"sitia.nu/airgap/src/logging"
 )
+
+func TestKafkaOutageStatusGroupsChangingCauses(t *testing.T) {
+	UpdateKafkaStatus("running")
+	output := productiontest.Capture(t, "ERROR", func() {
+		for i := range 10000 {
+			UpdateKafkaStatus(fmt.Sprintf("Kafka producer error: broker %d unavailable", i))
+		}
+		logging.Logger.FlushRepeated()
+	})
+	if lines := strings.Count(strings.TrimSpace(output), "\n") + 1; lines != 2 {
+		t.Fatalf("10000 changing Kafka errors produced %d log lines, want original and summary", lines)
+	}
+	UpdateKafkaStatus("running")
+}
 
 type statusTestProducer struct {
 	results chan error

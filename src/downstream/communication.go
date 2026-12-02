@@ -293,6 +293,7 @@ func connectToKafka(ctx context.Context, config TransferConfiguration) error {
 		kgo.DisableIdempotentWrite(),
 		kgo.MaxProduceRequestsInflightPerBroker(5),
 		kgo.RecordRetries(3),
+		kgo.RecordDeliveryTimeout(5*time.Second),
 		kgo.MaxBufferedRecords(config.batchSize),
 		kgo.DialTimeout(30*time.Second),
 		kgo.ProducerBatchCompression(producerCompressionCodecs(config.producerCompression)...),
@@ -307,6 +308,19 @@ func connectToKafka(ctx context.Context, config TransferConfiguration) error {
 		})
 	if err != nil {
 		return err
+	}
+	if config.sourceIDEnabled {
+		admin, ok := producer.(sourceTopicClient)
+		if !ok {
+			producer.Close()
+			return fmt.Errorf("Kafka producer does not support source topic administration")
+		}
+		adapter, ok := kafkaWriter.(*KafkaAdapter)
+		if !ok {
+			producer.Close()
+			return fmt.Errorf("source topic provisioning requires the Kafka adapter")
+		}
+		adapter.provisioner = newSourceTopicProvisioner(admin, config.rawDefaultPartitions)
 	}
 	Logger.Infof(logging.Event(logging.EventKafkaConnect,
 		logging.Str("server.address", config.bootstrapServers),

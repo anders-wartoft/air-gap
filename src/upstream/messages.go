@@ -195,6 +195,11 @@ func formatSendingThreads(threads []map[string]int) string {
 func templateValues(c TransferConfiguration) map[string]string {
 	return map[string]string{
 		"id":                                  c.id,
+		"sourceIdEnabled":                     strconv.FormatBool(c.sourceIDEnabled),
+		"sourceId":                            c.sourceID,
+		"sourceIdFile":                        c.sourceIDFile,
+		"sourceIdConfirmed":                   c.sourceIDConfirmed,
+		"topicPattern":                        c.topicPattern,
 		"upstreamId":                          c.id,
 		"nic":                                 c.nic,
 		"targetIP":                            c.targetIP,

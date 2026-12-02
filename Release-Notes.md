@@ -1,5 +1,77 @@
 # Release Notes
 
+## 0.2.2-SNAPSHOT
+
+### Source separation and topic discovery
+
+- Added opt-in source-tagged event identities across upstream, downstream,
+  deduplication, gaps and resend. Independent Kafka sources can use identical
+  topic, partition and offset values without colliding. Source-ID mode defaults
+  to disabled, retaining legacy identities and routing.
+- Upstream accepts a configured `sourceId` or generates and persists a random
+  six-digit ID. Generated IDs require operator verification of uniqueness and
+  confirmation of the exact value before transmission. Redundant upstreams
+  reading the same logical Kafka source must share one ID.
+- Upstream `topicPattern` discovers new Kafka topics without reconfiguration.
+  It requires source-ID mode and is an alternative to the explicit topic list.
+- Downstream creates source-specific raw topics named
+  `<rawTopicPrefix>-<sourceId>-<topic>`, for example `raw-133742-transfer`.
+  `rawTopicPrefix` defaults to `raw`; `rawDefaultPartitions` defaults to `1`.
+  Topics expand as higher source partition numbers are observed, without
+  requiring metadata announcements over the diode.
+
+### Deduplication and recovery
+
+- Added opt-in raw-topic prefix discovery using `RAW_TOPICS='raw-*'` with
+  `SOURCE_ID_ENABLED=true`, including retained records and startup before any raw
+  topics exist. No separate discovery switch is needed. Exact topic names and
+  comma-separated lists retain their existing behavior; mixed wildcard/list
+  selections are rejected.
+- Recommended deployment starts with **two deduplicators** sharing one
+  `APPLICATION_ID` on separate hosts, covering all selected topics rather than
+  one instance per topic. Scale further based on measured capacity and lag.
+- Deduplication supports raw-topic partition growth and expands its state
+  changelog, recovering stream processing after a partition-count mismatch.
+  The existing single clean-topic output is retained.
+- Resend can be scoped to one source ID, skips other sources in a shared bundle,
+  and preserves source identities, including configured topic translations.
+  JMX gap-detector partition parsing also supports source-qualified names.
+
+### Kafka outages and logging
+
+- Downstream discards queued events on broker-unavailability failures instead of
+  retaining an outage backlog. Missing-topic metadata failures drop only the
+  failed event rather than purging unrelated queued traffic. Healthy traffic
+  retains bounded producer backpressure, with
+  a five-second admission/delivery deadline and delivery timeout subject to
+  request/backoff timing. There is no durable spool; use create/resend for
+  detected interior gaps. Missing trailing events are not specially recovered.
+- Kafka delivery and status errors now group changing event IDs, topics and
+  error causes into bounded ERROR summaries. Set the existing
+  `AIRGAP_LOG_REPEAT_INTERVAL=60000` for one-minute summaries; the default remains
+  `10000` milliseconds, and `0` disables suppression. Topic-provisioning failures
+  report at ERROR level at most once per minute.
+
+### Upgrade and validation
+
+- Upstream rejects configured topic names containing underscores; discovered
+  unsupported topics are rejected before delivery or offset commit. Migrate
+  existing underscore-containing source topic names before upgrading.
+- Upgrade downstream, deduplication and recovery tools before enabling source
+  IDs upstream. Older deduplicators may pass the new identities through without
+  deduplicating. Source-ID uniqueness remains an operator responsibility.
+- Added TC-55 for source separation, discovery, topic provisioning and scoped
+  resend; updated TC-50 for aggregated outage-drop reporting and exact recovery.
+  Focused tests also cover high-volume error grouping, partition growth and
+  active-owner failover.
+- The complete 55-case Docker suite passed with zero failures or skipped cases,
+  including the TC-20 missing-topic queue-purge regression and TC-40 startup
+  logging assertions.
+- Run the full Linux suite and deployment-scale soak, warm-standby and site
+  ACL/outage tests before production enablement. See
+  [Source separation](docs/Source-Separation.md) for configuration, migration
+  and remaining limitations.
+
 ## 0.2.1-SNAPSHOT
 
 ### Kafka client

@@ -417,6 +417,17 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 		}
 	}
 
+	var skippedSources int
+	jsonFilter, skippedSources, err = sourceScopedFilter(jsonFilter, config)
+	if err != nil {
+		Logger.Fatal(logging.Event(logging.EventResendRequest, logging.Failure()).Merge(logging.Err(err)), err)
+		return
+	}
+	if skippedSources > 0 {
+		Logger.Infof(logging.Event(logging.EventResendRequest,
+			logging.Int("airgap.resend.skipped.sources", int64(skippedSources))),
+			"Skipped %d resend results belonging to other source IDs", skippedSources)
+	}
 	jsonFilter = filterJsonFilterByPartitionRange(jsonFilter, config.partitionStartValue, config.partitionStopValue)
 	if len(jsonFilter.Results) == 0 {
 		Logger.Warnf(logging.Event(logging.EventResendRequest,
@@ -511,6 +522,13 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 		if len(parts) == 3 {
 			parts[1] = strconv.Itoa(downstreamPartition)
 			sendID = strings.Join(parts, "_")
+			if config.sourceIDEnabled {
+				if translated := config.sourceTopicTranslations[topic]; translated != "" {
+					parts[0] = translated
+					sendID = strings.Join(parts, "_")
+				}
+				sendID = config.sourceID + "_" + sendID
+			}
 		}
 		Logger.Tracef(logging.Event(logging.EventKafkaConsume,
 			logging.Str("airgap.message.id", id),

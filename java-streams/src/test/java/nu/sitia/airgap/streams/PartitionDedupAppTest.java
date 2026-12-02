@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -14,6 +15,126 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.junit.jupiter.api.Test;
 
 class PartitionDedupAppTest {
+
+    @Test
+    void discoveryTopologyMatchesOnlyRawTopics() throws Exception {
+        for (String prefix : new String[] {"raw", "raw.test"}) {
+            Process process = topologyProbe(prefix + "-*", true, prefix, PatternProbe.class);
+            String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(0, process.exitValue(), output);
+        }
+    }
+
+    @Test
+    void explicitTopicListDoesNotEnableDiscovery() throws Exception {
+        Process process = topologyProbe("transfer, transfer-backup", false, "raw", ExplicitTopicsProbe.class);
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, process.exitValue(), output);
+    }
+
+    @Test
+    void discoveryCanSelectOneSourceWithinNamespace() throws Exception {
+        Process process = topologyProbe(" raw-1337-* ", true, "raw", PatternProbe.class);
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, process.exitValue(), output);
+    }
+
+    private Process topologyProbe(String topics, boolean sourceIds, String prefix, Class<?> probe) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder(
+                java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), probe.getName());
+        builder.environment().remove("RAW_TOPIC_DISCOVERY_ENABLED");
+        builder.environment().put("SOURCE_ID_ENABLED", Boolean.toString(sourceIds));
+        builder.environment().put("RAW_TOPIC_PREFIX", prefix);
+        builder.environment().put("RAW_TOPICS", topics);
+        builder.environment().put("CLEAN_TOPIC", prefix + "-clean");
+        builder.environment().put("GAP_TOPIC", prefix + "-gaps");
+        builder.environment().put("APPLICATION_ID", prefix + "-dedup-app");
+        builder.redirectErrorStream(true);
+        Process process = builder.start();
+        assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Topology probe did not exit");
+        return process;
+    }
+
+    @Test
+    void discoveryRejectsDisabledSourceIdentityMode() throws Exception {
+        Process process = topologyProbe("raw-*", false, "raw", PatternProbe.class);
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(process.exitValue() != 0 && output.contains("SOURCE_ID_ENABLED"), output);
+    }
+
+    @Test
+    void discoveryRejectsTopicsOutsideSourceNamespace() throws Exception {
+        Process process = topologyProbe("unrelated-*", true, "raw", PatternProbe.class);
+        String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(process.exitValue() != 0 && output.contains("RAW_TOPIC_PREFIX"), output);
+    }
+
+    public static class ExplicitTopicsProbe {
+        public static void main(String[] args) {
+            java.util.Set<String> topics = new java.util.HashSet<>();
+            PartitionDedupApp.buildTopology().describe().subtopologies().stream()
+                    .flatMap(topology -> topology.nodes().stream())
+                    .filter(org.apache.kafka.streams.TopologyDescription.Source.class::isInstance)
+                    .map(org.apache.kafka.streams.TopologyDescription.Source.class::cast)
+                    .forEach(source -> {
+                        if (source.topicPattern() != null) throw new AssertionError("Unexpected pattern subscription");
+                        topics.addAll(source.topicSet());
+                    });
+            if (!topics.equals(java.util.Set.of("transfer", "transfer-backup"))) {
+                throw new AssertionError("Explicit input topics changed: " + topics);
+            }
+        }
+    }
+
+    public static class PatternProbe {
+        public static void main(String[] args) {
+            java.util.List<org.apache.kafka.streams.TopologyDescription.Source> sources =
+                    PartitionDedupApp.buildTopology().describe().subtopologies().stream()
+                    .flatMap(topology -> topology.nodes().stream())
+                    .filter(org.apache.kafka.streams.TopologyDescription.Source.class::isInstance)
+                    .map(org.apache.kafka.streams.TopologyDescription.Source.class::cast)
+                    .collect(java.util.stream.Collectors.toList());
+            if (sources.size() != 1 || sources.get(0).topicPattern() == null) {
+                throw new AssertionError("Expected one raw-topic pattern source: " + sources);
+            }
+            java.util.regex.Pattern pattern = sources.get(0).topicPattern();
+            String prefix = PartitionDedupApp.RAW_TOPIC_PREFIX;
+            for (String name : new String[] {prefix + "-1337-transfer", prefix + "-1337-transfer.2"}) {
+                if (!pattern.matcher(name).matches()) throw new AssertionError("Missing raw topic: " + name);
+            }
+            for (String name : new String[] {"legacy", prefix + "-clean", prefix + "-gaps",
+                    prefix + "-dedup-app-store-changelog", prefix.replace('.', 'X') + "X1337-transfer",
+                    prefix + "1337-transfer"}) {
+                if (pattern.matcher(name).matches()) throw new AssertionError("Unexpected topic: " + name);
+            }
+            if (prefix.contains(".") && pattern.matcher(prefix.replace('.', 'X') + "-1337-transfer").matches()) {
+                throw new AssertionError("Topic prefix was interpreted as a regex: " + pattern);
+            }
+            boolean allSources = PartitionDedupApp.RAW_TOPICS.trim().equals(prefix + "-*");
+            if (pattern.matcher(prefix + "-9876-transfer").matches() != allSources) {
+                throw new AssertionError("RAW_TOPICS selection was not respected: " + pattern);
+            }
+        }
+    }
+
+    @Test
+    void sourceIdentitySettingRejectsMisspellings() {
+        assertTrue(PartitionDedupApp.sourceIdEnabled("true"));
+        assertTrue(!PartitionDedupApp.sourceIdEnabled("false"));
+        assertThrows(IllegalArgumentException.class, () -> PartitionDedupApp.sourceIdEnabled("ture"));
+    }
+
+    @Test
+    void wildcardSelectionRejectsMixedOrMalformedPatterns() {
+        assertTrue(PartitionDedupApp.rawTopicDiscoveryEnabled(" raw-* "));
+        assertTrue(!PartitionDedupApp.rawTopicDiscoveryEnabled("transfer,transfer-backup"));
+        for (String selection : new String[] {"*", "raw-*suffix", "raw-**", "raw-*,legacy", "raw-*,other-*"}) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> PartitionDedupApp.rawTopicDiscoveryEnabled(selection), selection);
+            assertTrue(error.getMessage().contains("RAW_TOPICS"), error.getMessage());
+        }
+    }
 
     @Test
     void validateRuntimeConfigurationAcceptsNominalValues() {

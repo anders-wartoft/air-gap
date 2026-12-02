@@ -11,8 +11,7 @@ import nu.sitia.airgap.logging.Log;
 //  - Consumes from RAW_TOPICS where key = UDP offset (Long) and value = bytes (payload)
 //  - Uses a per-partition state store to drop duplicates by UDP offset
 //  - Invokes your gap detector (you plug in the implementation) to emit missing ranges
-//  - Forwards unique records to CLEAN_TOPIC on the SAME PARTITION as input
-//  - Emits gap notifications to GAP_TOPIC (also on the SAME PARTITION)
+//  - Uses Kafka's key partitioning for CLEAN_TOPIC and GAP_TOPIC
 //  - State is persisted in Kafka changelog topics (one state store per partition task)
 //
 // How to scale
@@ -32,6 +31,7 @@ import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.AlterConfigOp;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.errors.RetriableException;
@@ -123,8 +123,27 @@ public class PartitionDedupApp {
     private static final String RUN_ID = UUID.randomUUID().toString().substring(0, 8);
     // Support multiple input topics for Merge/Fan-in pattern
     public static final String RAW_TOPICS = System.getenv().getOrDefault("RAW_TOPICS", "transfer");
+    public static final String RAW_TOPIC_PREFIX = System.getenv().getOrDefault("RAW_TOPIC_PREFIX", "raw");
+    public static final boolean SOURCE_ID_ENABLED = sourceIdEnabled(System.getenv().getOrDefault("SOURCE_ID_ENABLED", "false"));
+    private static final boolean RAW_TOPIC_DISCOVERY = rawTopicDiscoveryEnabled(RAW_TOPICS);
     public static final String CLEAN_TOPIC = System.getenv().getOrDefault("CLEAN_TOPIC", "dedup"); // deduped output
                                                                                                    // topic
+
+    static boolean sourceIdEnabled(String value) {
+        if ("true".equalsIgnoreCase(value)) return true;
+        if ("false".equalsIgnoreCase(value)) return false;
+        throw new IllegalArgumentException("SOURCE_ID_ENABLED must be true or false");
+    }
+
+    static boolean rawTopicDiscoveryEnabled(String value) {
+        if (!value.contains("*")) return false;
+        if (!value.trim().matches("[A-Za-z0-9._-]+\\*")) {
+            throw new IllegalArgumentException(
+                    "RAW_TOPICS must be an explicit topic list or one literal prefix followed by '*'; "
+                    + "mixed lists and wildcard patterns are not supported");
+        }
+        return true;
+    }
     public static final String GAP_TOPIC = System.getenv().getOrDefault("GAP_TOPIC", "gaps"); // gap notifications topic
     public static final String BOOTSTRAP_SERVERS = System.getenv().getOrDefault("BOOTSTRAP_SERVERS",
             "kafka-downstream.sitia.nu:9092");
@@ -405,7 +424,8 @@ public class PartitionDedupApp {
                 "Starting PartitionDedupApp {} build {} ... runId={}", APP_VERSION, BUILD_NUMBER, RUN_ID);
 
         Log.info(LOG, configAttrs("bootstrapServers", BOOTSTRAP_SERVERS), "BOOTSTRAP_SERVERS={}", BOOTSTRAP_SERVERS);
-        Log.info(LOG, configAttrs("rawTopics", RAW_TOPICS), "RAW_TOPICS={}", RAW_TOPICS);
+        Log.info(LOG, configAttrs("rawTopics", RAW_TOPICS),
+                "RAW_TOPICS={}, discovery={}, RAW_TOPIC_PREFIX={}", RAW_TOPICS, RAW_TOPIC_DISCOVERY, RAW_TOPIC_PREFIX);
         Log.info(LOG, configAttrs("cleanTopic", CLEAN_TOPIC), "CLEAN_TOPIC={}", CLEAN_TOPIC);
         Log.info(LOG, configAttrs("gapTopic", GAP_TOPIC), "GAP_TOPIC={}", GAP_TOPIC);
         Log.info(LOG, configAttrs("stateDir", STATE_DIR_CONFIG), "STATE_DIR_CONFIG={}", STATE_DIR_CONFIG);
@@ -486,7 +506,7 @@ public class PartitionDedupApp {
             while (!terminateRequested.get()) {
                 restartAttempt++;
 
-                if (!FAIL_FAST) {
+                if (!FAIL_FAST && !RAW_TOPIC_DISCOVERY) {
                     List<String> missingSourceTopics = getMissingSourceTopics(props);
                     if (!missingSourceTopics.isEmpty()) {
                         long retryDelayMs = applyJitter(Math.max(0L, RETRY_BACKOFF_MS));
@@ -504,7 +524,9 @@ public class PartitionDedupApp {
                     }
                 }
 
-                if (!ensureGapTopicCompaction(props) || !ensureChangelogCompaction(props)) {
+                final int discoveryPartitions = RAW_TOPIC_DISCOVERY ? ensureDiscoveryChangelogPartitions(props) : 0;
+                if ((RAW_TOPIC_DISCOVERY && discoveryPartitions == 0)
+                        || !ensureGapTopicCompaction(props) || !ensureChangelogCompaction(props)) {
                     try {
                         Thread.sleep(applyJitter(Math.max(1L, RETRY_BACKOFF_MS)));
                     } catch (InterruptedException e) {
@@ -524,6 +546,7 @@ public class PartitionDedupApp {
                 AtomicBoolean shuttingDown = new AtomicBoolean(false);
                 AtomicInteger exitCode = new AtomicInteger(0);
                 AtomicInteger retryAttempt = new AtomicInteger(0);
+                AtomicInteger knownDiscoveryPartitions = new AtomicInteger(discoveryPartitions);
                 ScheduledExecutorService failFastScheduler = null;
 
                 Log.info(LOG, Attrs.event(Events.KAFKA_REBALANCE), "Starting KafkaStreams instance (runId={}, attempt={}, FAIL_FAST={})", RUN_ID, restartAttempt,
@@ -551,6 +574,14 @@ public class PartitionDedupApp {
 
                     streams.setUncaughtExceptionHandler(exception -> {
                         Log.error(LOG, Attrs.event(Events.KAFKA_CONNECT), "Uncaught Streams exception", exception);
+                        if (RAW_TOPIC_DISCOVERY) {
+                            int partitions = ensureDiscoveryChangelogPartitions(props);
+                            if (partitions > 0 && partitions > knownDiscoveryPartitions.getAndSet(partitions)) {
+                                Log.warn(LOG, Attrs.event(Events.KAFKA_REBALANCE),
+                                        "Raw partition count grew; changelog expansion verified, replacing stream thread");
+                                return StreamsUncaughtExceptionHandler.StreamThreadExceptionResponse.REPLACE_THREAD;
+                            }
+                        }
                         if (FAIL_FAST) {
                             initiateShutdown("Uncaught Streams exception", streams, shutdownLatch, shuttingDown,
                                     exitCode, 1);
@@ -803,6 +834,7 @@ public class PartitionDedupApp {
     }
 
     private static void validateRuntimeConfiguration() {
+        if (RAW_TOPIC_DISCOVERY) rawTopicPattern();
         validateRuntimeConfigurationValues(
                 RETRY_BACKOFF_MS,
                 RETRY_BACKOFF_MAX_MS,
@@ -1100,15 +1132,22 @@ public class PartitionDedupApp {
             } catch (java.util.concurrent.ExecutionException missing) {
                 if (!gapTopic || !(missing.getCause() instanceof UnknownTopicOrPartitionException)) throw missing;
                 List<String> sourceTopics = new ArrayList<>();
-                for (String source : RAW_TOPICS.split(",")) {
-                    if (!source.trim().isEmpty()) sourceTopics.add(source.trim());
+                if (RAW_TOPIC_DISCOVERY) {
+                    java.util.regex.Pattern pattern = rawTopicPattern();
+                    for (String source : admin.listTopics().names().get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        if (pattern.matcher(source).matches()) sourceTopics.add(source);
+                    }
+                } else {
+                    for (String source : RAW_TOPICS.split(",")) {
+                        if (!source.trim().isEmpty()) sourceTopics.add(source.trim());
+                    }
                 }
-                Map<String, org.apache.kafka.clients.admin.TopicDescription> descriptions =
-                        admin.describeTopics(sourceTopics).allTopicNames()
+                Map<String, org.apache.kafka.clients.admin.TopicDescription> descriptions = sourceTopics.isEmpty()
+                        ? Map.of() : admin.describeTopics(sourceTopics).allTopicNames()
                                 .get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 int partitions = descriptions.values().stream()
                         .mapToInt(description -> description.partitions().size()).max()
-                        .orElseThrow(() -> new IllegalStateException("No source topics configured for " + topic));
+                        .orElse(1);
                 try {
                     admin.createTopics(List.of(new NewTopic(topic, partitions, (short) -1)
                             .configs(Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_COMPACT))))
@@ -1158,6 +1197,73 @@ public class PartitionDedupApp {
         }
     }
 
+    private static int ensureDiscoveryChangelogPartitions(Properties props) {
+        String topic = props.getProperty(StreamsConfig.APPLICATION_ID_CONFIG) + "-" + STORE_GAP + "-changelog";
+        Admin admin = Admin.create(createAdminProps(props));
+        try {
+            java.util.regex.Pattern pattern = rawTopicPattern();
+            List<String> sources = new ArrayList<>();
+            for (String name : admin.listTopics().names().get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                if (pattern.matcher(name).matches()) sources.add(name);
+            }
+            int required = 1;
+            if (!sources.isEmpty()) {
+                required = admin.describeTopics(sources).allTopicNames()
+                        .get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS).values().stream()
+                        .mapToInt(description -> description.partitions().size()).max().orElse(1);
+            }
+            int actual;
+            try {
+                actual = admin.describeTopics(List.of(topic)).allTopicNames()
+                        .get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS).get(topic).partitions().size();
+            } catch (java.util.concurrent.ExecutionException missing) {
+                if (!(missing.getCause() instanceof UnknownTopicOrPartitionException)) throw missing;
+                try {
+                    admin.createTopics(List.of(new NewTopic(topic, required, (short) -1)
+                            .configs(Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_COMPACT))))
+                            .all().get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.ExecutionException race) {
+                    if (!(race.getCause() instanceof TopicExistsException)) throw race;
+                }
+                actual = admin.describeTopics(List.of(topic)).allTopicNames()
+                        .get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS).get(topic).partitions().size();
+            }
+            if (actual < required) {
+                try {
+                    admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(required)))
+                            .all().get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.ExecutionException race) {
+                    if (!(race.getCause() instanceof org.apache.kafka.common.errors.InvalidPartitionsException)) throw race;
+                }
+                actual = admin.describeTopics(List.of(topic)).allTopicNames()
+                        .get(FAIL_FAST_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS).get(topic).partitions().size();
+            }
+            if (actual != required) {
+                throw new IllegalStateException("Changelog " + topic + " has " + actual
+                        + " partitions, but raw topics require " + required
+                        + "; do not delete or shrink source topics under an existing application ID");
+            }
+            return required;
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof RetriableException) {
+                Log.warn(LOG, Attrs.event(Events.KAFKA_CONNECT).exception(e.getCause()),
+                        "Cannot verify discovery changelog partitions yet");
+                return 0;
+            }
+            throw new IllegalStateException("Cannot provision discovery changelog " + topic
+                    + "; check Describe/Create/Alter topic permissions", e.getCause());
+        } catch (java.util.concurrent.TimeoutException e) {
+            Log.warn(LOG, Attrs.event(Events.KAFKA_CONNECT).exception(e),
+                    "Timed out verifying discovery changelog partitions");
+            return 0;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } finally {
+            admin.close(Duration.ofSeconds(5));
+        }
+    }
+
     public static Topology buildTopology() {
         StreamsBuilder builder = new StreamsBuilder();
 
@@ -1169,27 +1275,25 @@ public class PartitionDedupApp {
                 .withLoggingEnabled(Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_COMPACT));
         builder.addStateStore(gapStoreBuilder);
 
-        // Parse RAW_TOPICS env
-        String[] inputTopics = RAW_TOPICS.split(",");
-        List<String> topicList = new ArrayList<>();
-        for (String t : inputTopics) {
-            String trimmed = t.trim();
-            if (!trimmed.isEmpty())
-                topicList.add(trimmed);
-        }
-        if (topicList.isEmpty()) {
-            throw new IllegalArgumentException("No input topics specified in RAW_TOPICS");
-        }
-
-        // One stream per topic, then merge them
-        List<KStream<String, byte[]>> streams = new ArrayList<>();
-        for (String topic : topicList) {
-            streams.add(builder.stream(topic, Consumed.with(Serdes.String(), Serdes.ByteArray())));
-        }
-
-        KStream<String, byte[]> mergedSource = streams.get(0);
-        for (int i = 1; i < streams.size(); i++) {
-            mergedSource = mergedSource.merge(streams.get(i));
+        KStream<String, byte[]> mergedSource;
+        if (RAW_TOPIC_DISCOVERY) {
+            mergedSource = builder.stream(rawTopicPattern(),
+                    Consumed.with(Serdes.String(), Serdes.ByteArray())
+                            .withOffsetResetPolicy(Topology.AutoOffsetReset.EARLIEST));
+        } else {
+            List<KStream<String, byte[]>> streams = new ArrayList<>();
+            for (String topic : RAW_TOPICS.split(",")) {
+                if (!topic.trim().isEmpty()) {
+                    streams.add(builder.stream(topic.trim(), Consumed.with(Serdes.String(), Serdes.ByteArray())));
+                }
+            }
+            if (streams.isEmpty()) {
+                throw new IllegalArgumentException("No input topics specified in RAW_TOPICS");
+            }
+            mergedSource = streams.get(0);
+            for (int i = 1; i < streams.size(); i++) {
+                mergedSource = mergedSource.merge(streams.get(i));
+            }
         }
 
         // Send merged stream to the processor
@@ -1209,6 +1313,25 @@ public class PartitionDedupApp {
         return topology;
     }
 
+    private static java.util.regex.Pattern rawTopicPattern() {
+        if (!SOURCE_ID_ENABLED) {
+            throw new IllegalArgumentException("A RAW_TOPICS wildcard requires SOURCE_ID_ENABLED=true");
+        }
+        if (!RAW_TOPIC_PREFIX.matches("[A-Za-z0-9._-]+")) {
+            throw new IllegalArgumentException("RAW_TOPIC_PREFIX must be a nonempty Kafka topic prefix");
+        }
+        String selection = RAW_TOPICS.trim();
+        String prefix = selection.substring(0, selection.length() - 1);
+        if (!prefix.startsWith(RAW_TOPIC_PREFIX + "-")) {
+            throw new IllegalArgumentException(
+                    "RAW_TOPICS wildcard must stay within the RAW_TOPIC_PREFIX + '-' source namespace");
+        }
+        return java.util.regex.Pattern.compile("^(?!(?:"
+                + java.util.regex.Pattern.quote(CLEAN_TOPIC) + "|" + java.util.regex.Pattern.quote(GAP_TOPIC)
+                + ")$)(?!" + java.util.regex.Pattern.quote(APPLICATION_ID + "-") + ")"
+                + java.util.regex.Pattern.quote(prefix) + ".*$");
+    }
+
     /**
      * Transformer that performs per-partition dedup via a state store and consults
      * a GapDetector.
@@ -1221,6 +1344,8 @@ public class PartitionDedupApp {
         private static final Logger LOG = LoggerFactory.getLogger(DedupAndGapProcessor.class);
         private final long windowSize;
         private final int maxWindows;
+        private final boolean sourceIdsEnabled;
+        private final String rawTopicPrefix;
 
         private org.apache.kafka.streams.processor.api.ProcessorContext<String, byte[]> context;
         private KeyValueStore<String, byte[]> gapStore;
@@ -1245,8 +1370,14 @@ public class PartitionDedupApp {
         private static final ObjectMapper REPORT_MAPPER = new ObjectMapper();
 
         public DedupAndGapProcessor() {
+            this(SOURCE_ID_ENABLED, RAW_TOPIC_PREFIX);
+        }
+
+        DedupAndGapProcessor(boolean sourceIdsEnabled, String rawTopicPrefix) {
             this.windowSize = WINDOW_SIZE;
             this.maxWindows = MAX_WINDOWS;
+            this.sourceIdsEnabled = sourceIdsEnabled;
+            this.rawTopicPrefix = rawTopicPrefix;
             // Register DynamicMBean for gapDetectors
             Log.info(LOG, Attrs.event(Events.STATS_REPORT), "Registering Processor MBean");
             JmxSupport.registerProcessorMBean(this);
@@ -1408,7 +1539,18 @@ public class PartitionDedupApp {
             if (key == null)
                 return; // nothing we can do
             String[] parts = key.split("_");
-            if (parts.length != 3) {
+            if (sourceIdsEnabled && parts.length == 4 && !context.recordMetadata().isPresent()) {
+                throw new IllegalStateException("Cannot classify source identity without input topic metadata: " + key);
+            }
+            String inputTopic = context.recordMetadata().map(metadata -> metadata.topic()).orElse("");
+            boolean sourceIdentity = sourceIdsEnabled && inputTopic.startsWith(rawTopicPrefix + "-");
+            if (sourceIdentity && parts.length != 4) {
+                throw new IllegalArgumentException("Invalid source identity " + key + " in raw topic " + inputTopic);
+            }
+            if (sourceIdentity && !inputTopic.equals(rawTopicPrefix + "-" + parts[0] + "-" + parts[1])) {
+                throw new IllegalArgumentException("Source identity " + key + " does not match raw topic " + inputTopic);
+            }
+            if (parts.length != 3 && !sourceIdentity) {
                 // Non-standard keys are expected for internal passthrough records
                 Log.trace(LOG, Attrs.event(Events.MESSAGE_DELIVER), "Non-standard key passthrough key='{}', partsCount={}",
                         key,
@@ -1423,19 +1565,27 @@ public class PartitionDedupApp {
                 }
                 return;
             }
-            String topic = parts[0];
+            String topic = sourceIdentity ? parts[0] + "_" + parts[1] : parts[0];
+            int partitionIndex = sourceIdentity ? 2 : 1;
+            int offsetIndex = sourceIdentity ? 3 : 2;
             int partition;
             long offset;
             try {
-                partition = Integer.parseInt(parts[1]);
-                offset = Long.parseLong(parts[2]);
-            } catch (Exception e) {
+                partition = Integer.parseInt(parts[partitionIndex]);
+                offset = Long.parseLong(parts[offsetIndex]);
+                if (sourceIdentity && (partition < 0 || offset < 0)) {
+                    throw new NumberFormatException("partition and offset must be non-negative");
+                }
+            } catch (NumberFormatException e) {
+                if (sourceIdentity) {
+                    throw new IllegalArgumentException("Invalid source identity " + key + " in raw topic " + inputTopic, e);
+                }
                 // Non-standard keys are expected for internal passthrough records
                 Log.trace(LOG, Attrs.event(Events.MESSAGE_DELIVER),
                         "Non-standard key passthrough key='{}' (partitionPart='{}', offsetPart='{}', reason='{}')",
                         key,
-                        parts[1],
-                        parts[2],
+                        parts[partitionIndex],
+                        parts[offsetIndex],
                         e.getMessage());
                 totalNonStandardKeyPassthrough.merge(this.partition, 1L, Long::sum);
                 // Don't forward empty payloads even for non-standard keys

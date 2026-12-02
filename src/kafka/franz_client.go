@@ -11,6 +11,7 @@ import (
 )
 
 type ConsumerSettings struct {
+	TopicPattern         bool
 	FetchDefaultBytes    int32
 	FetchMaxBytes        int32
 	ChannelBufferSize    int

@@ -6053,7 +6053,7 @@ printed path; `-pause` retains both containers and artifacts.
 
 ### Purpose and run
 
-Verify that downstream started before its local Kafka waits with WARN retries,
+Verify that downstream started before its local Kafka waits with ERROR retries,
 recovers without a process restart, and can be stopped cleanly while waiting.
 
 ```bash
@@ -6067,15 +6067,17 @@ explicitly starts downstream without dependencies or a restart policy.
 
 ### Assertions
 
-1. With Kafka absent, require at least two producer-unavailable WARN records
-   and no FATAL/PANIC. Use `kafkaRetryInterval=500` for this test.
+1. With Kafka absent, require at least two producer-unavailable ERROR records
+   and no FATAL/PANIC. Use `kafkaRetryInterval=500` and disable repeat suppression
+   for this test.
 2. Start Kafka, initialize topics, and require producer connection and transport
    listener startup. The downstream container's process start timestamp must
    remain unchanged and restart count must remain zero.
 3. Start a random-source upstream and consume actual `Random message` payload
    from Kafka, proving downstream producer recovery.
 4. For a separate shutdown control, recreate downstream targeting a closed local
-   port with `kafkaRetryInterval=60000`. Once it enters the retry wait, send
+   port with `kafkaRetryInterval=60000`. Once `Retrying in 60000 ms` confirms it
+   has entered the retry wait, send
    SIGTERM and require exit code 0 within ten seconds, the startup-canceled
    message, and no FATAL/PANIC.
 
@@ -6650,8 +6652,10 @@ ICMP or acknowledgment.
 An isolated upstream-to-downstream UDP pipeline uses separate two-broker
 Kafka clusters and the deduplicator. After four baseline records, the test
 stops both downstream Kafka brokers while leaving upstream Kafka running.
-It sends five more records and verifies that downstream reports all five
-Kafka write failures. After restarting downstream Kafka, four later records
+It sends five more records and verifies that downstream's aggregated ERROR
+diagnostic accounts for five dropped events, including any discarded queued
+records. The test uses a one-second repeat interval rather than requiring a
+log line for each event. After restarting downstream Kafka, four later records
 make the missing offsets detectable.
 
 The test checks that `create` exports exactly the five outage offsets and
@@ -6890,3 +6894,31 @@ them with `TC54_DATAGRAMS_PER_SECOND` and `TC54_BYTES_PER_SECOND`;
 one budget across all sending threads, including fragments and control
 datagrams, with a default burst of 32 datagrams and at most 64 KiB of payload.
 Pacing does not change `eps` or require a return path across the diode.
+
+## TC-55 — Source separation and scoped resend
+
+* Runner: `./run-testcases.sh --log-dir tmp/logs 55`
+* No UDP calibration or exposed host Kafka ports; does not support `-pause`.
+
+Compiles Linux upstream/resend binaries and focused Go test binaries. Isolated
+Docker tests verify source-ID configuration and stable generated identities,
+the exact confirmation gate, startup/discovered-topic underscore rejection,
+normal/encrypted/empty/lost-event IDs, source routing, and bundle scoping.
+One-to-one upstream topic translations are reversed for resend reads and
+restored in retransmitted IDs.
+
+A dedicated Kafka broker verifies default raw-topic creation, growth from two
+to five partitions, and actual persistence in partition 4. A real upstream
+Kafka-to-UDP-to-downstream-handler-to-Kafka flow starts two upstream processes
+before the source topic exists. They read identical source offsets under two
+different IDs and must land in different raw topics. An actual resend binary
+replays only its source's entry from a mixed-source bundle. A separate consumer
+test discovers a topic created after startup and reads its retained record.
+
+Deduplicator discovery, missing-gap-topic startup, raw partition growth,
+changelog expansion, cold restore and active-owner failover are covered by
+TC-46. Run both cases, and the full Linux suite, before production enablement.
+The focused Linux tests also inject 10,000 producer failures with changing
+topics, IDs and error causes: queued events must be discarded, producer
+admission must have a deadline, and failures must produce an initial
+ERROR plus a repeat summary rather than per-event log output.
