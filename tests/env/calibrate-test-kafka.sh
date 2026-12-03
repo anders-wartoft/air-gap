@@ -68,6 +68,14 @@ fi
 CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "$work/airgap-load" ./tests/env/lib/loadgen
 IFS=, read -r -a upstream_candidates <<<"$upstream"
 IFS=, read -r -a downstream_candidates <<<"$downstream"
+IFS=, read -r -a ack_candidates <<<"$ack_modes"
+IFS=, read -r -a window_candidates <<<"$ack_windows"
+completed_trials=0
+total_trials=$(( repeats * ${#upstream_candidates[@]} * ${#downstream_candidates[@]} * (1 + ${#ack_candidates[@]} * ${#window_candidates[@]}) ))
+calibration_progress() {
+    local tenths=$(( completed_trials * 1000 / total_trials ))
+    printf '%d,%d%% Kafka calibration complete' "$(( tenths / 10 ))" "$(( tenths % 10 ))"
+}
 # Rotate candidate order between repetitions to reduce fixed-order warm-cache bias.
 for (( repetition=1; repetition<=repeats; repetition++ )); do
     for (( u=0; u<${#upstream_candidates[@]}; u++ )); do
@@ -77,7 +85,7 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
             trial="$results/legacy/u$poll-d$batch-r$repetition"
             [[ ! -e "$trial" ]] || { echo "Kafka calibration: trial already exists: $trial; use a fresh results directory" >&2; exit 2; }
             mkdir "$trial"
-            echo "Kafka calibration: upstream=$poll downstream=$batch repetition=$repetition/$repeats"
+            echo "Kafka calibration: upstream=$poll downstream=$batch repetition=$repetition/$repeats $(calibration_progress)"
             if ! AIRGAP_TEST_LOG_DIR="$trial" TC52_BIN_DIR="$work" TC52_LOAD_BIN="$work/airgap-load" \
                 TC52_PROTOCOLS=tcp TC52_TCP_ACK_MODE=0 TC52_TCP_ACK_MAX_IN_FLIGHT=256 \
                 TC52_ACK_COMPARISON=0 TC52_PACING_COMPARISON=0 TC52_KAFKA_POLL_SIZE="$poll" \
@@ -89,12 +97,11 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
                 echo "Kafka calibration: trial failed; no recommendation. Evidence: $trial" >&2
                 exit 1
             fi
+            completed_trials=$(( completed_trials + 1 ))
         done
     done
 done
 python3 "$HERE/lib/kafka-calibration.py" "$results/legacy" "$upstream" "$downstream" "$repeats" "$duration"
-IFS=, read -r -a ack_candidates <<<"$ack_modes"
-IFS=, read -r -a window_candidates <<<"$ack_windows"
 for (( repetition=1; repetition<=repeats; repetition++ )); do
     for (( u=0; u<${#upstream_candidates[@]}; u++ )); do
         poll="${upstream_candidates[$(( (u + repetition - 1) % ${#upstream_candidates[@]} ))]}"
@@ -106,7 +113,7 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
                     ack_window="${window_candidates[$(( (w + repetition - 1) % ${#window_candidates[@]} ))]}"
                     trial="$results/confirmed/a$ack-u$poll-d$batch-w$ack_window-r$repetition"
                     mkdir "$trial"
-                    echo "Confirmed TCP calibration: upstream=$poll downstream=$batch tcpAckMode=$ack window=$ack_window repetition=$repetition/$repeats"
+                    echo "Confirmed TCP calibration: upstream=$poll downstream=$batch tcpAckMode=$ack window=$ack_window repetition=$repetition/$repeats $(calibration_progress)"
                     if ! AIRGAP_TEST_LOG_DIR="$trial" TC52_BIN_DIR="$work" TC52_LOAD_BIN="$work/airgap-load" \
                         TC52_PROTOCOLS=tcp TC52_TCP_ACK_MODE="$ack" TC52_TCP_ACK_MAX_IN_FLIGHT="$ack_window" \
                         TC52_ACK_COMPARISON=0 TC52_PACING_COMPARISON=0 TC52_KAFKA_POLL_SIZE="$poll" \
@@ -118,6 +125,7 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
                         echo "Confirmed TCP calibration: trial failed; no complete recommendation. Evidence: $trial" >&2
                         exit 1
                     fi
+                    completed_trials=$(( completed_trials + 1 ))
                 done
             done
         done
@@ -130,3 +138,4 @@ unset AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE AIRGAP_DOWNSTREAM_BATCH_SIZE AIR
 airgap_load_kafka_calibration "$results"
 airgap_load_ack_calibration "$results"
 python3 "$HERE/lib/calibration-file.py" save "$results/calibration.json"
+echo "Kafka calibration: $(calibration_progress)"

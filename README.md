@@ -1414,7 +1414,9 @@ that can be limited by the load generator rather than the applications.
 UDP pacing calibration or any runnable testcase. The terminal and live
 `overview.log` report when Kafka calibration starts, its selected parameters,
 and the effective batch defaults. Completed Kafka and UDP calibrations also
-report their elapsed durations. Trial progress is streamed to the terminal;
+report their elapsed durations. Trial progress includes the percentage of
+successfully completed trials across both Kafka calibration stages, and is
+streamed to the terminal;
 `kafka-calibration/preflight.log` and a fresh `kafka-calibration/run.*/results/`
 directory retain the evidence. Reusing the batch log directory does not reuse
 old recommendations. Allow several minutes for the default sweep.

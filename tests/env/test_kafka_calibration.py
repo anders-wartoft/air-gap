@@ -2,6 +2,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -39,6 +41,59 @@ class KafkaCalibrationTests(unittest.TestCase):
         directory = self.root / f"a{mode}-u{poll}-d{batch}-w{window}-r{repeat}"
         path.parents[1].rename(directory)
         return directory / "tc52.fixture/tcp"
+
+    def run_progress_calibration(self, fail_trial=None, repeats="2", modes="32,128"):
+        directory = self.root / "project/tests/env"
+        (directory / "lib").mkdir(parents=True)
+        shutil.copy2(HERE / "calibrate-test-kafka.sh", directory)
+        for name in ("kafka-calibration.sh", "kafka-calibration.py", "calibration-file.py"):
+            shutil.copy2(HERE / "lib" / name, directory / "lib")
+        (directory / "lib/docker-test.sh").write_text("")
+        (directory / "tc52-kafka-transport-stress-test.sh").write_text(
+            'set -e\n'
+            'printf "trial\\n" >> "$FAKE_CALLS"\n'
+            'if [[ "$(wc -l < "$FAKE_CALLS" | tr -d " ")" == "${FAIL_TRIAL:-}" ]]; then exit 1; fi\n'
+            'mkdir -p "$AIRGAP_TEST_LOG_DIR/tc52.fixture/tcp"\n'
+            'printf \'{"delivered_eps":1000,"measurement_seconds":10,"source_acknowledged":10100,'
+            '"total_delivered":10100,"measured_records":10000,"outstanding":0,"p99_latency_ms":25}\\n\' '
+            '> "$AIRGAP_TEST_LOG_DIR/tc52.fixture/tcp/summary.json"\n'
+            'printf "0\\n" > "$AIRGAP_TEST_LOG_DIR/tc52.fixture/tcp/driver-exit.txt"\n'
+        )
+        binaries = self.root / "stubs"
+        binaries.mkdir()
+        for name, body in (("docker", 'printf "amd64\\n"\n'), ("go", "exit 0\n")):
+            executable = binaries / name
+            executable.write_text("#!/usr/bin/env bash\n" + body)
+            executable.chmod(0o755)
+        environment = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}",
+                           FAKE_CALLS=str(self.root / "calls"), KAFKA_CALIBRATION_UPSTREAM="32",
+                           KAFKA_CALIBRATION_DOWNSTREAM="32,128", KAFKA_CALIBRATION_ACK_MODES=modes,
+                           KAFKA_CALIBRATION_ACK_WINDOWS="256,512", KAFKA_CALIBRATION_REPEATS=repeats,
+                           KAFKA_CALIBRATION_DURATION="10", KAFKA_CALIBRATION_WARMUP="0")
+        environment.pop("KAFKA_CALIBRATION_ACK_WINDOW", None)
+        environment.pop("FAIL_TRIAL", None)
+        if fail_trial is not None:
+            environment["FAIL_TRIAL"] = str(fail_trial)
+        return subprocess.run(
+            ["bash", str(directory / "calibrate-test-kafka.sh"), str(self.root / "results")],
+            env=environment, capture_output=True, text=True, timeout=15,
+        )
+
+    def test_progress_counts_both_stages_all_dimensions_and_repetitions(self):
+        result = self.run_progress_calibration()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        percentages = re.findall(r"(\d+,\d)% Kafka calibration complete", result.stdout)
+        self.assertEqual(percentages, [f"{number},0" for number in range(0, 101, 5)])
+        confirmed = next(line for line in result.stdout.splitlines() if line.startswith("Confirmed TCP calibration:"))
+        self.assertIn("20,0% Kafka calibration complete", confirmed)
+        self.assertTrue((self.root / "results/calibration.json").is_file())
+
+    def test_failed_trial_is_not_counted_as_complete(self):
+        result = self.run_progress_calibration(fail_trial=2, repeats="1", modes="32")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        percentages = re.findall(r"(\d+,\d)% Kafka calibration complete", result.stdout)
+        self.assertEqual(percentages, ["0,0", "16,6"])
+        self.assertFalse((self.root / "results/calibration.json").exists())
 
     def test_selects_smallest_settings_within_five_percent_of_fastest_median(self):
         for poll, batch, rates in [(32, 32, [960, 960, 50]), (32, 128, [1000, 1000, 2000]),
