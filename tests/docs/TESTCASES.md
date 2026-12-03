@@ -6801,6 +6801,8 @@ selection, before ACK batch size. Positive modes never compete against
 legacy delivery. The batch runner can atomically
 save editable profiles with `--save-calibration [PATH]` and skip both Kafka
 and UDP preflights with `--load-calibration [PATH]` (default `calibration.json`).
+Saving always runs full Kafka and UDP calibration regardless of testcase
+selection; the file is replaced only after both succeed.
 See [saving and reusing calibration](../../README.md#saving-and-reusing-testcase-calibration)
 for JSON validation and override precedence.
 
@@ -7093,6 +7095,9 @@ as legacy. Overrides: `TC59_ACK_KAFKA_POLL_SIZE`, `TC59_ACK_BATCH_SIZE`,
 ./run-testcases.sh --load-calibration ./tmp/calibration.json 59
 TC52_DURATION=30 TC52_WARMUP=3 ./run-testcase.sh 59
 ```
+
+Saving with only TC-59 selected still calibrates UDP for reuse by other
+testcases. TC-59 itself does not use UDP pacing.
 
 For an ACK-mode-only comparison, match confirmed poll/buffer overrides to
 `TC52_KAFKA_POLL_SIZE` / `TC52_BATCH_SIZE`. Otherwise the table compares tuned

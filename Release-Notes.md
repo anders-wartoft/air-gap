@@ -31,7 +31,9 @@
 - Added editable, versioned calibration JSON and batch
   `--save-calibration [PATH]` / `--load-calibration [PATH]` flags (default
   `calibration.json`). Loading validates before container cleanup and skips
-  both Kafka and UDP calibration; saving atomically replaces the file.
+  both Kafka and UDP calibration. Saving always runs full Kafka and UDP
+  calibration regardless of testcase selection, and atomically replaces the
+  file only after both succeed.
 - Added TC-59: sequential legacy/confirmed TCP profiles with a detailed
   throughput/latency/settings table and CSV, requiring complete delivery.
 - Fixed an ACK-credit admission race: peers could receive an ACK before its

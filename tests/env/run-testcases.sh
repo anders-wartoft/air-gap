@@ -7,7 +7,7 @@
 #   --json PATH    write per-case codes/status/duration/reason as JSON
 #   --junit PATH   write a JUnit XML report (can be combined with --json)
 #   --log-dir DIR  retain per-case logs and live overview.log in DIR
-#   --save-calibration [PATH]  save effective profiles (default: calibration.json)
+#   --save-calibration [PATH]  calibrate Kafka/UDP and save (default: calibration.json)
 #   --load-calibration [PATH]  load edited profiles and skip all calibration
 # These options are mutually exclusive; --option=PATH is also supported.
 # UDP pacing is calibrated once per batch and used as a fallback for UDP
@@ -513,10 +513,8 @@ overview_case() {
 unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS AIRGAP_TEST_KAFKA_POLL_SIZE AIRGAP_TEST_KAFKA_BATCH_SIZE
 unset AIRGAP_TEST_ACK_KAFKA_POLL_SIZE AIRGAP_TEST_ACK_BATCH_SIZE AIRGAP_TEST_TCP_ACK_MODE AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT
 require_udp=0
-has_runnable=0
 for id in "${IDS[@]}"; do
     tc_has_auto_exit "$id" || continue
-    has_runnable=1
     if tc_uses_calibrated_pacing "$id"; then require_udp=1; fi
 done
 if [[ -n "$LOAD_CALIBRATION" ]]; then
@@ -526,15 +524,15 @@ if [[ -n "$LOAD_CALIBRATION" ]]; then
     fi
 fi
 if [[ -n "$SAVE_CALIBRATION" ]]; then
-    if (( ! has_runnable )) || ! mkdir -p "$(dirname "$SAVE_CALIBRATION")" ||
+    if ! mkdir -p "$(dirname "$SAVE_CALIBRATION")" ||
         [[ -d "$SAVE_CALIBRATION" || ! -w "$(dirname "$SAVE_CALIBRATION")" ]]; then
-        echo "run-testcases: cannot save calibration for this selection/path: $SAVE_CALIBRATION" >&2
+        echo "run-testcases: cannot save calibration to path: $SAVE_CALIBRATION" >&2
         exit 2
     fi
 fi
 
 for id in "${IDS[@]}"; do
-    tc_has_auto_exit "$id" || continue
+    [[ -n "$SAVE_CALIBRATION" ]] || tc_has_auto_exit "$id" || continue
     echo "runner: stopping and removing all airgap-tc* containers before the batch"
     overview "  Container cleanup: stopping and removing all airgap-tc* containers"
     if ! containers="$(docker ps -a --filter 'name=^/airgap-tc' --format '{{.ID}} {{.Names}}')"; then
@@ -559,7 +557,7 @@ for id in "${IDS[@]}"; do
 done
 
 for id in "${IDS[@]}"; do
-    tc_has_auto_exit "$id" || continue
+    [[ -n "$SAVE_CALIBRATION" ]] || tc_has_auto_exit "$id" || continue
     if [[ -z "$LOAD_CALIBRATION" ]]; then
         calibration_dir="$CASE_LOGDIR/kafka-calibration"
         mkdir -p "$calibration_dir"
@@ -597,7 +595,7 @@ for id in "${IDS[@]}"; do
     break
 done
 for id in "${IDS[@]}"; do
-    if tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; then
+    if [[ -n "$SAVE_CALIBRATION" ]] || { tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; }; then
         if [[ -n "$LOAD_CALIBRATION" ]]; then
             message="UDP calibration: loaded ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst; $AIRGAP_TEST_NUM_WORKERS workers)"
             echo "$message"

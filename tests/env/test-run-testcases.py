@@ -138,6 +138,43 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertNotIn("calibration: completed in", (self.root / "loaded/overview.log").read_text())
         self.assertEqual((self.runner / "worker-calls").read_text().splitlines()[-2:], ["1=2", "3=2"])
 
+    def test_saving_tc59_calibrates_udp_without_enabling_testcase_pacing(self):
+        shutil.copy2(HERE / "testcases/59.env", self.runner / "testcases/59.env")
+        saved = self.run_batch("--save-calibration", "tuning.json", "--log-dir", "saved", "59")
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        document = json.loads((self.root / "tuning.json").read_text())
+        self.assertEqual(document["udp"], dict(datagramsPerSecond=10000, bytesPerSecond=14000000,
+                                               burstDatagrams=32, numWorkers=4))
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), ["kafka", "udp=128,32"])
+        self.assertEqual((self.runner / "pacing-calls").read_text().splitlines(), ["preflight", "59="])
+        self.assertLess(saved.stdout.index("UDP calibration: completed"), saved.stdout.index("Calibration saved:"))
+        self.assertLess(saved.stdout.index("Calibration saved:"), saved.stdout.index("running testcase 59"))
+        loaded = self.run_batch("--load-calibration", "tuning.json", "1,59")
+        self.assertEqual(loaded.returncode, 0, loaded.stdout + loaded.stderr)
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), ["kafka", "udp=128,32"])
+        self.assertEqual((self.runner / "pacing-calls").read_text().splitlines(),
+                         ["preflight", "59=", "1=10000,14000000,32", "59="])
+
+    def test_saving_skip_only_selection_still_runs_full_calibration(self):
+        saved = self.run_batch("--save-calibration", "tuning.json", "16,17")
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        self.assertIsNotNone(json.loads((self.root / "tuning.json").read_text())["udp"])
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), ["kafka", "udp=128,32"])
+        self.assertFalse((self.runner / "calls").exists())
+        self.assertIn("stopping and removing all airgap-tc* containers", saved.stdout)
+
+    def test_failed_udp_calibration_when_saving_tc59_preserves_existing_file(self):
+        shutil.copy2(HERE / "testcases/59.env", self.runner / "testcases/59.env")
+        (self.runner / "calibrate-test-udp.sh").write_text("exit 7\n")
+        path = self.root / "tuning.json"
+        path.write_text("previous calibration\n")
+        failed = self.run_batch("--save-calibration", "tuning.json", "--log-dir", "failed", "59")
+        self.assertEqual(failed.returncode, 2, failed.stdout + failed.stderr)
+        self.assertIn("UDP calibration failed", failed.stderr)
+        self.assertIn("UDP calibration: FAILED", (self.root / "failed/overview.log").read_text())
+        self.assertFalse((self.runner / "calls").exists())
+        self.assertEqual(path.read_text(), "previous calibration\n")
+
     def test_default_calibration_filename_and_invalid_files_do_not_start_cases(self):
         with (self.runner / "testcases/03.env").open("a") as manifest:
             manifest.write("TC_UDP_CALIBRATION=0\n")
@@ -145,7 +182,9 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
         path = self.root / "calibration.json"
         document = json.loads(path.read_text())
-        self.assertIsNone(document["udp"])
+        self.assertIsNotNone(document["udp"])
+        document["udp"] = None
+        path.write_text(json.dumps(document))
         valid = self.run_batch("--load-calibration", "3")
         self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
         before = (self.runner / "calls").read_text()

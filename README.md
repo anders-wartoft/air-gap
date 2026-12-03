@@ -1451,7 +1451,11 @@ Both flags accept an optional path (also `--save-calibration=PATH` or
 calling directory. They are mutually exclusive. Loading skips **both Kafka
 and UDP calibration**, but normal testcase execution and container cleanup
 still occur. Invalid files are rejected before any containers are removed.
-Saving atomically replaces the file after calibration, before testcases run.
+Saving always runs full legacy TCP, confirmed TCP and UDP pacing/worker
+calibration, regardless of the selected testcases (including TC-59 alone or
+a manual-only selection). It atomically replaces the file only after all
+calibrations succeed, before testcases run. Testcase-specific UDP pacing
+exceptions remain unchanged.
 
 The JSON is manually editable. For example (illustrative values, not a
 capacity recommendation):
@@ -1478,9 +1482,10 @@ capacity recommendation):
 All keys are required; unknown/duplicate keys and non-integer values are
 rejected. Poll limits are 1..65536, buffers 1..512, positive ACK modes/windows
 1..65535, UDP bursts 1..256 and workers 1..128. UDP rates must be positive
-integers fitting the runtime's signed integer range. `udp` can be `null` when
-the saved selection did not require UDP calibration; such a file cannot load
-for testcases requiring calibrated UDP pacing.
+integers fitting the runtime's signed integer range. Older files and standalone
+Kafka calibration profiles can have `udp: null`; such a file cannot load for
+testcases requiring calibrated UDP pacing. Batch `--save-calibration` always
+writes a complete UDP profile.
 
 Existing testcases retain their delivery modes. The positive profile is used
 by TC-59 only; it does not silently enable ACKs elsewhere. Explicit role
