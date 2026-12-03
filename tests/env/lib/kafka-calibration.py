@@ -91,19 +91,22 @@ def recommend(root, upstream, downstream, repeats, duration):
     return selected
 
 
-def recommend_ack(root, upstream, downstream, modes, repeats, duration, window):
+def recommend_ack(root, upstream, downstream, modes, repeats, duration, windows):
     if not modes or any(type(mode) is not int or not 1 <= mode <= 65535 for mode in modes):
         raise ValueError("confirmed calibration requires positive ACK modes; legacy mode is a separate profile")
+    if not windows or any(type(window) is not int or not 1 <= window <= 65535 for window in windows):
+        raise ValueError("confirmed calibration requires in-flight windows in 1..65535")
     rows = []
     for poll in upstream:
         for batch in downstream:
             for mode in modes:
-                measurements = [read_trial(root / f"a{mode}-u{poll}-d{batch}-r{repeat}", duration)
-                                for repeat in range(1, repeats + 1)]
-                rows.append((poll, batch, mode, window, statistics.median(rate for rate, _ in measurements),
-                             max(latency for _, latency in measurements)))
+                for window in windows:
+                    measurements = [read_trial(root / f"a{mode}-u{poll}-d{batch}-w{window}-r{repeat}", duration)
+                                    for repeat in range(1, repeats + 1)]
+                    rows.append((poll, batch, mode, window, statistics.median(rate for rate, _ in measurements),
+                                 max(latency for _, latency in measurements)))
     fastest = max(row[4] for row in rows)
-    selected = min((row for row in rows if row[4] >= fastest * 0.95), key=lambda row: (row[0], row[1], row[2]))
+    selected = min((row for row in rows if row[4] >= fastest * 0.95), key=lambda row: (row[0], row[1], row[3], row[2]))
     with (root / "ack-comparison.csv").open("w", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(("kafkaChannelBufferSize", "batchSize", "tcpAckMode", "tcpAckMaxInFlight",
@@ -122,7 +125,8 @@ def main(args):
     if len(args) == 8 and args[0] == "--ack":
         selected = recommend_ack(Path(args[1]), [int(n) for n in args[2].split(",")],
                                  [int(n) for n in args[3].split(",")],
-                                 [int(n) for n in args[4].split(",")], int(args[5]), int(args[6]), int(args[7]))
+                                 [int(n) for n in args[4].split(",")], int(args[5]), int(args[6]),
+                                 [int(n) for n in args[7].split(",")])
         print(f"Confirmed TCP calibration: kafkaChannelBufferSize={selected[0]}, batchSize={selected[1]}, "
               f"tcpAckMode={selected[2]}, tcpAckMaxInFlight={selected[3]}, median={selected[4]:.0f} delivered events/s")
         return

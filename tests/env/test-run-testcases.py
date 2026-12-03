@@ -35,7 +35,7 @@ class BatchRunnerTests(unittest.TestCase):
             'mkdir -p "$1"\n'
             'printf "kafkaChannelBufferSize=128\\n" > "$1/upstream.properties"\n'
             'printf "batchSize=32\\n" > "$1/downstream.properties"\n'
-            'printf "kafkaChannelBufferSize=512\\nbatchSize=32\\ntcpAckMode=64\\ntcpAckMaxInFlight=256\\n" > "$1/confirmed.properties"\n'
+            'printf "kafkaChannelBufferSize=512\\nbatchSize=32\\ntcpAckMode=64\\ntcpAckMaxInFlight=1024\\n" > "$1/confirmed.properties"\n'
             'echo "Kafka calibration trial progress"\n'
         )
         (self.runner / "calibrate-test-udp.sh").write_text(
@@ -98,6 +98,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         path = self.root / "tuning/calibration.json"
         document = json.loads(path.read_text())
+        self.assertEqual(document["confirmedTcp"]["tcpAckMaxInFlight"], 1024)
         document["legacyTcp"]["kafkaChannelBufferSize"] = 64
         document["confirmedTcp"]["tcpAckMode"] = 128
         document["udp"]["numWorkers"] = 2
@@ -107,7 +108,7 @@ class BatchRunnerTests(unittest.TestCase):
         second = self.run_batch("--load-calibration", str(path), "--log-dir", "loaded", "1,3")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual((self.runner / "kafka-calls").read_text().splitlines(), ["1=64,32", "3=64,32"])
-        self.assertEqual((self.runner / "ack-calls").read_text().splitlines(), ["1=512,32,128,256", "3=512,32,128,256"])
+        self.assertEqual((self.runner / "ack-calls").read_text().splitlines(), ["1=512,32,128,1024", "3=512,32,128,1024"])
         self.assertNotIn("preflight", (self.runner / "pacing-calls").read_text())
         self.assertFalse((self.runner / "calibration-order").exists())
         self.assertIn("all calibration skipped", (self.root / "loaded/overview.log").read_text())

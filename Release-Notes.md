@@ -20,10 +20,14 @@
 - TC-52 accepts `TC52_TCP_ACK_MODE` for sustained TCP/TLS comparisons and
   checks that both endpoints activate the requested mode. Kafka buffering
   calibration retains legacy mode in its first stage and adds a separate
-  positive ACK-mode/poll-size/buffer sweep with a configurable fixed in-flight
-  window. Confirmed buffers are selected independently of the legacy winner
+  positive ACK-mode/poll-size/buffer/in-flight-window sweep (default windows:
+  256/512/1024/4096). Confirmed buffers are selected independently of the legacy winner
   to avoid timer-flush bottlenecks when the buffer exceeds the ACK window.
   Existing testcase delivery modes are unchanged.
+- ACK window selection prefers smaller windows within 5% of fastest median
+  throughput. `KAFKA_CALIBRATION_ACK_WINDOWS` configures the sweep; the existing
+  singular setting retains fixed-window comparisons. The selected window is
+  included in saved calibration JSON and the TC-59 table.
 - Added editable, versioned calibration JSON and batch
   `--save-calibration [PATH]` / `--load-calibration [PATH]` flags (default
   `calibration.json`). Loading validates before container cleanup and skips

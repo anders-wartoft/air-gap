@@ -1357,8 +1357,9 @@ This first stage uses legacy `tcpAckMode=0`.
 A second, separate Kafka-confirmed stage compares positive ACK modes (default
 `32,128`), upstream poll limits and downstream buffers independently of the
 legacy winner. Both stages use the same poll/buffer candidate lists. The
-confirmed stage uses `acks=all` and a fixed 256-event ACK window. It selects the
-smallest poll limit, then smallest buffer, then smallest ACK mode within 5% of the fastest median
+confirmed stage uses `acks=all` and sweeps ACK windows of `256,512,1024,4096`.
+It selects the smallest poll limit, then smallest buffer, then smallest
+in-flight window, then smallest ACK mode within 5% of the fastest median
 confirmed-delivery EPS. Mode `0` never competes with positive modes: weaker
 delivery guarantees cannot win just by being faster.
 
@@ -1393,8 +1394,21 @@ upstream and 1..512 downstream. Repetitions are 1..5, duration 1..99 seconds,
 warmup 0..9 seconds. An optional second argument supplies existing Linux
 upstream/downstream binaries, as with the UDP calibration script.
 `KAFKA_CALIBRATION_ACK_MODES` supplies up to six increasing positive modes
-(1..65535); `KAFKA_CALIBRATION_ACK_WINDOW` sets one fixed window (1..65535).
-The ACK window itself is not swept.
+(1..65535); `KAFKA_CALIBRATION_ACK_WINDOWS` supplies up to six increasing
+windows (1..65535). For example:
+
+```sh
+KAFKA_CALIBRATION_ACK_WINDOWS=256,512,1024,4096 \
+  bash tests/env/calibrate-test-kafka.sh /tmp/airgap-kafka-window-calibration
+```
+
+The older `KAFKA_CALIBRATION_ACK_WINDOW=256` still runs one fixed window.
+The singular and plural settings are mutually exclusive. The selected
+window is saved as `confirmedTcp.tcpAckMaxInFlight` and used by TC-59.
+The full default sweep now has 216 trials including legacy calibration;
+narrow the candidate lists or save/reuse calibration when appropriate.
+The workload's active window is 10,000 events (`TC52_WINDOW`); candidates above
+that can be limited by the load generator rather than the applications.
 
 `run-testcases.sh` performs this calibration once at batch startup, before
 UDP pacing calibration or any runnable testcase. The terminal and live

@@ -6795,7 +6795,9 @@ environment/CLI overrides are preserved. Failure aborts batch setup, not an
 individual testcase. Production defaults are not changed.
 Calibration now has separate legacy and Kafka-confirmed stages. Each selects
 poll/buffer settings independently, with the confirmed stage also sweeping
-positive ACK modes at a fixed window. Positive modes never compete against
+positive ACK modes and in-flight windows (default 256/512/1024/4096). Smaller
+windows within 5% of fastest median throughput are preferred after poll/buffer
+selection, before ACK batch size. Positive modes never compete against
 legacy delivery. The batch runner can atomically
 save editable profiles with `--save-calibration [PATH]` and skip both Kafka
 and UDP preflights with `--load-calibration [PATH]` (default `calibration.json`).

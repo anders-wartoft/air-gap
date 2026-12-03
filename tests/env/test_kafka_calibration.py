@@ -34,9 +34,9 @@ class KafkaCalibrationTests(unittest.TestCase):
         (path / "driver-exit.txt").write_text("0\n")
         return path
 
-    def ack_trial(self, poll, batch, mode, repeat, eps, **changes):
+    def ack_trial(self, poll, batch, mode, repeat, eps, window=256, **changes):
         path = self.trial(poll, batch, repeat, eps, **changes)
-        directory = self.root / f"a{mode}-u{poll}-d{batch}-r{repeat}"
+        directory = self.root / f"a{mode}-u{poll}-d{batch}-w{window}-r{repeat}"
         path.parents[1].rename(directory)
         return directory / "tc52.fixture/tcp"
 
@@ -93,11 +93,11 @@ class KafkaCalibrationTests(unittest.TestCase):
                 (32, 32, 32, 500), (32, 32, 128, 1000), (32, 128, 32, 600), (32, 128, 128, 900),
                 (128, 32, 32, 1020), (128, 32, 128, 1100), (128, 128, 32, 1080), (128, 128, 128, 1150)):
             self.ack_trial(poll, batch, mode, 1, rate)
-        selected = calibration.recommend_ack(self.root, [32, 128], [32, 128], [32, 128], 1, 10, 256)
+        selected = calibration.recommend_ack(self.root, [32, 128], [32, 128], [32, 128], 1, 10, [256])
         self.assertEqual(selected[:4], (128, 32, 128, 256))
         self.assertIn("tcpAckMode=128", (self.root / "confirmed.properties").read_text())
         with self.assertRaisesRegex(ValueError, "positive ACK"):
-            calibration.recommend_ack(self.root, [32], [32], [0, 128], 1, 10, 256)
+            calibration.recommend_ack(self.root, [32], [32], [0, 128], 1, 10, [256])
 
     def test_confirmed_buffer_is_selected_independently_of_legacy_winner(self):
         root = self.root
@@ -112,7 +112,7 @@ class KafkaCalibrationTests(unittest.TestCase):
                                    (512, 32, [12400, 12500]), (512, 128, [12300, 12500])):
             for repeat, rate in enumerate(rates, 1):
                 self.ack_trial(512, batch, mode, repeat, rate)
-        selected = calibration.recommend_ack(self.root, [512], [128, 512], [32, 128], 2, 10, 256)
+        selected = calibration.recommend_ack(self.root, [512], [128, 512], [32, 128], 2, 10, [256])
         self.assertEqual(selected[:4], (512, 128, 32, 256))
         self.assertIn("batchSize=128\n", (self.root / "confirmed.properties").read_text())
         self.assertEqual(len((self.root / "ack-comparison.csv").read_text().splitlines()), 5)
@@ -127,14 +127,71 @@ class KafkaCalibrationTests(unittest.TestCase):
     def test_confirmed_selection_requires_all_buffer_candidates_and_repetitions(self):
         self.ack_trial(512, 128, 32, 1, 26000)
         with self.assertRaises(ValueError):
-            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, 256)
+            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, [256])
         self.ack_trial(512, 512, 32, 1, 12400, outstanding=1)
         with self.assertRaises(ValueError):
-            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, 256)
+            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, [256])
         with self.assertRaises(ValueError):
-            calibration.recommend_ack(self.root, [512], [128], [32], 2, 10, 256)
+            calibration.recommend_ack(self.root, [512], [128], [32], 2, 10, [256])
         self.assertFalse((self.root / "confirmed.properties").exists())
         self.assertFalse((self.root / "ack-comparison.csv").exists())
+
+    def test_window_sweep_selects_and_exports_smallest_window_near_fastest(self):
+        for window, rate in ((256, 15000), (1024, 40000), (4096, 42000)):
+            for repeat in (1, 2):
+                self.ack_trial(512, 128, 32, repeat, rate, window=window)
+        selected = calibration.recommend_ack(self.root, [512], [128], [32], 2, 10, [256, 1024, 4096])
+        self.assertEqual(selected[:4], (512, 128, 32, 1024))
+        self.assertIn("tcpAckMaxInFlight=1024\n", (self.root / "confirmed.properties").read_text())
+        self.assertIn("512,128,32,4096,42000", (self.root / "ack-comparison.csv").read_text())
+        result = subprocess.run(
+            ["python3", str(HERE / "lib/kafka-calibration.py"), "--ack", str(self.root),
+             "512", "128", "32", "2", "10", "256,1024,4096"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tcpAckMaxInFlight=1024", result.stdout)
+
+    def test_window_preference_precedes_ack_batch_and_missing_window_aborts(self):
+        for window, mode, rate in ((256, 32, 900), (256, 128, 1080), (1024, 32, 1100), (1024, 128, 1120)):
+            self.ack_trial(512, 128, mode, 1, rate, window=window)
+        selected = calibration.recommend_ack(self.root, [512], [128], [32, 128], 1, 10, [256, 1024])
+        self.assertEqual(selected[:4], (512, 128, 128, 256))
+        (self.root / "confirmed.properties").unlink()
+        (self.root / "ack-comparison.csv").unlink()
+        with self.assertRaises(ValueError):
+            calibration.recommend_ack(self.root, [512], [128], [32, 128], 1, 10, [256, 1024, 4096])
+        self.assertFalse((self.root / "confirmed.properties").exists())
+        self.assertFalse((self.root / "ack-comparison.csv").exists())
+        for windows in ([], [0], [65536], [True]):
+            with self.subTest(windows=windows), self.assertRaisesRegex(ValueError, "in-flight windows"):
+                calibration.recommend_ack(self.root, [512], [128], [32], 1, 10, windows)
+
+    def test_script_rejects_invalid_window_lists_and_preserves_single_window_override(self):
+        environment = dict(os.environ)
+        environment.pop("KAFKA_CALIBRATION_ACK_WINDOWS", None)
+        environment.pop("KAFKA_CALIBRATION_ACK_WINDOW", None)
+        invalid = [dict(KAFKA_CALIBRATION_ACK_WINDOWS=value)
+                   for value in ("", "0", "256,256", "1024,256", "65536", "1,2,3,4,5,6,7")]
+        invalid += [dict(KAFKA_CALIBRATION_ACK_WINDOW="256,1024"),
+                    dict(KAFKA_CALIBRATION_ACK_WINDOW="256", KAFKA_CALIBRATION_ACK_WINDOWS="256,1024")]
+        destination = self.root / "not-created"
+        for settings in invalid:
+            with self.subTest(settings=settings):
+                result = subprocess.run(
+                    ["bash", str(HERE / "calibrate-test-kafka.sh"), str(destination)],
+                    env=dict(environment, **settings), capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("window", result.stderr.lower())
+                self.assertFalse(destination.exists())
+        result = subprocess.run(
+            ["bash", str(HERE / "calibrate-test-kafka.sh"), str(self.root)],
+            env=dict(environment, KAFKA_CALIBRATION_ACK_WINDOW="1024"),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("fresh results directory", result.stderr)
 
     def test_editable_calibration_validation_and_duplicate_keys(self):
         document = dict(schemaVersion=1, legacyTcp=dict(kafkaChannelBufferSize=32, batchSize=128),
