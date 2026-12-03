@@ -14,6 +14,19 @@ import xml.etree.ElementTree as ET
 
 
 HERE = Path(__file__).resolve().parent
+TCP_TABLE = (
+    "| TCP ACK mode | Kafka acks | Poll | Buffer | ACK window | Delivered EPS | MiB/s | Mean ms | p99 ms | Delivered records | Missing |\n"
+    "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+    "| 0 | 1 | 4 | 128 | - | 72,725 | 69.36 | 137.3 | 974 | 23,505,710 | 0 |\n"
+    "| 32 | all | 512 | 32 | 256 | 26,552 | 25.32 | 376.7 | 932 | 8,452,353 | 0 |"
+)
+UDP_TABLE = (
+    "| UDP pacing | Delivered EPS | p99 latency (ms) | Missing records | Socket drops (datagrams) |\n"
+    "|---|---:|---:|---:|---:|\n"
+    "| Off | 20,000 | 950 | 100 | 120 |\n"
+    "| On (fixed settings) | 10,000 | 500 | 0 | 0 |\n"
+    "| On (calibrated) | 15,000 | 400 | 0 | 0 |"
+)
 
 
 class BatchRunnerTests(unittest.TestCase):
@@ -69,6 +82,12 @@ class BatchRunnerTests(unittest.TestCase):
             'printf "%s=%s,%s,%s,%s\\n" "$1" "$AIRGAP_TEST_ACK_KAFKA_POLL_SIZE" "$AIRGAP_TEST_ACK_BATCH_SIZE" '
             '"$AIRGAP_TEST_TCP_ACK_MODE" "$AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT" >> ack-calls\n'
             'printf "\\033[31mcase <failure> & output\\001\\033[0m\\n"\n'
+            'if [[ "${STUB_NO_THROUGHPUT:-}" != "$1" ]]; then\n'
+            '  case "$1" in\n'
+            f"    59) cat <<'TABLE'\n{TCP_TABLE}\nTABLE\n;;\n"
+            f"    54) cat <<'TABLE'\n{UDP_TABLE}\nTABLE\n;;\n"
+            '  esac\n'
+            'fi\n'
             'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
             '  echo "AIRGAP_PATH_GAP udp upstream_to_downstream"; exit 7\n'
             'fi\n'
@@ -92,6 +111,57 @@ class BatchRunnerTests(unittest.TestCase):
             cwd=self.root, env=self.environment, capture_output=True, text=True,
             timeout=15,
         )
+
+    def test_successful_batch_reprints_throughput_tables_after_chain_ok(self):
+        for number in (54, 59):
+            shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
+        result = self.run_batch("--log-dir", "logs", "54,59")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        final = result.stdout.split("chain OK\n", 1)[1]
+        self.assertIn(TCP_TABLE, final)
+        self.assertIn(UDP_TABLE, final)
+        self.assertEqual(final.count("| TCP ACK mode |"), 1)
+        self.assertEqual(final.count("| UDP pacing |"), 1)
+        self.assertLess(final.index(TCP_TABLE), final.index(UDP_TABLE))
+        self.assertIn("injected downstream stall", final)
+        overview = (self.root / "logs/overview.log").read_text()
+        self.assertTrue(overview.endswith(final.lstrip()), overview)
+
+    def test_throughput_summary_ignores_stale_unselected_and_skipped_logs(self):
+        shutil.copy2(HERE / "testcases/59.env", self.runner / "testcases/59.env")
+        with (self.runner / "testcases/59.env").open("a") as manifest:
+            manifest.write('TC_MANUAL_REASON="Skipped comparison"\n')
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "tc-59.log").write_text(TCP_TABLE + "\n")
+        (logs / "tc-54.log").write_text(UDP_TABLE + "\n")
+        result = self.run_batch("--log-dir", "logs", "3,59")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("chain OK\n"), result.stdout)
+        overview = (logs / "overview.log").read_text()
+        self.assertNotIn("| TCP ACK mode |", overview)
+        self.assertNotIn("| UDP pacing |", overview)
+
+    def test_missing_comparison_table_fails_before_chain_ok(self):
+        for number in (54, 59):
+            with self.subTest(number=number):
+                shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
+                self.environment["STUB_NO_THROUGHPUT"] = str(number)
+                result = self.run_batch(str(number))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"TC-{number} throughput table", result.stderr)
+                self.assertNotIn("chain OK", result.stdout)
+
+    def test_truncated_comparison_table_fails_before_chain_ok(self):
+        for number, table in ((54, UDP_TABLE), (59, TCP_TABLE)):
+            with self.subTest(number=number):
+                shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
+                stub = self.runner / "run-testcase.sh"
+                stub.write_text(stub.read_text().replace(table, table.rsplit("\n", 1)[0]))
+                result = self.run_batch(str(number))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"TC-{number} throughput table", result.stderr)
+                self.assertNotIn("chain OK", result.stdout)
 
     def test_calibration_elapsed_times_are_reported_after_each_preflight(self):
         clock = self.root / "clock"

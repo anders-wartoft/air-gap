@@ -1559,6 +1559,10 @@ It defaults to 300 measured seconds and 20 warmup seconds per profile.
 `TC52_DURATION` and `TC52_WARMUP` shorten a smoke run. Table data is also saved
 as `ack-comparison.csv` in the retained TC-59 results directory. Both profiles
 must deliver every source-acknowledged record with zero missing events.
+After a successful batch, the runner repeats this table after `chain OK`,
+followed by TC-54's UDP pacing comparison (off, fixed and calibrated, with an
+injected downstream stall). Only comparisons that ran and passed in the current
+batch are included. These tables are also appended to the live `overview.log`.
 Outside a calibrated batch, the confirmed profile defaults to mode 128,
 window 256 and the same poll/buffer as legacy.
 

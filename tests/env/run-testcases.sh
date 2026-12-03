@@ -714,6 +714,24 @@ print_verdict_block() {
     ' "$log"
 }
 
+print_throughput_table() {
+    local id="$1" title="$2" header="$3" expected_rows="$4" table
+    [[ "$(read_status "$id")" == PASS ]] || return 0
+    if ! table="$(awk -v header="$header" -v expected_rows="$expected_rows" '
+        index($0, header) == 1 { show = 1 }
+        show {
+            if ($0 !~ /^\|/) exit
+            print
+            rows++
+        }
+        END { if (rows != expected_rows) exit 1 }
+    ' "$CASE_LOGDIR/tc-${id}.log")"; then
+        echo "run-testcases: missing or incomplete TC-$id throughput table: $CASE_LOGDIR/tc-${id}.log" >&2
+        return 1
+    fi
+    printf '\n%s\n%s\n' "$title" "$table"
+}
+
 print_chain_summary() {
     local color="$1" id status block
     echo "─── chain summary ───"
@@ -769,4 +787,14 @@ overview "--- batch complete: ${#PASS[@]} passed, ${#FAIL[@]} failed, ${#SKIP[@]
 if (( ${#FAIL[@]} )); then
     exit 1
 fi
+if ! throughput_tables="$(
+    print_throughput_table 59 "TCP throughput (TC-59)" "| TCP ACK mode |" 4 &&
+    print_throughput_table 54 "UDP pacing comparison (TC-54, with an injected downstream stall)" "| UDP pacing |" 5
+)"; then
+    exit 2
+fi
 echo "chain OK"
+if [[ -n "$throughput_tables" ]]; then
+    printf '%s\n' "$throughput_tables"
+    overview "$throughput_tables"
+fi

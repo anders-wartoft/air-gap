@@ -36,6 +36,9 @@
   file only after both succeed.
 - Added TC-59: sequential legacy/confirmed TCP profiles with a detailed
   throughput/latency/settings table and CSV, requiring complete delivery.
+- Successful batches repeat the TC-59 TCP table and TC-54 unpaced/fixed/calibrated
+  UDP table after `chain OK`, and append them to `overview.log`. Only comparisons
+  run in the current batch are included.
 - Fixed an ACK-credit admission race: peers could receive an ACK before its
   write returned and be incorrectly rejected for exceeding their negotiated
   window. ACK writing and credit release now serialize with admission while

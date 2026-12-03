@@ -7098,6 +7098,9 @@ TC52_DURATION=30 TC52_WARMUP=3 ./run-testcase.sh 59
 
 Saving with only TC-59 selected still calibrates UDP for reuse by other
 testcases. TC-59 itself does not use UDP pacing.
+After a successful batch, its TCP table is repeated after `chain OK`, alongside
+TC-54's unpaced/fixed/calibrated UDP table if that testcase also ran and passed.
+The repeated tables are appended to `overview.log` as well.
 
 For an ACK-mode-only comparison, match confirmed poll/buffer overrides to
 `TC52_KAFKA_POLL_SIZE` / `TC52_BATCH_SIZE`. Otherwise the table compares tuned
