@@ -1351,8 +1351,21 @@ Defaults compare `kafkaChannelBufferSize=4,32,128,512` upstream and
 and ten measured seconds per combination. The first is a record-count limit
 per consumer poll, not Kafka fetch-response bytes. The second bounds the
 downstream dispatcher and producer record buffers, not a guaranteed on-wire
-Kafka batch size. TCP avoids UDP loss/pacing masking these comparisons;
-application TCP ACKs remain disabled in this workload.
+Kafka batch size. TCP avoids UDP loss/pacing masking these comparisons.
+This first stage uses legacy `tcpAckMode=0`.
+
+A second, separate Kafka-confirmed stage compares positive ACK modes (default
+`32,128`), upstream poll limits and downstream buffers independently of the
+legacy winner. Both stages use the same poll/buffer candidate lists. The
+confirmed stage uses `acks=all` and a fixed 256-event ACK window. It selects the
+smallest poll limit, then smallest buffer, then smallest ACK mode within 5% of the fastest median
+confirmed-delivery EPS. Mode `0` never competes with positive modes: weaker
+delivery guarantees cannot win just by being faster.
+
+This matters when a dispatcher batch exceeds a connection's ACK window:
+the connection cannot fill that batch before receiving confirmations, so it
+waits for partial-batch timer flushes. A buffer good for legacy delivery can
+therefore be substantially slower with confirmed delivery.
 
 Every trial must deliver all source-acknowledged records, preserve payloads,
 and keep both applications healthy. Any failed trial aborts without a
@@ -1360,6 +1373,9 @@ recommendation. Selection compares median delivered EPS and prefers smaller
 upstream, then downstream settings within 5% of the fastest combination to
 avoid spending extra memory for small differences.
 `batch-comparison.csv` also reports each combination's worst trial p99 latency.
+`ack-comparison.csv` and `confirmed.properties` retain the positive profile.
+Both stages must succeed before complete recommendations and `calibration.json`
+are published in the results directory.
 Full properties, workload summaries, build metadata, statistics and service
 logs remain under each trial directory.
 
@@ -1376,6 +1392,9 @@ must be increasing, contain at most six values, and stay within 1..65536
 upstream and 1..512 downstream. Repetitions are 1..5, duration 1..99 seconds,
 warmup 0..9 seconds. An optional second argument supplies existing Linux
 upstream/downstream binaries, as with the UDP calibration script.
+`KAFKA_CALIBRATION_ACK_MODES` supplies up to six increasing positive modes
+(1..65535); `KAFKA_CALIBRATION_ACK_WINDOW` sets one fixed window (1..65535).
+The ACK window itself is not swept.
 
 `run-testcases.sh` performs this calibration once at batch startup, before
 UDP pacing calibration or any runnable testcase. The terminal and live
@@ -1400,6 +1419,136 @@ settings still inherit calibration.
 Failed or malformed Kafka recommendations abort setup before any testcase
 starts. Help, invalid selections and skip-only batches do not calibrate.
 Running an individual testcase directly does not trigger batch calibration.
+
+#### Saving and reusing testcase calibration
+
+From `tests/env`, save the effective profiles once and reuse them later:
+
+```sh
+./run-testcases.sh --save-calibration ./tmp/calibration.json 1-59
+./run-testcases.sh --load-calibration ./tmp/calibration.json 1-59
+```
+
+Both flags accept an optional path (also `--save-calibration=PATH` or
+`--load-calibration=PATH`); the default is `calibration.json` relative to the
+calling directory. They are mutually exclusive. Loading skips **both Kafka
+and UDP calibration**, but normal testcase execution and container cleanup
+still occur. Invalid files are rejected before any containers are removed.
+Saving atomically replaces the file after calibration, before testcases run.
+
+The JSON is manually editable. For example (illustrative values, not a
+capacity recommendation):
+
+```json
+{
+  "schemaVersion": 1,
+  "legacyTcp": {"kafkaChannelBufferSize": 32, "batchSize": 128},
+  "confirmedTcp": {
+    "kafkaChannelBufferSize": 512,
+    "batchSize": 128,
+    "tcpAckMode": 32,
+    "tcpAckMaxInFlight": 256
+  },
+  "udp": {
+    "datagramsPerSecond": 10000,
+    "bytesPerSecond": 14000000,
+    "burstDatagrams": 32,
+    "numWorkers": 2
+  }
+}
+```
+
+All keys are required; unknown/duplicate keys and non-integer values are
+rejected. Poll limits are 1..65536, buffers 1..512, positive ACK modes/windows
+1..65535, UDP bursts 1..256 and workers 1..128. UDP rates must be positive
+integers fitting the runtime's signed integer range. `udp` can be `null` when
+the saved selection did not require UDP calibration; such a file cannot load
+for testcases requiring calibrated UDP pacing.
+
+Existing testcases retain their delivery modes. The positive profile is used
+by TC-59 only; it does not silently enable ACKs elsewhere. Explicit role
+environment and testcase overrides still win. Saved legacy values reflect
+effective role defaults, not testcase-specific overrides.
+
+### Kafka-confirmed TCP acknowledgements
+
+`tcpAckMode` controls application acknowledgements over bidirectional TCP
+(including TLS). It cannot be used across a strictly one-way diode.
+
+| `tcpAckMode` | Upstream source-offset handling | Downstream Kafka acknowledgements |
+|---|---|---|
+| `0` (default) | Successful TCP write; does not prove downstream persistence | Leader only (`acks=1`) |
+| `1` | Confirm each event after downstream Kafka reports success | All current in-sync replicas (`acks=all`) |
+| Positive `N` | Batch up to `N` Kafka-confirmed events; commit only contiguous confirmed source offsets | `acks=all` |
+
+Configure both endpoints, for example:
+
+```properties
+transport=tcp
+tcpAckMode=32
+tcpAckMaxInFlight=256
+tcpAckTimeoutMs=5000
+tcpAckFlushIntervalMs=10
+```
+
+Positive mode requires upstream `source=kafka` with `lostEventGuard=true`
+(the default) and downstream `target=kafka`. An ACK-requesting upstream never
+falls back to socket-write delivery if its peer cannot acknowledge. Kafka
+failures and lost ACKs leave unconfirmed source offsets available for replay.
+Duplicates are possible after recovery, so retain source data and use dedup.
+
+`acks=all` is selected automatically by positive ACK mode, not independently
+configured. It waits for current in-sync replicas, not every configured
+replica or a physical disk flush. Use replication factor at least 3 and
+`min.insync.replicas` at least 2 for production durability; a one-broker test
+does not certify replicated durability.
+
+Batch calibration now produces a separate positive ACK profile, without
+changing existing testcase delivery guarantees. TC-57's 1/16/32/64/128 sweep
+remains a functional/latency check, not capacity calibration. Recheck ACK mode
+and the separate in-flight window under representative load: larger batches can reduce ACK
+overhead, while small windows and confirmation latency can limit throughput.
+Partial confirmed batches flush on the configured timer.
+
+For a sustained, verified TCP workload with ACKs enabled:
+
+```sh
+TC52_PROTOCOLS=tcp TC52_TCP_ACK_MODE=128 \
+  bash tests/env/tc52-kafka-transport-stress-test.sh
+```
+
+`TC52_TCP_ACK_MODE` defaults to `0` and applies to TCP/TLS only. Compare mode
+`0` and a positive mode using identical duration, payloads, Kafka poll/buffer
+settings and otherwise idle hardware. Legacy TCP throughput is not an
+`acks=all` capacity measurement.
+
+TC-59 runs both profiles sequentially and prints a comparison table with
+ACK mode, Kafka acknowledgements, poll/buffer sizes, ACK window, EPS, MiB/s,
+mean/p99 latency, delivered records and missing records:
+
+```sh
+bash tests/env/run-testcase.sh 59
+# Reuse calibration and run only the comparison:
+cd tests/env
+./run-testcases.sh --load-calibration ./tmp/calibration.json 59
+```
+
+It defaults to 300 measured seconds and 20 warmup seconds per profile.
+`TC52_DURATION` and `TC52_WARMUP` shorten a smoke run. Table data is also saved
+as `ack-comparison.csv` in the retained TC-59 results directory. Both profiles
+must deliver every source-acknowledged record with zero missing events.
+Outside a calibrated batch, the confirmed profile defaults to mode 128,
+window 256 and the same poll/buffer as legacy.
+
+Calibrated profiles can use different poll/buffer sizes; the table exposes
+those differences. To isolate ACK mode alone, set `TC59_ACK_KAFKA_POLL_SIZE`
+and `TC59_ACK_BATCH_SIZE` equal to the legacy settings (`TC52_KAFKA_POLL_SIZE`
+and `TC52_BATCH_SIZE`). `TC59_ACK_MODE` and `TC59_ACK_MAX_IN_FLIGHT` explicitly
+override the positive mode/window.
+
+See [transport configuration](./docs/Transport%20Configuration.md#tcp-application-acknowledgements)
+for environment/CLI overrides and the complete delivery contract, and
+[Kafka permissions](./docs/Source-Separation.md#kafka-permissions) for component ACLs.
 
 ### UDP Broadcast
 

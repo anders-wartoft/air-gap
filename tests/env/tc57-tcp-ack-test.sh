@@ -4,25 +4,31 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 source "$HERE/lib/docker-test.sh"
 source "$HERE/lib/report.sh"
-[[ "${TC_PAUSE:-0}" != 1 ]] || { echo "TC-57 does not support -pause" >&2; exit 2; }
-airgap_init_test 57
+case_id="${TC_ACK_TESTCASE:-57}"
+case "$case_id" in
+    57) broker=kafka; title="Kafka-confirmed TCP acknowledgements" ;;
+    58) broker=target-kafka; title="Source-separated TCP ACL and outage recovery" ;;
+    *) echo "Unsupported ACK testcase: $case_id" >&2; exit 2 ;;
+esac
+[[ "${TC_PAUSE:-0}" != 1 ]] || { echo "TC-$case_id does not support -pause" >&2; exit 2; }
+airgap_init_test "$case_id"
 mkdir -p "$HERE/tmp"
-WORK="$(mktemp -d "$HERE/tmp/tc57.XXXXXX")"
+WORK="$(mktemp -d "$HERE/tmp/tc$case_id.XXXXXX")"
 chmod 0755 "$WORK"
 mkdir -m 0755 "$WORK/bin"
 export TC_WORK="$WORK"
 compose() {
-    docker compose -p "$PROJECT" -f "$HERE/docker-compose.tc57.yml" "$@"
+    docker compose -p "$PROJECT" -f "$HERE/docker-compose.tc$case_id.yml" "$@"
 }
 cleanup() {
     local rc=$?
     trap - EXIT
     if (( rc != 0 )); then
         compose logs --no-color >"$WORK/docker.log" 2>&1 || true
-        echo "TC-57 failure artifacts retained at $WORK" >&2
+        echo "TC-$case_id failure artifacts retained at $WORK" >&2
     fi
     if [[ -f "$WORK/pause.done" && ! -f "$WORK/resume.done" ]]; then
-        compose unpause kafka >/dev/null 2>&1 || rc=1
+        compose unpause "$broker" >/dev/null 2>&1 || rc=1
     fi
     compose down -v --remove-orphans >/dev/null 2>&1 || rc=1
     if [[ -n "${TEST_PID:-}" ]] && kill -0 "$TEST_PID" 2>/dev/null; then
@@ -34,7 +40,7 @@ cleanup() {
             "$WORK/pause.request" "$WORK/pause.done" "$WORK/resume.request" "$WORK/resume.done"
         rmdir "$WORK/bin" "$WORK" || rc=1
     fi
-    report_summary "TC-57 Kafka-confirmed TCP acknowledgements" "$rc" || true
+    report_summary "TC-$case_id $title" "$rc" || true
     exit "$rc"
 }
 trap cleanup EXIT
@@ -54,11 +60,11 @@ compose run --rm -T tests &
 TEST_PID=$!
 while kill -0 "$TEST_PID" 2>/dev/null; do
     if [[ -f "$WORK/pause.request" && ! -f "$WORK/pause.done" ]]; then
-        compose pause kafka
+        compose pause "$broker"
         : >"$WORK/pause.done"
     fi
     if [[ -f "$WORK/resume.request" && ! -f "$WORK/resume.done" ]]; then
-        compose unpause kafka
+        compose unpause "$broker"
         : >"$WORK/resume.done"
     fi
     sleep 0.05

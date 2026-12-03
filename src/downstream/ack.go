@@ -24,16 +24,17 @@ type ackEvent struct {
 }
 
 type tcpACKSession struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	conn     net.Conn
-	settings tcpack.Settings
-	slots    chan struct{}
-	cache    *protocol.MessageCache
-	writer   confirmedKafkaWriter
-	batcher  *tcpack.Batcher
-	mu       sync.Mutex
-	pending  map[string]*ackEvent
+	ctx         context.Context
+	cancel      context.CancelFunc
+	conn        net.Conn
+	settings    tcpack.Settings
+	slots       chan struct{}
+	cache       *protocol.MessageCache
+	writer      confirmedKafkaWriter
+	batcher     *tcpack.Batcher
+	mu          sync.Mutex
+	admissionMu sync.Mutex
+	pending     map[string]*ackEvent
 }
 
 func logACKFailure(conn net.Conn, err error) {
@@ -77,7 +78,7 @@ func (t *TCPAdapter) negotiateACK(conn net.Conn, frame []byte) (*tcpACKSession, 
 	s := &tcpACKSession{ctx: ctx, cancel: cancel, conn: conn, settings: settings, slots: t.ackSlots,
 		cache: protocol.CreateUnmanagedMessageCache(), writer: writer, pending: make(map[string]*ackEvent)}
 	s.cache.SetLimits(settings.MaxInFlight, t.ackMaxFragments)
-	s.batcher = tcpack.NewBatcher(conn, settings, s.written, s.fail)
+	s.batcher = tcpack.NewBatcher(conn, settings, s.writeACK, s.fail)
 	return s, nil
 }
 
@@ -99,18 +100,34 @@ func (s *tcpACKSession) written(ids []string) {
 	}
 }
 
+func (s *tcpACKSession) writeACK(ids []string) error {
+	// A peer can receive the ACK before Write returns; admission must wait
+	// until those credits are released. Event deadlines use the separate mu.
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if err := tcpack.Write(s.conn, tcpack.Message{Version: tcpack.Version, Kind: "ack", IDs: ids}, s.settings.Timeout()); err != nil {
+		return err
+	}
+	s.written(ids)
+	return nil
+}
+
 func (s *tcpACKSession) begin(id string) (bool, error) {
+	s.admissionMu.Lock()
 	s.mu.Lock()
 	if event := s.pending[id]; event != nil {
 		producing := event.producing
 		s.mu.Unlock()
+		s.admissionMu.Unlock()
 		return !producing, nil
 	}
 	if len(s.pending) >= s.settings.MaxInFlight {
 		s.mu.Unlock()
+		s.admissionMu.Unlock()
 		return false, fmt.Errorf("TCP ACK peer exceeded negotiated in-flight window")
 	}
 	s.mu.Unlock()
+	s.admissionMu.Unlock()
 	select {
 	case s.slots <- struct{}{}:
 	case <-s.ctx.Done():

@@ -20,15 +20,15 @@ type Batcher struct {
 	settings  Settings
 	results   chan result
 	done      chan struct{}
-	written   func([]string)
+	writeACK  func([]string) error
 	failed    func(error)
 	closeOnce sync.Once
 }
 
-func NewBatcher(conn net.Conn, settings Settings, written func([]string), failed func(error)) *Batcher {
+func NewBatcher(conn net.Conn, settings Settings, writeACK func([]string) error, failed func(error)) *Batcher {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Batcher{ctx: ctx, cancel: cancel, conn: conn, settings: settings,
-		results: make(chan result, settings.MaxInFlight), done: make(chan struct{}), written: written, failed: failed}
+		results: make(chan result, settings.MaxInFlight), done: make(chan struct{}), writeACK: writeACK, failed: failed}
 	go b.run()
 	return b
 }
@@ -55,10 +55,9 @@ func (b *Batcher) run() {
 		for len(ids) > 0 {
 			count := min(MaxIDs, len(ids))
 			batch := ids[:count]
-			if err := Write(b.conn, Message{Version: Version, Kind: "ack", IDs: batch}, b.settings.Timeout()); err != nil {
+			if err := b.writeACK(batch); err != nil {
 				return err
 			}
-			b.written(batch)
 			ids = ids[count:]
 		}
 		ids = nil

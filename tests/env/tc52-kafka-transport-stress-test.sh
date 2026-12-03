@@ -6,7 +6,11 @@ source "$HERE/lib/docker-test.sh"
 source "$HERE/lib/report.sh"
 source "$HERE/lib/udp-calibration.sh"
 case_id=52
+if [[ "${TC52_ACK_COMPARISON:-0}" == 1 ]]; then
+    case_id=59
+fi
 if [[ "${TC52_PACING_COMPARISON:-0}" == 1 ]]; then
+    (( case_id != 59 )) || { echo "ACK and UDP comparisons cannot be combined" >&2; exit 2; }
     case_id=54
     TC54_DATAGRAMS_PER_SECOND="${TC54_DATAGRAMS_PER_SECOND:-12000}"
     TC54_BYTES_PER_SECOND="${TC54_BYTES_PER_SECOND:-14000000}"
@@ -21,6 +25,14 @@ export TC52_DURATION="${TC52_DURATION:-300}" TC52_WARMUP="${TC52_WARMUP:-20}"
 export TC52_WINDOW="${TC52_WINDOW:-10000}"
 export TC52_BATCH_SIZE="${TC52_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}}"
 export TC52_KAFKA_POLL_SIZE="${TC52_KAFKA_POLL_SIZE:-${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-4}}"
+TC52_TCP_ACK_MODE="${TC52_TCP_ACK_MODE:-0}"
+TC52_TCP_ACK_MAX_IN_FLIGHT="${TC52_TCP_ACK_MAX_IN_FLIGHT:-256}"
+[[ "$TC52_TCP_ACK_MODE" =~ ^(0|[1-9][0-9]{0,4})$ && "$TC52_TCP_ACK_MODE" -le 65535 ]] || {
+    echo "TC-52: TCP ACK mode must be 0..65535" >&2; exit 2;
+}
+[[ "$TC52_TCP_ACK_MAX_IN_FLIGHT" =~ ^[1-9][0-9]{0,4}$ && "$TC52_TCP_ACK_MAX_IN_FLIGHT" -le 65535 ]] || {
+    echo "TC-52: ACK window must be 1..65535" >&2; exit 2;
+}
 for value in "$TC52_DURATION" "$TC52_WINDOW" "$TC52_BATCH_SIZE" "$TC52_KAFKA_POLL_SIZE"; do
     [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "TC-52 requires positive integer settings" >&2; exit 2; }
 done
@@ -29,6 +41,20 @@ done
 }
 if (( case_id == 54 )); then
     modes=(udp-unpaced udp-paced udp-calibrated)
+elif (( case_id == 59 )); then
+    modes=(tcp-legacy tcp-confirmed)
+    legacy_poll="$TC52_KAFKA_POLL_SIZE"
+    legacy_batch="$TC52_BATCH_SIZE"
+    ack_poll="${TC59_ACK_KAFKA_POLL_SIZE:-${AIRGAP_TEST_ACK_KAFKA_POLL_SIZE:-$legacy_poll}}"
+    ack_batch="${TC59_ACK_BATCH_SIZE:-${AIRGAP_TEST_ACK_BATCH_SIZE:-$legacy_batch}}"
+    ack_positive="${TC59_ACK_MODE:-${AIRGAP_TEST_TCP_ACK_MODE:-128}}"
+    ack_window="${TC59_ACK_MAX_IN_FLIGHT:-${AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT:-256}}"
+    for pair in "$ack_poll:65536" "$ack_batch:512" "$ack_positive:65535" "$ack_window:65535"; do
+        value="${pair%:*}" maximum="${pair#*:}"
+        [[ "$value" =~ ^[1-9][0-9]{0,4}$ && "$value" -le "$maximum" ]] || {
+            echo "TC-59: invalid confirmed profile setting $value (maximum $maximum)" >&2; exit 2;
+        }
+    done
 else
     read -r -a modes <<< "${TC52_PROTOCOLS:-udp tcp tls}"
     for mode in "${modes[@]}"; do
@@ -64,6 +90,10 @@ collect_logs() {
     done
 }
 print_results() {
+    if (( case_id == 59 )); then
+        python3 "$HERE/lib/kafka-calibration.py" --comparison "$RESULTS" "$TC52_DURATION"
+        return
+    fi
     python3 - "$RESULTS" "$case_id" "$TC52_DURATION" "${modes[@]}" <<'PY'
 import json
 import math
@@ -155,6 +185,8 @@ cleanup() {
             rc=1
         fi
         report_summary "TC-54 UDP pacing comparison" "$rc" || true
+    elif (( case_id == 59 )); then
+        report_summary "TC-59 legacy versus Kafka-confirmed TCP throughput" "$rc" || true
     else
         report_summary "TC-52 end-to-end Kafka transport stress" "$rc" || true
     fi
@@ -205,6 +237,19 @@ for mode in "${modes[@]}"; do
     export TC52_RESULTS="$RESULTS/$mode"
     mkdir -p "$TC52_RESULTS"
     protocol="${mode%%-*}"
+    ack_mode=0
+    if [[ "$protocol" == tcp || "$protocol" == tls ]]; then
+        ack_mode="$TC52_TCP_ACK_MODE"
+    fi
+    if (( case_id == 59 )); then
+        export TC52_KAFKA_POLL_SIZE="$legacy_poll" TC52_BATCH_SIZE="$legacy_batch"
+        ack_mode=0
+        if [[ "$mode" == tcp-confirmed ]]; then
+            export TC52_KAFKA_POLL_SIZE="$ack_poll" TC52_BATCH_SIZE="$ack_batch"
+            ack_mode="$ack_positive"
+            TC52_TCP_ACK_MAX_IN_FLIGHT="$ack_window"
+        fi
+    fi
     transport="$protocol"
     [[ "$protocol" != tls ]] || transport=tcp
     cat >"$WORK/upstream.properties" <<EOF
@@ -247,6 +292,10 @@ EOF
         printf 'udpPacingDatagramsPerSecond=0\nudpPacingBytesPerSecond=0\n' >>"$WORK/upstream.properties"
     fi
     airgap_write_stress_downstream_config "$transport" "$TC52_BATCH_SIZE" >"$WORK/downstream.properties"
+    if (( ack_mode > 0 )); then
+        printf 'tcpAckMode=%s\ntcpAckMaxInFlight=%s\n' "$ack_mode" "$TC52_TCP_ACK_MAX_IN_FLIGHT" >>"$WORK/upstream.properties"
+        printf 'tcpAckMode=%s\ntcpAckMaxInFlight=%s\n' "$ack_mode" "$TC52_TCP_ACK_MAX_IN_FLIGHT" >>"$WORK/downstream.properties"
+    fi
     if [[ "$protocol" == tls ]]; then
         cat >>"$WORK/upstream.properties" <<EOF
 tcpTLSEnabled=true
@@ -259,8 +308,8 @@ tcpTLSKeyFile=/airgap/work/server.key
 EOF
     fi
     cp "$WORK/upstream.properties" "$WORK/downstream.properties" "$TC52_RESULTS/"
-    printf 'protocol=%s partitions=10 sendingThreads=1 payload=400-1600 duration=%ss warmup=%ss window=%s batchSize=%s kafkaChannelBufferSize=%s\n' \
-        "$protocol" "$TC52_DURATION" "$TC52_WARMUP" "$TC52_WINDOW" "$TC52_BATCH_SIZE" "$TC52_KAFKA_POLL_SIZE" | tee "$TC52_RESULTS/workload.txt"
+    printf 'protocol=%s partitions=10 sendingThreads=1 payload=400-1600 duration=%ss warmup=%ss window=%s batchSize=%s kafkaChannelBufferSize=%s tcpAckMode=%s\n' \
+        "$protocol" "$TC52_DURATION" "$TC52_WARMUP" "$TC52_WINDOW" "$TC52_BATCH_SIZE" "$TC52_KAFKA_POLL_SIZE" "$ack_mode" | tee "$TC52_RESULTS/workload.txt"
     STARTED=1
     compose up -d --wait source-kafka target-kafka
     compose exec -T source-kafka kafka-topics --bootstrap-server localhost:9092 --create --topic stress --partitions 10 \
@@ -285,6 +334,13 @@ EOF
         (( SECONDS < deadline )) || { echo "TC-52 upstream did not become ready" >&2; exit 1; }
         sleep 1
     done
+    if (( ack_mode > 0 )); then
+        for role in upstream downstream; do
+            grep -Fq "TCP ACK settings: mode=$ack_mode maxInFlight=$TC52_TCP_ACK_MAX_IN_FLIGHT " "$TC52_RESULTS/$role-ready.log" || {
+                echo "TC-52: $role did not activate requested TCP ACK mode $ack_mode" >&2; exit 1;
+            }
+        done
+    fi
     if [[ "$mode" == udp-paced || "$mode" == udp-calibrated ]]; then
         grep -Fq "UDP pacing: $pacing_datagrams datagrams/s, $pacing_bytes payload bytes/s, burst $pacing_burst datagrams" \
             "$TC52_RESULTS/upstream-ready.log" || { echo "TC-54 upstream pacing settings not active" >&2; exit 1; }

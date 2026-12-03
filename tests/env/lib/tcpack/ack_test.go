@@ -158,13 +158,21 @@ func setup(t *testing.T, minISR string) *fixture {
 			t.Fatalf("create topic %s: code %d", topic.Topic, topic.ErrorCode)
 		}
 	}
+	f.port = freePort(t)
+	return f
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.port = listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-	return f
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
 }
 
 func (f *fixture) downstream(t *testing.T, mode int) *process {
@@ -533,7 +541,7 @@ func TestACKEvery20UnavailableKafkaDoesNotCommit(t *testing.T) {
 	gate := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(gate) }) }
-	port, stats := ackProxy(t, fmt.Sprintf("127.0.0.1:%d", f.port), false, proxyOptions{gate: gate})
+	port, stats := ackProxy(t, fmt.Sprintf("127.0.0.1:%d", f.port), false, proxyOptions{gate: gate, allowReconnect: true})
 	t.Cleanup(release)
 	f.produce(t, 20)
 	up := f.upstream(t, 20, port)

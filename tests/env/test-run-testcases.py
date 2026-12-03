@@ -27,7 +27,7 @@ class BatchRunnerTests(unittest.TestCase):
         (self.runner / "lib").mkdir()
         shutil.copy2(HERE / "run-testcases.sh", self.runner)
         shutil.copy2(HERE / "lib/chain-report.py", self.runner / "lib")
-        for name in ("docker-test.sh", "docker-images.sh", "udp-calibration.sh", "kafka-calibration.sh"):
+        for name in ("docker-test.sh", "docker-images.sh", "udp-calibration.sh", "kafka-calibration.sh", "calibration-file.py"):
             shutil.copy2(HERE / "lib" / name, self.runner / "lib")
         (self.runner / "calibrate-test-kafka.sh").write_text(
             'printf "preflight\\n" >> kafka-calls\n'
@@ -35,6 +35,7 @@ class BatchRunnerTests(unittest.TestCase):
             'mkdir -p "$1"\n'
             'printf "kafkaChannelBufferSize=128\\n" > "$1/upstream.properties"\n'
             'printf "batchSize=32\\n" > "$1/downstream.properties"\n'
+            'printf "kafkaChannelBufferSize=512\\nbatchSize=32\\ntcpAckMode=64\\ntcpAckMaxInFlight=256\\n" > "$1/confirmed.properties"\n'
             'echo "Kafka calibration trial progress"\n'
         )
         (self.runner / "calibrate-test-udp.sh").write_text(
@@ -65,6 +66,8 @@ class BatchRunnerTests(unittest.TestCase):
             'printf "%s=%s\\n" "$1" "${AIRGAP_TEST_NUM_WORKERS:-}" >> worker-calls\n'
             'printf "%s=%s,%s\\n" "$1" "${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}" '
             '"${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}" >> kafka-calls\n'
+            'printf "%s=%s,%s,%s,%s\\n" "$1" "$AIRGAP_TEST_ACK_KAFKA_POLL_SIZE" "$AIRGAP_TEST_ACK_BATCH_SIZE" '
+            '"$AIRGAP_TEST_TCP_ACK_MODE" "$AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT" >> ack-calls\n'
             'printf "\\033[31mcase <failure> & output\\001\\033[0m\\n"\n'
             'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
             '  echo "AIRGAP_PATH_GAP udp upstream_to_downstream"; exit 7\n'
@@ -79,7 +82,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.environment["NO_COLOR"] = "1"
         # A stub case must never reach Docker, even on a machine without it.
         docker = self.root / "docker"
-        docker.write_text('#!/usr/bin/env bash\nexit 0\n')
+        docker.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$0.calls"\nexit 0\n')
         docker.chmod(0o755)
         self.environment["PATH"] = f"{self.root}:{os.environ['PATH']}"
 
@@ -89,6 +92,73 @@ class BatchRunnerTests(unittest.TestCase):
             cwd=self.root, env=self.environment, capture_output=True, text=True,
             timeout=15,
         )
+
+    def test_saved_calibration_roundtrips_and_loading_skips_both_preflights(self):
+        first = self.run_batch("--save-calibration", "tuning/calibration.json", "1")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        path = self.root / "tuning/calibration.json"
+        document = json.loads(path.read_text())
+        document["legacyTcp"]["kafkaChannelBufferSize"] = 64
+        document["confirmedTcp"]["tcpAckMode"] = 128
+        document["udp"]["numWorkers"] = 2
+        path.write_text(json.dumps(document))
+        for name in ("kafka-calls", "pacing-calls", "ack-calls", "calibration-order"):
+            (self.runner / name).unlink()
+        second = self.run_batch("--load-calibration", str(path), "--log-dir", "loaded", "1,3")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual((self.runner / "kafka-calls").read_text().splitlines(), ["1=64,32", "3=64,32"])
+        self.assertEqual((self.runner / "ack-calls").read_text().splitlines(), ["1=512,32,128,256", "3=512,32,128,256"])
+        self.assertNotIn("preflight", (self.runner / "pacing-calls").read_text())
+        self.assertFalse((self.runner / "calibration-order").exists())
+        self.assertIn("all calibration skipped", (self.root / "loaded/overview.log").read_text())
+        self.assertEqual((self.runner / "worker-calls").read_text().splitlines()[-2:], ["1=2", "3=2"])
+
+    def test_default_calibration_filename_and_invalid_files_do_not_start_cases(self):
+        with (self.runner / "testcases/03.env").open("a") as manifest:
+            manifest.write("TC_UDP_CALIBRATION=0\n")
+        saved = self.run_batch("--save-calibration", "3")
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        path = self.root / "calibration.json"
+        document = json.loads(path.read_text())
+        self.assertIsNone(document["udp"])
+        valid = self.run_batch("--load-calibration", "3")
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        before = (self.runner / "calls").read_text()
+        docker_before = (self.root / "docker.calls").read_text()
+        rejected_udp = self.run_batch("--load-calibration", "1")
+        self.assertEqual(rejected_udp.returncode, 2)
+        self.assertIn("complete udp profile", rejected_udp.stderr)
+        document["confirmedTcp"]["tcpAckMode"] = 0
+        path.write_text(json.dumps(document))
+        rejected_mode = self.run_batch("--load-calibration", "3")
+        self.assertEqual(rejected_mode.returncode, 2)
+        self.assertEqual((self.runner / "calls").read_text(), before)
+        self.assertEqual((self.root / "docker.calls").read_text(), docker_before)
+        conflict = self.run_batch("--save-calibration", "--load-calibration", "3")
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn("mutually exclusive", conflict.stderr)
+
+    def test_equals_paths_save_effective_role_overrides(self):
+        self.environment["AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE"] = "64"
+        self.environment["AIRGAP_DOWNSTREAM_BATCH_SIZE"] = "128"
+        saved = self.run_batch("--save-calibration=tuning.json", "1")
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        document = json.loads((self.root / "tuning.json").read_text())
+        self.assertEqual(document["legacyTcp"], dict(kafkaChannelBufferSize=64, batchSize=128))
+        loaded = self.run_batch("--load-calibration=tuning.json", "1")
+        self.assertEqual(loaded.returncode, 0, loaded.stdout + loaded.stderr)
+        self.assertEqual((self.runner / "kafka-calls").read_text().splitlines()[-1], "1=64,128")
+
+    def test_calibration_cannot_alias_a_report_or_overview(self):
+        for args in (("--save-calibration=./results.json", "--json", "results.json"),
+                     ("--load-calibration=logs/../results.json", "--junit", "results.json"),
+                     ("--save-calibration=./logs/overview.log", "--log-dir", "logs")):
+            with self.subTest(args=args):
+                result = self.run_batch(*args, "1")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("paths must differ", result.stderr)
+        self.assertFalse((self.root / "docker.calls").exists())
+        self.assertFalse((self.runner / "calls").exists())
 
     def test_mixed_results_both_formats_and_logs(self):
         completed = self.run_batch(

@@ -7,6 +7,9 @@
 #   --json PATH    write per-case codes/status/duration/reason as JSON
 #   --junit PATH   write a JUnit XML report (can be combined with --json)
 #   --log-dir DIR  retain per-case logs and live overview.log in DIR
+#   --save-calibration [PATH]  save effective profiles (default: calibration.json)
+#   --load-calibration [PATH]  load edited profiles and skip all calibration
+# These options are mutually exclusive; --option=PATH is also supported.
 # UDP pacing is calibrated once per batch and used as a fallback for UDP
 # upstreams. Explicit settings and manifests with TC_UDP_CALIBRATION=0 win.
 # Kafka poll/buffer parameters are calibrated first, once per batch, and
@@ -84,12 +87,34 @@ LONG=0
 JSON_REPORT=""
 JUNIT_REPORT=""
 RETAIN_LOGDIR=""
+SAVE_CALIBRATION=""
+LOAD_CALIBRATION=""
 POSITIONAL=()
 EXTRA_ARGS=()
 while (( $# > 0 )); do
     case "$1" in
         -h|--help)   usage 0 ;;
         -l|--long)   LONG=1; shift ;;
+        --save-calibration|--load-calibration|--save-calibration=*|--load-calibration=*)
+            option="${1%%=*}"
+            if [[ "$1" == *=* ]]; then
+                path="${1#*=}"
+                shift
+            else
+                path="calibration.json"
+                shift
+                if (( $# > 0 )) && [[ "$1" != -* && ! "$1" =~ ^[0-9*,[:space:]-]+$ ]]; then
+                    path="$1"
+                    shift
+                fi
+            fi
+            [[ -n "$path" ]] || { echo "run-testcases: $option requires a nonempty path" >&2; exit 2; }
+            [[ "$path" == /* ]] || path="$CALLER_DIR/$path"
+            case "$option" in
+                --save-calibration) SAVE_CALIBRATION="$path" ;;
+                --load-calibration) LOAD_CALIBRATION="$path" ;;
+            esac
+            ;;
         --json|--junit|--log-dir)
             option="$1"
             if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
@@ -113,6 +138,27 @@ while (( $# > 0 )); do
         *)           POSITIONAL+=("$1"); shift ;;
     esac
 done
+if [[ -n "$SAVE_CALIBRATION" && -n "$LOAD_CALIBRATION" ]]; then
+    echo "run-testcases: --save-calibration and --load-calibration are mutually exclusive" >&2
+    exit 2
+fi
+if [[ -n "$SAVE_CALIBRATION" || -n "$LOAD_CALIBRATION" ]]; then
+    if ! python3 - "$SAVE_CALIBRATION" "$LOAD_CALIBRATION" "$JSON_REPORT" "$JUNIT_REPORT" "$RETAIN_LOGDIR" <<'PY'
+from pathlib import Path
+import sys
+
+save, load, report, junit, logs = sys.argv[1:]
+outputs = {Path(path).resolve() for path in (report, junit) if path}
+if logs:
+    outputs.add((Path(logs) / "overview.log").resolve())
+if any(Path(path).resolve() in outputs for path in (save, load) if path):
+    sys.exit(2)
+PY
+    then
+        echo "run-testcases: calibration and report/log paths must differ" >&2
+        exit 2
+    fi
+fi
 
 # No <spec> given at all (e.g. `./run-testcases.sh` or `./run-testcases.sh
 # -l`) defaults to '1-' — every available testcase, same as if the user
@@ -464,6 +510,29 @@ overview_case() {
     fi
 }
 
+unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS AIRGAP_TEST_KAFKA_POLL_SIZE AIRGAP_TEST_KAFKA_BATCH_SIZE
+unset AIRGAP_TEST_ACK_KAFKA_POLL_SIZE AIRGAP_TEST_ACK_BATCH_SIZE AIRGAP_TEST_TCP_ACK_MODE AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT
+require_udp=0
+has_runnable=0
+for id in "${IDS[@]}"; do
+    tc_has_auto_exit "$id" || continue
+    has_runnable=1
+    if tc_uses_calibrated_pacing "$id"; then require_udp=1; fi
+done
+if [[ -n "$LOAD_CALIBRATION" ]]; then
+    if ! airgap_load_calibration_file "$LOAD_CALIBRATION" "$require_udp"; then
+        echo "run-testcases: invalid calibration file; no containers removed or testcases started" >&2
+        exit 2
+    fi
+fi
+if [[ -n "$SAVE_CALIBRATION" ]]; then
+    if (( ! has_runnable )) || ! mkdir -p "$(dirname "$SAVE_CALIBRATION")" ||
+        [[ -d "$SAVE_CALIBRATION" || ! -w "$(dirname "$SAVE_CALIBRATION")" ]]; then
+        echo "run-testcases: cannot save calibration for this selection/path: $SAVE_CALIBRATION" >&2
+        exit 2
+    fi
+fi
+
 for id in "${IDS[@]}"; do
     tc_has_auto_exit "$id" || continue
     echo "runner: stopping and removing all airgap-tc* containers before the batch"
@@ -489,20 +558,27 @@ for id in "${IDS[@]}"; do
     break
 done
 
-unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS AIRGAP_TEST_KAFKA_POLL_SIZE AIRGAP_TEST_KAFKA_BATCH_SIZE
 for id in "${IDS[@]}"; do
     tc_has_auto_exit "$id" || continue
-    calibration_dir="$CASE_LOGDIR/kafka-calibration"
-    mkdir -p "$calibration_dir"
-    calibration_run="$(mktemp -d "$calibration_dir/run.XXXXXX")"
-    message="Kafka calibration: running once before the batch"
-    echo "$message"
-    overview "  $message"
-    if ! bash "$HERE/calibrate-test-kafka.sh" "$calibration_run/results" 2>&1 | tee "$calibration_dir/preflight.log" ||
-        ! airgap_load_kafka_calibration "$calibration_run/results"; then
-        echo "run-testcases: Kafka calibration failed; no testcases started" >&2
-        overview "  Kafka calibration: FAILED; see kafka-calibration/preflight.log"
-        exit 2
+    if [[ -z "$LOAD_CALIBRATION" ]]; then
+        calibration_dir="$CASE_LOGDIR/kafka-calibration"
+        mkdir -p "$calibration_dir"
+        calibration_run="$(mktemp -d "$calibration_dir/run.XXXXXX")"
+        message="Kafka calibration: running once before the batch"
+        echo "$message"
+        overview "  $message"
+        if ! bash "$HERE/calibrate-test-kafka.sh" "$calibration_run/results" 2>&1 | tee "$calibration_dir/preflight.log" ||
+            ! airgap_load_kafka_calibration "$calibration_run/results" ||
+            ! airgap_load_ack_calibration "$calibration_run/results"; then
+            echo "run-testcases: Kafka calibration failed; no testcases started" >&2
+            overview "  Kafka calibration: FAILED; see kafka-calibration/preflight.log"
+            exit 2
+        fi
+        overview "  Kafka calibration results: $calibration_run/results"
+    else
+        message="Kafka calibration: loaded $LOAD_CALIBRATION (all calibration skipped)"
+        echo "$message"
+        overview "  $message"
     fi
     message="Kafka calibration: selected upstream kafkaChannelBufferSize=$AIRGAP_TEST_KAFKA_POLL_SIZE; downstream batchSize=$AIRGAP_TEST_KAFKA_BATCH_SIZE"
     echo "$message"
@@ -510,11 +586,19 @@ for id in "${IDS[@]}"; do
     message="Kafka calibration: batch defaults upstream kafkaChannelBufferSize=$AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE; downstream batchSize=$AIRGAP_DOWNSTREAM_BATCH_SIZE (explicit testcase env/CLI overrides win)"
     echo "$message"
     overview "  $message"
-    overview "  Kafka calibration results: $calibration_run/results"
+    message="Confirmed TCP profile: kafkaChannelBufferSize=$AIRGAP_TEST_ACK_KAFKA_POLL_SIZE; batchSize=$AIRGAP_TEST_ACK_BATCH_SIZE; tcpAckMode=$AIRGAP_TEST_TCP_ACK_MODE; maxInFlight=$AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT (ACK comparison only)"
+    echo "$message"
+    overview "  $message"
     break
 done
 for id in "${IDS[@]}"; do
     if tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; then
+        if [[ -n "$LOAD_CALIBRATION" ]]; then
+            message="UDP calibration: loaded ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst; $AIRGAP_TEST_NUM_WORKERS workers)"
+            echo "$message"
+            overview "  $message"
+            break
+        fi
         calibration_dir="$CASE_LOGDIR/udp-calibration"
         echo "runner: calibrating UDP pacing once before the batch"
         overview "  UDP calibration: running"
@@ -533,6 +617,14 @@ for id in "${IDS[@]}"; do
         break
     fi
 done
+if [[ -n "$SAVE_CALIBRATION" ]]; then
+    if ! python3 "$HERE/lib/calibration-file.py" save "$SAVE_CALIBRATION"; then
+        echo "run-testcases: failed to save calibration; no testcases started" >&2
+        exit 2
+    fi
+    echo "Calibration saved: $SAVE_CALIBRATION"
+    overview "  Calibration saved: $SAVE_CALIBRATION"
+fi
 
 for id in "${IDS[@]}"; do
     echo

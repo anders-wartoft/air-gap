@@ -17,6 +17,23 @@
   calibration evidence. All Kafka-backed testcase application paths inherit
   the settings; deliberate test-specific environment/CLI overrides remain
   supported. Calibration failure aborts setup before testcases start.
+- TC-52 accepts `TC52_TCP_ACK_MODE` for sustained TCP/TLS comparisons and
+  checks that both endpoints activate the requested mode. Kafka buffering
+  calibration retains legacy mode in its first stage and adds a separate
+  positive ACK-mode/poll-size/buffer sweep with a configurable fixed in-flight
+  window. Confirmed buffers are selected independently of the legacy winner
+  to avoid timer-flush bottlenecks when the buffer exceeds the ACK window.
+  Existing testcase delivery modes are unchanged.
+- Added editable, versioned calibration JSON and batch
+  `--save-calibration [PATH]` / `--load-calibration [PATH]` flags (default
+  `calibration.json`). Loading validates before container cleanup and skips
+  both Kafka and UDP calibration; saving atomically replaces the file.
+- Added TC-59: sequential legacy/confirmed TCP profiles with a detailed
+  throughput/latency/settings table and CSV, requiring complete delivery.
+- Fixed an ACK-credit admission race: peers could receive an ACK before its
+  write returned and be incorrectly rejected for exceeding their negotiated
+  window. ACK writing and credit release now serialize with admission while
+  event deadlines remain independent.
 
 ### Source separation
 
@@ -29,6 +46,11 @@
 - Documented metadata-refresh-based discovery and Logstash subscription
   settings. Full Linux, deployment-scale, warm-standby and site ACL/outage
   validation remain outstanding.
+- Added TC-58 with separate source/target brokers and real Kafka
+  CREATE/WRITE/ALTER denials. Permission restoration, raw partition growth
+  from 1 to 4, and target outage followed by downstream restart recover every
+  tagged event without restarting upstream or committing unconfirmed events.
+  This isolated test does not replace site ACL/outage or deployment validation.
 
 Development builds now use the Maven project version by default for both
 Go and Java artifacts. `GIT_VERSION` remains explicitly overridable.

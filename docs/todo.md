@@ -57,11 +57,20 @@ still requires the full Linux suite before production enablement.
   startup, sends SIGHUP to the existing upstreams, verifies downstream raw-topic
   creation, and verifies duplicate input is emitted once to the common clean
   topic without restarting dedup. Covered by TC-55 and TC-46.
-- [ ] Test new topics and partition increases, missing or delayed
-  discovery, Kafka outages and permission failures, restarts, retained records,
-  source-ID collisions, migration, and recovery without silent loss. Focused
-  discovery, growth and retained-record tests exist; complete the remaining
-  site failure/recovery matrix before production enablement.
+- [x] Test new topics, partition increases, initially missing topics and
+  records retained before discovery. TC-55 covers source-to-raw routing,
+  automatic creation/expansion and common-clean deduplication; TC-46 covers
+  discovery, growth followed by cold restore, active-owner failover and legacy
+  state migration.
+- [x] Test Kafka-confirmed TCP delivery through Kafka unavailability and
+  downstream crashes/restarts without committing unconfirmed source events.
+  TC-57 verifies replay with duplicates allowed and no missing events.
+- [x] Test source-tagged TCP recovery through real Kafka CREATE/WRITE/ALTER
+  ACL denials, partition expansion and an independent target-broker outage
+  followed by downstream restart. TC-58 recovered all 27 unique tagged events
+  with the original upstream still running; duplicates allowed, no missing events.
+- [ ] Validate accidental source-ID collisions and deployment migration
+  (including offset/state continuity and rollback) before production enablement.
 - [x] Reconcile the detailed proposal with these goals and the two-instance
   redundancy baseline.
 - [ ] Run the full Linux suite, deployment-scale multi-source soak, warm standby,
@@ -153,3 +162,4 @@ a graceful-shutdown signal.
 - [ ] Continue monitoring for the previously reported upstream crash. The
   absence of observed crashes in the current release is encouraging but does
   not by itself establish the cause or confirm a fix.
+

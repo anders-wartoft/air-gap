@@ -1,0 +1,34 @@
+services:
+  source-kafka:
+    extends:
+      file: docker-compose.tc57.yml
+      service: kafka
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://source-kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@source-kafka:9093
+  target-kafka:
+    extends:
+      file: docker-compose.tc57.yml
+      service: kafka
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://target-kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@target-kafka:9093
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+  tests:
+    image: ${UPSTREAM_BASE_IMAGE:-docker.io/library/rockylinux:9}
+    depends_on:
+      source-kafka:
+        condition: service_healthy
+      target-kafka:
+        condition: service_healthy
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
+    environment:
+      AIRGAP_TEST_BIN_DIR: /airgap/work/bin
+      AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-}
+      AIRGAP_DOWNSTREAM_BATCH_SIZE: ${AIRGAP_DOWNSTREAM_BATCH_SIZE:-}
+      AIRGAP_RECOVERY_SOURCE_BROKER: source-kafka:9092
+      AIRGAP_RECOVERY_TARGET_BROKER: target-kafka:9092
+      AIRGAP_ACK_CONTROL_DIR: /airgap/work
+    entrypoint: ["/airgap/work/ack.test", "-test.v", "-test.run=^TestACKSourceSeparatedACLAndOutageRecovery$", "-test.timeout=180s"]

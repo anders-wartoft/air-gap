@@ -18,6 +18,63 @@ type confirmedWrite struct {
 
 type confirmationWriter struct{ writes chan confirmedWrite }
 
+type delayedACKWrite struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+func (c delayedACKWrite) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	<-c.release
+	return n, err
+}
+
+func TestACKAdmissionWaitsForDeliveredACKCreditRelease(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	defer conn.Close()
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := tcpack.Defaults()
+	settings.Mode, settings.MaxInFlight = 1, 1
+	session := &tcpACKSession{ctx: ctx, cancel: cancel, conn: delayedACKWrite{conn, release},
+		settings: settings, slots: make(chan struct{}, 1), pending: make(map[string]*ackEvent)}
+	if _, err := session.begin("first"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { session.written([]string{"first", "second"}) })
+	written := make(chan error, 1)
+	go func() { written <- session.writeACK([]string{"first"}) }()
+	if _, err := tcpack.Read(peer); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	admitted := make(chan error, 1)
+	go func() {
+		_, err := session.begin("second")
+		admitted <- err
+	}()
+	select {
+	case err := <-admitted:
+		close(release)
+		t.Fatalf("admission completed before ACK write released credit: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-admitted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("next event was not admitted after ACK credit release")
+	}
+}
+
 func (w *confirmationWriter) Write(string, string, int32, []byte) error { return nil }
 
 func (w *confirmationWriter) WriteConfirmed(key, _ string, _ int32, _ []byte, complete func(error)) error {

@@ -5,12 +5,16 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("kafka_calibration", HERE / "lib/kafka-calibration.py")
 calibration = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(calibration)
+FILE_SPEC = importlib.util.spec_from_file_location("calibration_file", HERE / "lib/calibration-file.py")
+calibration_file = importlib.util.module_from_spec(FILE_SPEC)
+FILE_SPEC.loader.exec_module(calibration_file)
 
 
 class KafkaCalibrationTests(unittest.TestCase):
@@ -29,6 +33,12 @@ class KafkaCalibrationTests(unittest.TestCase):
         (path / "summary.json").write_text(json.dumps(summary))
         (path / "driver-exit.txt").write_text("0\n")
         return path
+
+    def ack_trial(self, poll, batch, mode, repeat, eps, **changes):
+        path = self.trial(poll, batch, repeat, eps, **changes)
+        directory = self.root / f"a{mode}-u{poll}-d{batch}-r{repeat}"
+        path.parents[1].rename(directory)
+        return directory / "tc52.fixture/tcp"
 
     def test_selects_smallest_settings_within_five_percent_of_fastest_median(self):
         for poll, batch, rates in [(32, 32, [960, 960, 50]), (32, 128, [1000, 1000, 2000]),
@@ -77,6 +87,115 @@ class KafkaCalibrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("fresh results directory", result.stderr)
         self.assertEqual(recommendation.read_text(), "kafkaChannelBufferSize=32\n")
+
+    def test_positive_ack_selection_has_no_legacy_competitor(self):
+        for poll, batch, mode, rate in (
+                (32, 32, 32, 500), (32, 32, 128, 1000), (32, 128, 32, 600), (32, 128, 128, 900),
+                (128, 32, 32, 1020), (128, 32, 128, 1100), (128, 128, 32, 1080), (128, 128, 128, 1150)):
+            self.ack_trial(poll, batch, mode, 1, rate)
+        selected = calibration.recommend_ack(self.root, [32, 128], [32, 128], [32, 128], 1, 10, 256)
+        self.assertEqual(selected[:4], (128, 32, 128, 256))
+        self.assertIn("tcpAckMode=128", (self.root / "confirmed.properties").read_text())
+        with self.assertRaisesRegex(ValueError, "positive ACK"):
+            calibration.recommend_ack(self.root, [32], [32], [0, 128], 1, 10, 256)
+
+    def test_confirmed_buffer_is_selected_independently_of_legacy_winner(self):
+        root = self.root
+        self.root = root / "legacy"
+        for batch, rate in ((128, 80000), (512, 90000)):
+            for repeat in (1, 2):
+                self.trial(512, batch, repeat, rate)
+        legacy = calibration.recommend(self.root, [512], [128, 512], 2, 10)
+        self.assertEqual(legacy[1], 512)
+        self.root = root / "confirmed"
+        for batch, mode, rates in ((128, 32, [26000, 25000]), (128, 128, [25800, 25200]),
+                                   (512, 32, [12400, 12500]), (512, 128, [12300, 12500])):
+            for repeat, rate in enumerate(rates, 1):
+                self.ack_trial(512, batch, mode, repeat, rate)
+        selected = calibration.recommend_ack(self.root, [512], [128, 512], [32, 128], 2, 10, 256)
+        self.assertEqual(selected[:4], (512, 128, 32, 256))
+        self.assertIn("batchSize=128\n", (self.root / "confirmed.properties").read_text())
+        self.assertEqual(len((self.root / "ack-comparison.csv").read_text().splitlines()), 5)
+        result = subprocess.run(
+            ["python3", str(HERE / "lib/kafka-calibration.py"), "--ack", str(self.root),
+             "512", "128,512", "32,128", "2", "10", "256"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("batchSize=128", result.stdout)
+
+    def test_confirmed_selection_requires_all_buffer_candidates_and_repetitions(self):
+        self.ack_trial(512, 128, 32, 1, 26000)
+        with self.assertRaises(ValueError):
+            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, 256)
+        self.ack_trial(512, 512, 32, 1, 12400, outstanding=1)
+        with self.assertRaises(ValueError):
+            calibration.recommend_ack(self.root, [512], [128, 512], [32], 1, 10, 256)
+        with self.assertRaises(ValueError):
+            calibration.recommend_ack(self.root, [512], [128], [32], 2, 10, 256)
+        self.assertFalse((self.root / "confirmed.properties").exists())
+        self.assertFalse((self.root / "ack-comparison.csv").exists())
+
+    def test_editable_calibration_validation_and_duplicate_keys(self):
+        document = dict(schemaVersion=1, legacyTcp=dict(kafkaChannelBufferSize=32, batchSize=128),
+                        confirmedTcp=dict(kafkaChannelBufferSize=512, batchSize=128, tcpAckMode=64, tcpAckMaxInFlight=256),
+                        udp=dict(numWorkers=2, burstDatagrams=32, bytesPerSecond=14000000, datagramsPerSecond=10000))
+        path = self.root / "calibration.json"
+        path.write_text(json.dumps(document))
+        self.assertEqual(calibration_file.load(path, True), document)
+        command = subprocess.run(["python3", str(HERE / "lib/calibration-file.py"), "load", str(path), "1"],
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(command.stdout.strip(), "32 128 512 128 64 256 10000 14000000 32 2")
+        for invalid in (0, -1, True, 65536, "32", 32.5):
+            with self.subTest(mode=invalid):
+                document["confirmedTcp"]["tcpAckMode"] = invalid
+                with self.assertRaises(ValueError):
+                    calibration_file.validate(document)
+        path.write_text('{"schemaVersion":1,"schemaVersion":1}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            calibration_file.load(path)
+
+    def test_failed_save_preserves_existing_file_and_removes_temporary_file(self):
+        path = self.root / "calibration.json"
+        path.write_text("existing calibration\n")
+        environment = dict(AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE="32", AIRGAP_DOWNSTREAM_BATCH_SIZE="128",
+                           AIRGAP_TEST_ACK_KAFKA_POLL_SIZE="512", AIRGAP_TEST_ACK_BATCH_SIZE="128",
+                           AIRGAP_TEST_TCP_ACK_MODE="32", AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT="256",
+                           AIRGAP_TEST_UDP_PACING="10000,3000000000,32", AIRGAP_TEST_NUM_WORKERS="2")
+        with patch.object(calibration_file.os, "replace", side_effect=OSError("replace denied")):
+            with self.assertRaisesRegex(OSError, "replace denied"):
+                calibration_file.save(path, environment)
+        self.assertEqual(path.read_text(), "existing calibration\n")
+        self.assertEqual(list(self.root.iterdir()), [path])
+        environment["AIRGAP_TEST_TCP_ACK_MODE"] = "0"
+        with self.assertRaises(ValueError):
+            calibration_file.save(path, environment)
+        self.assertEqual(path.read_text(), "existing calibration\n")
+        environment["AIRGAP_TEST_TCP_ACK_MODE"] = "32"
+        calibration_file.save(path, environment)
+        document = calibration_file.load(path, True)
+        self.assertEqual(document["udp"]["bytesPerSecond"], 3000000000)
+        document["unexpected"] = 1
+        with self.assertRaises(ValueError):
+            calibration_file.validate(document)
+
+    def test_ack_table_checks_delivery_and_writes_both_profile_settings(self):
+        for mode, name in ((0, "tcp-legacy"), (128, "tcp-confirmed")):
+            path = self.trial(32, 128, 1, 1000, delivered_mib_per_second=1.5, mean_latency_ms=12)
+            target = self.root / name
+            path.rename(target)
+            (target / "upstream.properties").write_text(f"kafkaChannelBufferSize=32\ntcpAckMode={mode}\ntcpAckMaxInFlight=256\n")
+            (target / "downstream.properties").write_text("batchSize=128\n")
+        calibration.print_ack_comparison(self.root, 10)
+        text = (self.root / "ack-comparison.csv").read_text()
+        self.assertIn("0,1,32,128,0,1000", text)
+        self.assertIn("128,all,32,128,256,1000", text)
+        path = self.root / "tcp-confirmed/summary.json"
+        summary = json.loads(path.read_text())
+        summary["outstanding"] = 1
+        path.write_text(json.dumps(summary))
+        with self.assertRaises(ValueError):
+            calibration.print_ack_comparison(self.root, 10)
 
 
 if __name__ == "__main__":

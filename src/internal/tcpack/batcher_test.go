@@ -11,7 +11,13 @@ func TestACKBatcherEmitsOnlyAfterKafkaConfirmation(t *testing.T) {
 	defer peer.Close()
 	s := testSettings()
 	written := make(chan []string, 1)
-	batcher := NewBatcher(conn, s, func(ids []string) { written <- append([]string(nil), ids...) }, func(error) {})
+	batcher := NewBatcher(conn, s, func(ids []string) error {
+		if err := Write(conn, Message{Version: Version, Kind: "ack", IDs: ids}, s.Timeout()); err != nil {
+			return err
+		}
+		written <- append([]string(nil), ids...)
+		return nil
+	}, func(error) {})
 	defer batcher.Close()
 	if err := peer.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
 		t.Fatal(err)

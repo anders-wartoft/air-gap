@@ -6766,6 +6766,12 @@ the maximum currently accepted value, 512, outside a calibrated batch.
 `TC52_KAFKA_POLL_SIZE` controls upstream `kafkaChannelBufferSize`, retaining
 the batch-calibrated upstream setting, or the application default of 4 outside
 a calibrated batch. Explicit testcase settings override calibrated defaults.
+`TC52_TCP_ACK_MODE` defaults to `0` (legacy socket-write delivery and Kafka
+leader acknowledgements). A positive value enables Kafka-confirmed application
+ACKs and `acks=all` on both TCP/TLS endpoints; the harness verifies each
+endpoint actually activates the requested mode and `TC52_TCP_ACK_MAX_IN_FLIGHT`
+window (default 256). UDP is unaffected. Batch calibration separately tunes
+positive ACK modes for TC-59; TC-52's default delivery mode remains unchanged.
 `TC52_WINDOW` defaults to 10,000; increase it if the measured active
 window limits the pipeline rather than the applications. Keep both settings
 identical between comparisons. `TC52_LOAD_BIN` can supply a frozen Linux load
@@ -6787,6 +6793,14 @@ Recommendations are inherited by the batch's Kafka-backed application paths,
 including standalone Docker/native test runners. Deliberate test-specific
 environment/CLI overrides are preserved. Failure aborts batch setup, not an
 individual testcase. Production defaults are not changed.
+Calibration now has separate legacy and Kafka-confirmed stages. Each selects
+poll/buffer settings independently, with the confirmed stage also sweeping
+positive ACK modes at a fixed window. Positive modes never compete against
+legacy delivery. The batch runner can atomically
+save editable profiles with `--save-calibration [PATH]` and skip both Kafka
+and UDP preflights with `--load-calibration [PATH]` (default `calibration.json`).
+See [saving and reusing calibration](../../README.md#saving-and-reusing-testcase-calibration)
+for JSON validation and override precedence.
 
 For a historical health-probe comparison, freeze the unmodified
 `0.1.19-SNAPSHOT` (`3cfd517b066d8214b65a5d489a3cf2db7ea5007c`) applications
@@ -7019,3 +7033,66 @@ Mode `0` retains legacy socket-write delivery; mode `1` confirms each event.
 Mode `1` and mode `128` are also tested with a negotiated one-event window.
 An ACK-enabled downstream also accepts a legacy upstream. The test intentionally
 uses one broker for functional checks, not replicated-durability certification.
+
+## TC-58 — Source-separated TCP ACL and outage recovery
+
+* Runner: `./run-testcase.sh 58`
+* Separate source and target Kafka brokers; the target enables Kafka's real
+  `StandardAuthorizer`. No exposed host ports or UDP calibration.
+* Positive `tcpAckMode=20`; duplicate raw records are allowed, missing events
+  or commits beyond Kafka-confirmed events are failures.
+
+After both applications start, deny raw-topic CREATE at both cluster and topic
+scope. The first tagged event must not create its raw topic or commit its source
+offset. Restore permission and verify automatic topic creation and replay.
+Next deny WRITE, then restore it and verify the source committed prefix advances
+only after delivery.
+
+Grow the source from one partition to four while raw-topic ALTER is denied.
+The upstream uses `topicPattern` and its ten-second metadata refresh to discover
+the added source partitions without restarting.
+Events from source partition 3 must neither expand the raw topic nor commit that
+partition. Restoring ALTER must expand raw partitions from 1 to 4 and recover
+the exact identities/payloads.
+
+Finally pause only target Kafka, keeping source Kafka available. Observe new
+events crossing TCP while their source offsets remain uncommitted, then SIGKILL
+downstream. Resume target Kafka and restart only downstream: the original
+upstream must recover all 27 unique tagged events across partitions 0 and 3,
+with final source commits 24 and 3 respectively.
+
+This is isolated functional ACL/outage coverage, not a site soak, warm-standby,
+source-ID collision, deployment migration or replicated-durability certification.
+
+## TC-59 — Legacy versus Kafka-confirmed TCP throughput
+
+* Runner: `./run-testcase.sh 59`; reuses TC-52 with separate source/target
+  brokers, ten partitions and 400–1600-byte payloads.
+* Runs legacy mode `0` (`acks=1`) and a positive mode (`acks=all`) sequentially.
+  Default measurement/warmup: 300/20 seconds per profile; shorten with
+  `TC52_DURATION` / `TC52_WARMUP` for fixture validation only.
+* No UDP preflight or `-pause`; both profiles require exact delivery,
+  validated payloads, zero missing events and healthy applications.
+
+The terminal table and retained `ack-comparison.csv` show ACK mode, Kafka
+acks, poll/buffer sizes, ACK window, delivered EPS, MiB/s, mean/p99 latency,
+total delivered records and missing events. EPS covers the measurement
+interval; delivered totals also include warmup/drain.
+
+In a calibrated or loaded batch, the legacy profile uses the ordinary
+effective defaults and the confirmed profile uses its separately selected
+positive settings. Existing testcases are not switched to confirmed delivery.
+Standalone defaults are positive mode 128/window 256 and the same poll/buffer
+as legacy. Overrides: `TC59_ACK_KAFKA_POLL_SIZE`, `TC59_ACK_BATCH_SIZE`,
+`TC59_ACK_MODE`, `TC59_ACK_MAX_IN_FLIGHT`.
+
+```sh
+./run-testcases.sh --save-calibration ./tmp/calibration.json 59
+./run-testcases.sh --load-calibration ./tmp/calibration.json 59
+TC52_DURATION=30 TC52_WARMUP=3 ./run-testcase.sh 59
+```
+
+For an ACK-mode-only comparison, match confirmed poll/buffer overrides to
+`TC52_KAFKA_POLL_SIZE` / `TC52_BATCH_SIZE`. Otherwise the table compares tuned
+profiles, not ACK mode in isolation. A single-broker workload does not certify
+replicated durability or production capacity.
