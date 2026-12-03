@@ -567,6 +567,7 @@ for id in "${IDS[@]}"; do
         message="Kafka calibration: running once before the batch"
         echo "$message"
         overview "  $message"
+        calibration_start_epoch="$(date +%s)"
         if ! bash "$HERE/calibrate-test-kafka.sh" "$calibration_run/results" 2>&1 | tee "$calibration_dir/preflight.log" ||
             ! airgap_load_kafka_calibration "$calibration_run/results" ||
             ! airgap_load_ack_calibration "$calibration_run/results"; then
@@ -574,6 +575,10 @@ for id in "${IDS[@]}"; do
             overview "  Kafka calibration: FAILED; see kafka-calibration/preflight.log"
             exit 2
         fi
+        calibration_elapsed=$(( $(date +%s) - calibration_start_epoch ))
+        message="Kafka calibration: completed in $(format_duration "$calibration_elapsed") (${calibration_elapsed}s)"
+        echo "$message"
+        overview "  $message"
         overview "  Kafka calibration results: $calibration_run/results"
     else
         message="Kafka calibration: loaded $LOAD_CALIBRATION (all calibration skipped)"
@@ -603,6 +608,7 @@ for id in "${IDS[@]}"; do
         echo "runner: calibrating UDP pacing once before the batch"
         overview "  UDP calibration: running"
         mkdir -p "$calibration_dir"
+        calibration_start_epoch="$(date +%s)"
         if ! bash "$HERE/calibrate-test-udp.sh" "$calibration_dir" >"$calibration_dir/preflight.log" 2>&1 ||
             ! airgap_load_udp_calibration "$calibration_dir/pacing.properties" ||
             ! airgap_load_udp_workers "$calibration_dir/worker-recommendation.properties"; then
@@ -611,6 +617,10 @@ for id in "${IDS[@]}"; do
             overview "  UDP calibration: FAILED; see udp-calibration/preflight.log"
             exit 2
         fi
+        calibration_elapsed=$(( $(date +%s) - calibration_start_epoch ))
+        message="UDP calibration: completed in $(format_duration "$calibration_elapsed") (${calibration_elapsed}s)"
+        echo "$message"
+        overview "  $message"
         cat "$calibration_dir/pacing.properties"
         echo "UDP calibration: selected $AIRGAP_TEST_NUM_WORKERS workers"
         overview "  UDP calibration: ready ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst; $AIRGAP_TEST_NUM_WORKERS workers)"

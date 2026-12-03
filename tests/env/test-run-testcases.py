@@ -93,6 +93,29 @@ class BatchRunnerTests(unittest.TestCase):
             timeout=15,
         )
 
+    def test_calibration_elapsed_times_are_reported_after_each_preflight(self):
+        clock = self.root / "clock"
+        clock.write_text("1000\n")
+        self.environment["FAKE_CLOCK"] = str(clock)
+        date = self.root / "date"
+        date.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [[ "$*" == +%s ]]; then cat "$FAKE_CLOCK"; else exec /bin/date "$@"; fi\n'
+        )
+        date.chmod(0o755)
+        for name, timestamp in (("kafka", 1087), ("udp", 1099)):
+            with (self.runner / f"calibrate-test-{name}.sh").open("a") as calibration:
+                calibration.write(f'printf "{timestamp}\\n" > "$FAKE_CLOCK"\n')
+        result = self.run_batch("--log-dir", "timed", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        overview = (self.root / "timed/overview.log").read_text()
+        for message in ("Kafka calibration: completed in 1m27s (87s)",
+                        "UDP calibration: completed in 12s (12s)"):
+            self.assertIn(message, result.stdout)
+            self.assertIn(message, overview)
+        self.assertLess(overview.index("Kafka calibration: completed"), overview.index("UDP calibration: running"))
+        self.assertLess(overview.index("UDP calibration: completed"), overview.index("testcase 1 RUNNING"))
+
     def test_saved_calibration_roundtrips_and_loading_skips_both_preflights(self):
         first = self.run_batch("--save-calibration", "tuning/calibration.json", "1")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -112,6 +135,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertNotIn("preflight", (self.runner / "pacing-calls").read_text())
         self.assertFalse((self.runner / "calibration-order").exists())
         self.assertIn("all calibration skipped", (self.root / "loaded/overview.log").read_text())
+        self.assertNotIn("calibration: completed in", (self.root / "loaded/overview.log").read_text())
         self.assertEqual((self.runner / "worker-calls").read_text().splitlines()[-2:], ["1=2", "3=2"])
 
     def test_default_calibration_filename_and_invalid_files_do_not_start_cases(self):
