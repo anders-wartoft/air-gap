@@ -144,18 +144,48 @@ a graceful-shutdown signal.
 
 ## UDP sender authentication
 
-- [ ] Review the [authentication proposal](../tmp/%C3%96msesidig%20autentisering.md)
+- [ ] Implement the interactive configuration utility described in the
+  [UDP sender authentication specification](./UDP-Sender-Authentication.md),
+  covering upstream, create, resend, downstream, and dedup.
+- [ ] Implement the combined Kafka/UDP calibration and downstream helper
+  described in the same specification, with unit and Docker tests.
+- [ ] Resolve the open choices in the
+  [UDP sender authentication specification](./UDP-Sender-Authentication.md)
   with the project before implementation.
 - [ ] Verify a library supports the final RFC 9180 and the chosen HPKE mode and
   suite. Define versioning, key provisioning and rotation, replay handling,
   nonce uniqueness and persistence across restarts.
-- [ ] Decide how to identify trusted upstream senders without unnecessary
-  manual configuration. Compare a public-key-derived ID with a generated,
-  persisted ID; define collision detection and key-rotation behavior.
+- [ ] Use the upstream certificate's full subject DN as the sender identity.
+  Downstream uses an explicitly configured CA or pinned-certificate trust
+  mode; a DN alone is not proof of identity. Multiple certificates with the
+  same subject DN represent the same sender during rotation, so CA issuance
+  policy must prevent unrelated senders from receiving the same DN.
   Keep sender identity distinct from `sourceId`.
+- [ ] Automatically select the currently valid upstream certificate with
+  the latest `notBefore` from a configured directory. Detect newly installed
+  certificates and validity changes without restarting. When allowed, use an
+  expired certificate with a warning if no valid certificate is available;
+  pause if no permitted usable certificate remains. Protect unencrypted
+  private-key files using OS permissions and filesystem access controls.
+- [ ] Document that downstream must trust the issuing CA before upstream
+  rotates: a one-way link cannot confirm that downstream accepted the new key.
+  Define how certificate validity and traffic-key overlap interact with
+  delayed and reordered datagrams.
+- [ ] Document that Kafka deduplication is the chosen mitigation for replays;
+  it does not prevent UDP packet or key-exchange replays.
 - [ ] Test loss and reordering of key exchanges and data, key rotation, replay,
   restarts and state restoration. A one-way link cannot provide live mutual
   authentication to the sender.
+
+## User manual
+
+- [ ] Create `User Manual.md` covering:
+  - Setup with `airgap-configure`, pre-production calibration, and a second
+    configuration run using the calibration results to generate environment files.
+  - Daily use and operation.
+  - Certificate upgrades and rotation.
+  - Troubleshooting.
+  - An FAQ and other relevant operational topics.
 
 ## Upstream stability
 

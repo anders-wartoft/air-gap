@@ -861,6 +861,62 @@ func TestReceiverFragmentLimitHandlesOversizedEvents(t *testing.T) {
 	}
 }
 
+func TestUnencryptedCompressionThreshold(t *testing.T) {
+	saved := config
+	defer func() { config = saved }()
+
+	tests := []struct {
+		name       string
+		threshold  int
+		length     int
+		compressed bool
+	}{
+		{"disabled", 0, 11, false},
+		{"below threshold", 10, 9, false},
+		{"at threshold", 10, 10, false},
+		{"above threshold", 10, 11, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config = DefaultConfiguration()
+			config.encryption = false
+			config.payloadSize = 1400
+			config.compressWhenLengthExceeds = tt.threshold
+			original := bytes.Repeat([]byte("a"), tt.length)
+			transport := &captureTransport{}
+			if !kafkaHandlerWithContext(context.Background(), time.Time{}, transport, "topic_0_1", nil, time.Now(), original) {
+				t.Fatal("event processing failed")
+			}
+			if len(transport.messages) != 1 {
+				t.Fatalf("got %d frames, want one", len(transport.messages))
+			}
+			messageType, id, payload, err := protocol.ParseMessage(transport.messages[0], protocol.CreateMessageCache())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantType := protocol.TYPE_CLEARTEXT
+			if tt.compressed {
+				wantType = protocol.Merge(wantType, protocol.TYPE_COMPRESSED_GZIP)
+			}
+			if messageType != wantType {
+				t.Errorf("message type = %d, want %d", messageType, wantType)
+			}
+			if id != "topic_0_1" {
+				t.Errorf("message ID = %q, want topic_0_1", id)
+			}
+			if tt.compressed {
+				payload, err = protocol.DecompressGzip(payload, len(original))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(payload, original) {
+				t.Errorf("payload = %q, want %q", payload, original)
+			}
+		})
+	}
+}
+
 func TestReceiverFragmentLimitUsesCompressedSize(t *testing.T) {
 	saved := config
 	defer func() { config = saved }()
