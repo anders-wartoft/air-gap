@@ -866,6 +866,81 @@ For detailed information, configuration options, rule format, and examples, see 
 
 ## Configuration
 
+### Generating configuration with airgap-configure
+
+`airgap-configure` is an interactive factory tool that writes matching
+configuration files for upstream, resend, downstream, create and dedup. It is
+not included in the installation packages; build it with
+`make airgap-configure` and run it on a workstation:
+
+```bash
+mkdir -p tmp
+./airgap-configure ./tmp   # the directory defaults to ./tmp and must already exist
+```
+
+The tool explains every setting and shows its default in brackets. Press Enter
+to accept the default, or enter `-` for an empty value. Settings that must be
+equal on both sides, such as `transport`, `targetPort`, `sourceIdEnabled`,
+`udpAuthEnabled`, `rawTopicPrefix` and the gap topic, are asked once and
+written to every component that uses them. Before writing, the tool checks
+compatibility, for example that downstream accepts the fragment count and
+key-exchange size upstream can produce, and that dedup's `RAW_TOPICS` cover
+the topics downstream writes. It asks again for any setting that fails a
+check.
+
+Each run writes one generation `N` of files with mode 0600 and never
+overwrites existing files:
+
+| Component | Files |
+| --- | --- |
+| upstream | `upstream-N.properties`, `upstream-N.env` |
+| resend | `resend-N.properties`, `resend-N.env` |
+| downstream | `downstream-N.properties`, `downstream-N.env` |
+| create | `create-N.properties`, `create-N.env` |
+| dedup | `dedup-N.env` |
+
+When the directory already contains generated files, the tool loads each
+component's highest generation as the defaults for the whole session and
+writes the next generation. For example, with `tmp/upstream-5.env` present
+the new files are `upstream-6.*` and so on. If a component has both files
+and an environment value differs from the properties value, the environment
+value wins, as it does in the component, and the tool warns without printing
+the value.
+
+The `.properties` and `.env` files of a component each contain all of its
+settings, so an installation can use either one on its own.
+
+With `--minimal`, for example `./airgap-configure --minimal ./tmp`, the tool
+asks the same questions but writes only the settings whose value differs from
+the default. The component then uses its built-in default for every omitted
+setting. A later run loads a minimal generation like any other, so omitted
+settings are offered at their defaults. Use minimal files on their own: they
+cannot reset a value that another configuration source, such as a second
+properties or env file, sets to something other than the default. Environment files
+use `NAME=value` lines without `export`, quoted where needed so that both
+`bash` and systemd `EnvironmentFile=` read the same value, for example
+`/etc/default/airgap-downstream`. The Go components use the prefixes
+`AIRGAP_UPSTREAM_`, `AIRGAP_RESEND_`, `AIRGAP_DOWNSTREAM_` and
+`AIRGAP_CREATE_`; dedup uses its own names such as `RAW_TOPICS`.
+
+* Generated Go-component env files contain `AIRGAP_<COMPONENT>_EMPTY_ENV_OVERRIDES=true`.
+  With this line an empty variable such as `AIRGAP_UPSTREAM_NIC=` overrides the
+  properties value with an empty value. Without it, empty variables are
+  ignored as before.
+* Settings that do not apply to the chosen configuration, such as UDP
+  authentication with `transport=tcp`, are kept as
+  `# airgap-configure: name=value` comments. The components ignore them, and a
+  later run offers them as defaults.
+* The tool does not prompt for dedup's `KAFKA_` client settings. Add those to
+  `dedup-N.env` by hand. Later runs copy existing `KAFKA_` lines into the next
+  generation without printing their values.
+* create reads `AIRGAP_CREATE_KEY_PASSWORD_FILE` as well as `keyPasswordFile`.
+
+For Kafka and UDP tuning, the tool asks for a calibration result file (JSON
+schema version 1 or 2). If you leave this empty, it keeps the loaded or
+default tuning values and prints a warning. Calibration measures one workload
+on one hardware setup and is a starting point, not a capacity guarantee.
+
 ### Upstream Settings
 
 The upstream OS must be configured for static route and arp for the ip address used to send UDP. Upstream will need both a public key and a configuration file with the following properties:
@@ -1223,94 +1298,100 @@ Some problems that may arise are:
 - The UDP sending fails. Check that you have static arp (arp -s) and route (ip route add) enabled.
 - If the UDP connection is very unstable, then condider using two instances of upstream/downstream sending the same information over two different hardware diodes to the same Kafka and the same topic. Duplicates should be removed by the gap-detection so the result should be a more stable connection.
 
-### Calibrating UDP pacing before installing a data diode
+### Calibrating Kafka and UDP before installing a data diode
 
-Run calibration once per hardware and network setup, in an isolated maintenance
-window before installing the diode. Start normal UDP downstream, configured to
-write to Kafka. Pre-create a dedicated, short-retention topic named
-`airgap-calibration` or `airgap-calibration-NAME` on that broker. The topic must
-not be translated on downstream, shared with another writer, or consumed by
-production applications. The calibration topic's partition count affects the
-workload; choose a count representative of your deployment.
-
-From the upstream host, with temporary access to downstream Kafka:
+Run calibration once per hardware and network setup, in an isolated
+maintenance window before installing the diode, with the generated
+installation files. Stop the upstream and downstream services and run both
+sides as command-line applications instead:
 
 ```sh
-upstream --calibrate --address=downstream.example:1234 \
-  --brokers=kafka.example:9092 --topic=airgap-calibration-site1
+# On the downstream host:
+downstream --calibrate /etc/airgap/downstream.properties --options=down.json
+# On the upstream host:
+upstream --calibrate /etc/airgap/upstream.properties --options=up.json \
+  --output=./tmp/calibration.json
 ```
 
-`--nic` optionally binds to the upstream interface. Kafka verification supports
-plaintext, TLS with `--kafka-ca-file`, or mutual TLS with `--kafka-cert-file` and
-`--kafka-key-file` (and `--kafka-key-password-file` if needed). SASL is not
-supported. Calibration reads directly from the topic without joining a consumer
-group, committing offsets, or creating topics.
+`downstream --calibrate` is a cooperating helper. It listens on TCP port 1236
+(`control.port`) at downstream's listen address, starts the downstream trial
+processes that upstream asks for, verifies delivery in downstream Kafka, and
+exits when calibration finishes. **The control connection is not
+authenticated or encrypted; use it only on a trusted, isolated network.**
+Upstream connects to the helper at its configured UDP target address unless
+`control.helperAddress` is set. Kafka connections use each side's configured
+Kafka settings, including TLS. TCP trials use the configured TCP TLS settings,
+including ones `airgap-configure` preserved in comments for a UDP
+installation; a certificate failure fails the profile instead of falling back
+to plaintext.
 
-After checking routing, the command tests increasing caps using synthetic
-400–1,600 byte records with a 1,400-byte UDP payload ceiling. It checks every
-record in Kafka and stops increasing at the first delivery shortfall. By default
-each rate is tested for 10 seconds, plus 3 seconds to observe the Kafka tail.
-Use `--rates`, `--duration`, `--drain`, and `--burst` to adjust the trial and
-`--help` to see the accepted ranges. The recommendation is reduced by 20% from
-the best measured passing rate (never above its configured cap), then tested
-again. Trial details go to stderr; only the three paste-ready UDP pacing
-properties go to stdout. Failed calibration exits nonzero and prints no settings.
+For each selected source topic, calibration runs three stages in order and
+records one profile per stage:
 
-For one measurement with existing pacing settings, use
-`--measure-pacing=DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST` instead of
-`--rates` or `--burst`. This reports measured datagrams/s and sent and
-verified record counts, not a new recommendation. A completed measurement can
-report lost records; compare the counts before treating it as loss-free.
+1. `legacyTcp`: sweeps `kafkaChannelBufferSize` and downstream `batchSize`
+   over TCP without application ACKs.
+2. `confirmedTcp`: adds the `tcpAckMode` and `tcpAckMaxInFlight` sweep.
+3. `udp`: with the legacy batch size, increases UDP pacing rates until records
+   are lost, keeps the best loss-free rate less a 20% safety margin, compares
+   downstream `numWorkers` candidates at that rate, and finally checks the
+   recommendation end to end through Kafka. UDP is skipped if `legacyTcp`
+   failed.
 
-#### Comparing UDP worker counts
+Kafka recommendations are the smallest settings within 5% of the fastest
+median throughput. Worker counts whose loss-free rates are within 1% count as
+tied, and ties prefer fewer workers. UDP trials use unencrypted, uncompressed
+synthetic traffic, so authentication, encryption, and compression overhead
+are not measured; calibration logs a warning about this. Each trial runs
+upstream with one undelayed sending thread and `eps=-1`, ignoring
+`AIRGAP_UPSTREAM_*`/`AIRGAP_DOWNSTREAM_*` environment overrides.
 
-The upstream calibration command measures the currently running downstream; it
-cannot change its settings. In an isolated staging environment, restart
-downstream between trials and use the same calibration topic, rates, duration,
-burst, hardware and Kafka configuration. For example, try `numWorkers=2`,
-`10` and `20` in the downstream properties file. Save each run's stdout and
-stderr separately, along with downstream logs.
+Calibration writes synthetic records to the selected source topics and, after
+translation, to the destination topics, so use a dedicated test installation
+or topics whose consumers tolerate test data. Records go only to source
+partitions that map to an existing destination partition. If Kafka assigns
+the trial consumer no partitions, calibration stops with an error.
 
-Compare the recommended loss-free pacing rate, actual measured rates and
-verified records, CPU, Kafka latency and lag, and socket/NIC drops. Repeat
-trials and test sustained, bursty and representative large/fragmented payloads.
-The calibrator uses one UDP sender flow and synthetic cleartext records, so
-also test realistic encryption, traffic and one, two and three concurrent
-senders separately. Choose the simplest configuration meeting throughput,
-latency and loss requirements; a calibration result is not a universal optimum.
-Do not run these tests against production traffic or across an installed
-one-way diode: calibration needs temporary access to downstream Kafka.
+Both sides accept a JSON `--options` file; missing fields use the defaults
+listed in [Calibration options](docs/UDP-Sender-Authentication.md#calibration-options).
+Options shared by both sides must match or calibration stops with an error.
+For example, a shorter run with fewer candidates:
 
-For a quick Docker comparison on a development host, run:
+```json
+{
+  "topics": ["transfer"],
+  "kafka": {"pollSizes": [32, 512], "batchSizes": [128, 512], "repetitions": 1},
+  "udp": {"rates": [20000, 40000], "workerCounts": [2, 10]}
+}
+```
+
+The result is a version-2 JSON file (default `./tmp/calibration.json`, mode
+0600) with a `success`, `failed`, or `skipped` status and reason per topic and
+profile. If any profile does not succeed, or calibration is interrupted, the
+result is written to `calibration.partial.json` instead and the command exits
+nonzero. [`airgap-configure`](#generating-configuration-with-airgap-configure) reads either file and
+offers the successful recommendations as defaults. Upstream's
+`udpPacingDatagramsPerSecond`, `udpPacingBytesPerSecond`, and
+`udpPacingBurstDatagrams` come from the `udp` profile.
+
+The Docker test runner calibrates once before UDP batches with:
 
 ```sh
 bash tests/env/calibrate-test-udp.sh /tmp/airgap-calibration
 ```
 
-The initial pacing calibration uses 10 downstream workers. The script then
-tests 2 and 20 workers using the same calibrated datagram rate, byte rate and
-burst. It reuses the initial confirmation trial for 10 workers; pacing is not
-recalibrated per worker.
-It selects the highest measured rate among trials that deliver every record,
-preferring fewer workers on ties. A candidate that loses records is excluded;
-an operational error or no loss-free candidate aborts the sweep.
-Set `CALIBRATION_WORKERS` to a comma-separated increasing list to test other
-counts. `worker-comparison.csv` records measured rates and sent/verified
-records, `worker-recommendation.properties` contains the selected worker
-count, and `pacing.properties` preserves the initial pacing recommendation.
-Because all candidates use the same cap, small rate differences can reflect
-measurement noise and the comparison cannot determine their maximum capacity.
-The batch test runner prints the selected worker count, records it in
-`overview.log`, and passes it to downstream test containers.
-These are Docker-host results; validate again on dedicated staging hardware.
+It runs the combined calibration against the TC-52 stress topology, using the
+batch's current Kafka settings, and writes `calibration.json`,
+`pacing.properties`, `worker-recommendation.properties`, and
+`worker-comparison.csv` (one row per worker trial). Set `CALIBRATION_WORKERS`
+to a comma-separated increasing list to test other worker counts. These are
+Docker-host results; validate again on dedicated staging hardware.
 
-Copy the settings into your upstream properties manually and remove upstream's
-temporary access to downstream Kafka before installing the diode. Production
-upstream uses the static pacing settings and needs no return path. These
-results are a starting point, not a guarantee: synthetic traffic does not
-exercise source Kafka, production compression/encryption, or the installed
-diode. Operators can raise `udpPacingDatagramsPerSecond` in small increments
-and recheck loss and latency under representative load after installation.
+Calibration results are a starting point, not a guarantee: synthetic traffic
+does not exercise production compression/encryption, concurrent senders, or
+the installed diode. Remove the calibration network path before installing the
+diode; production upstream uses the static settings and needs no return path.
+Operators can raise `udpPacingDatagramsPerSecond` in small increments and
+recheck loss and latency under representative load after installation.
 The byte-rate cap can still limit throughput independently of the datagram cap.
 The burst size also matters: each pacer timer wake-up releases at most one
 burst of datagrams, so keep `udpPacingBurstDatagrams` at least

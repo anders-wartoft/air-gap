@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"sitia.nu/airgap/src/logging"
-	"sitia.nu/airgap/src/protocol"
+	"sitia.nu/airgap/src/udpauth"
 )
 
 type memoryStallNotice struct {
@@ -40,7 +40,7 @@ func memoryStallMessage(c TransferConfiguration, notice memoryStallNotice) strin
 }
 
 func sendMemoryStallStatus(transport TransportClient, c TransferConfiguration, message string) error {
-	messages, err := protocol.FormatMessageChecked(protocol.TYPE_STATUS, "STATUS", []byte(message), c.payloadSize)
+	messages, err := formatStatus(c, udpauth.CategoryResource, udpauth.SeverityWarning, []byte(message))
 	if err != nil {
 		return err
 	}

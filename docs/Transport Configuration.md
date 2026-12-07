@@ -376,10 +376,9 @@ udpPacingBurstDatagrams=32
 
 Keep the burst at least `udpPacingDatagramsPerSecond / 1000`: each pacer timer
 wake-up releases at most one burst, so smaller values cap effective throughput
-below the configured rate. Use `upstream --calibrate` to measure the highest
-loss-free rate for a link before installing the diode — see
-[Calibrating UDP pacing](../README.md#calibrating-udp-pacing-before-installing-a-data-diode)
-in the README.
+below the configured rate. Use `upstream --calibrate` with the `downstream --calibrate` helper to
+measure the highest loss-free rate for a link before installing the diode — see
+[Calibrating Kafka and UDP](../README.md#calibrating-kafka-and-udp-before-installing-a-data-diode) in the README.
 
 ## Monitoring Transport Health
 

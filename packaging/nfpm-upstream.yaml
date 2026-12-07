@@ -25,6 +25,11 @@ contents:
     file_info:
       mode: 0755
 
+  - src: target/linux-amd64/airgap-cert-subject
+    dst: /usr/local/bin/airgap-cert-subject
+    file_info:
+      mode: 0755
+
   # Systemd services
   - src: packaging/systemd/airgap-upstream@.service
     dst: /lib/systemd/system/airgap-upstream@.service

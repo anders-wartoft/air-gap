@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"sitia.nu/airgap/src/logging"
-	"sitia.nu/airgap/src/protocol"
+	"sitia.nu/airgap/src/udpauth"
 )
 
 // lostEventPrefix marks the substitute payload that upstream forwards when the
@@ -194,7 +194,7 @@ func emitLostMessageTruncated(transport TransportClient, fileName string, fileDa
 	if transport == nil || rendered == "" {
 		return
 	}
-	messages, err := protocol.FormatMessageChecked(protocol.TYPE_STATUS, "STATUS", []byte(rendered), config.payloadSize)
+	messages, err := formatStatus(config, udpauth.CategoryKafka, udpauth.SeverityWarning, []byte(rendered))
 	if err != nil {
 		Logger.Errorf(attrs.With(logging.ErrorType(err)), "Could not format lost-message-truncated status for file %s: %v", fileName, err)
 		return

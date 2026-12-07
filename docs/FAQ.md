@@ -14,7 +14,8 @@ UDP broadcast in virtualized environments (VMware, KVM, VirtualBox, Hyper-V) is 
 > **First try UDP pacing.** Since 0.2.1, upstream can pace UDP sending with a
 > shared datagram/byte budget (`udpPacingDatagramsPerSecond`,
 > `udpPacingBytesPerSecond`, `udpPacingBurstDatagrams`), and
-> `upstream --calibrate` measures the highest loss-free rate for the link. In
+> `upstream --calibrate` (with the `downstream --calibrate` helper) measures
+> the highest loss-free rate for the link. In
 > lab tests pacing took receive-buffer drops from ~9 % at full speed to zero.
 > See [Transport Configuration](Transport%20Configuration.md#udp-pacing). The
 > strategies below remain useful in addition to pacing.

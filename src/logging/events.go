@@ -41,6 +41,15 @@ const (
 	EventUDPSend    = "udp.send"
 	EventUDPReceive = "udp.receive"
 
+	// Sender-authenticated UDP: key exchanges, certificate directories,
+	// imports, and unauthenticated STATUS.
+	EventUDPAuth        = "udp.auth"
+	EventUDPAuthReceive = "udp.auth.receive"
+	EventUDPAuthSend    = "udp.auth.send"
+	EventUDPAuthReload  = "udp.auth.reload"
+	EventUDPAuthImport  = "udp.auth.import"
+	EventUDPAuthStatus  = "udp.auth.status"
+
 	// TLS, including certificate pinning.
 	EventTLSHandshake  = "tls.handshake"
 	EventTLSPinVerify  = "tls.pin.verify"

@@ -267,6 +267,41 @@ class KafkaCalibrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             calibration_file.load(path)
 
+    def test_version_two_results_use_first_topic_with_required_profiles(self):
+        def ok(**values):
+            return dict(status="success", values=values)
+        legacy = ok(kafkaChannelBufferSize=32, batchSize=128)
+        confirmed = ok(kafkaChannelBufferSize=512, batchSize=128, tcpAckMode=32, tcpAckMaxInFlight=256)
+        udp = ok(datagramsPerSecond=10000, bytesPerSecond=14000000, burstDatagrams=32, numWorkers=2)
+        failed = dict(status="failed", reason="records were missing")
+        document = dict(schemaVersion=2, topics={
+            "b": dict(legacyTcp=legacy, confirmedTcp=confirmed, udp=udp),
+            "a": dict(legacyTcp=failed, confirmedTcp=confirmed, udp=udp),
+            # Byte ordering puts "B" before "a" and "b".
+            "B": dict(legacyTcp=legacy, confirmedTcp=confirmed, udp=dict(status="skipped", reason="legacy failed")),
+        })
+        path = self.root / "calibration.partial.json"
+        path.write_text(json.dumps(document))
+        kafka_only = calibration_file.load(path)
+        self.assertIsNone(kafka_only["udp"])
+        self.assertEqual(kafka_only["legacyTcp"], legacy["values"])
+        command = subprocess.run(["python3", str(HERE / "lib/calibration-file.py"), "load", str(path), "1"],
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(command.stdout.strip(), "32 128 512 128 32 256 10000 14000000 32 2")
+        self.assertIn("topic b", command.stderr)
+        document["topics"]["b"]["udp"] = failed
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, "no topic"):
+            calibration_file.load(path, True)
+        for broken in (dict(status="success"), dict(status="done", values={}), dict(status="failed"),
+                       dict(status="success", values=dict(kafkaChannelBufferSize=0, batchSize=1))):
+            with self.subTest(profile=broken):
+                document["topics"]["b"]["legacyTcp"] = broken
+                path.write_text(json.dumps(document))
+                with self.assertRaises(ValueError):
+                    calibration_file.load(path)
+
     def test_failed_save_preserves_existing_file_and_removes_temporary_file(self):
         path = self.root / "calibration.json"
         path.write_text("existing calibration\n")

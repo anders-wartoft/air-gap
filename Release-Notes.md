@@ -1,5 +1,84 @@
 # Release Notes
 
+## 0.2.4-SNAPSHOT
+
+### Authenticated UDP (udpAuth)
+
+- Added opt-in sender-authenticated, recipient-encrypted UDP, enabled
+  separately on upstream, resend, and downstream with `udpAuthEnabled`
+  (default `false`). An authenticated listener does not accept legacy UDP,
+  and authenticated UDP cannot be combined with legacy UDP encryption or TCP.
+  STATUS messages remain unauthenticated and unencrypted.
+- Upstream and resend identify themselves by their certificate's full subject
+  DN (`udpAuthSenderDN`) and encrypt to the downstream recipient
+  (`udpAuthRecipientDN`). Downstream trusts senders either through a CA
+  directory (with optional CRLs in `udpAuthCRLDir`) or through pinned sender
+  certificates; `udpAuthSenderTrustMode` (`ca` or `pin`) must be set
+  explicitly. A sender's DN is not mapped to permitted `sourceId` values.
+- Automatic certificate rotation: installations can place several
+  certificates with different `notBefore`/`notAfter` in the identity and
+  recipient certificate directories. Upstream selects a currently valid
+  certificate with the latest `notBefore`, falls back to an allowed expired
+  certificate with a WARN, and detects new or changed files without a restart
+  (`udpAuthDirectoryCheckSeconds`, or SIGHUP for imports). See
+  [UDP sender authentication](docs/UDP-Sender-Authentication.md) for the
+  staged-rotation procedure.
+- Private keys for udpAuth are unencrypted PKCS#8 or SEC1 PEM files protected
+  by filesystem permissions; encrypted keys are rejected, and world-readable
+  or world-writable key files produce a WARN and STATUS warning.
+- Added `airgap-cert-subject CERTIFICATE`, which prints a certificate's
+  subject DN in RFC 4514 form for provisioning scripts.
+- Docker testcase TC-60 covers authenticated delivery, rejection of
+  untrusted senders, and resend over authenticated UDP.
+
+### airgap-configure
+
+- Added the interactive factory tool `airgap-configure [directory]` (default
+  `./tmp`, built with `make airgap-configure`). It explains every upstream,
+  resend, downstream, create, and dedup setting, offers defaults, asks shared
+  settings once, and checks cross-component compatibility before writing.
+- Each run writes a new generation of `NAME-N.properties` and `NAME-N.env`
+  files (mode 0600) and loads the highest existing generation as defaults.
+  Env files use `NAME=value` lines readable by both `bash` and systemd
+  `EnvironmentFile=`. Version-1 and version-2 calibration results can be
+  supplied as tuning defaults.
+- `airgap-configure --minimal` writes only the settings whose value differs
+  from the default.
+- Go components accept `AIRGAP_<COMPONENT>_EMPTY_ENV_OVERRIDES=true`, which
+  lets an empty environment variable override a properties value.
+- Docker testcase TC-61 runs upstream and downstream from generated
+  `--minimal` files.
+
+### Combined Kafka/UDP calibration
+
+- `upstream --calibrate [upstream.properties] [--options=FILE] [--output=FILE]`
+  now calibrates legacy TCP, confirmed TCP, and UDP in that order for each
+  selected topic, using the installation's own properties. It works with the
+  new helper `downstream --calibrate [downstream.properties] [--options=FILE]`,
+  which starts downstream trial processes and verifies delivery in Kafka. The
+  helper's control connection (default TCP port 1236) is unauthenticated and
+  must only be used on a trusted, isolated network.
+- The UDP stage uses the selected legacy TCP batch size so slow downstream
+  Kafka settings do not limit UDP results, then compares downstream worker
+  counts (rates within 1% count as tied, preferring fewer) and finishes with
+  an end-to-end check. Authentication, encryption, and compression overhead
+  are not measured.
+- A Kafka trial fails for missing records only after `kafka.drainSeconds`
+  without progress, so slow candidates are measured instead of failing the
+  run. `calibrate-test-udp.sh` offers both the batch's plain TCP and
+  confirmed TCP poll and batch sizes as candidates.
+- All candidates and timings can be changed with JSON options files; options
+  shared by both sides must match. The result is a version-2 JSON file with a
+  per-topic, per-profile status; incomplete runs write
+  `calibration.partial.json` and exit nonzero.
+- **Breaking:** the UDP-only flags (`--address`, `--nic`, `--brokers`, `--topic`,
+  `--rates`, `--duration`, `--drain`, `--burst`, `--measure-pacing`, and the
+  Kafka TLS flags) were removed. `tests/env/calibrate-test-udp.sh` now runs
+  the combined calibration and keeps its output files, and the batch runner's
+  `--load-calibration` accepts version-2 files.
+- Docker testcase TC-62 covers the combined run, TCP TLS without plaintext
+  fallback, conflicting options, a missing helper, and invalid arguments.
+
 ## 0.2.3-SNAPSHOT
 
 ### Kafka calibration
@@ -311,7 +390,7 @@ Go and Java artifacts. `GIT_VERSION` remains explicitly overridable.
   effective throughput below the configured rate.
 
   Example upstream environment settings (use rates
-  [calibrated for your link](./README.md#calibrating-udp-pacing-before-installing-a-data-diode)):
+  [calibrated for your link](./README.md#calibrating-kafka-and-udp-before-installing-a-data-diode)):
 
   ```sh
   export AIRGAP_UPSTREAM_UDP_PACING_DATAGRAMS_PER_SECOND=28939

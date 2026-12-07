@@ -18,6 +18,7 @@ import (
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/mtu"
 	"sitia.nu/airgap/src/protocol"
+	"sitia.nu/airgap/src/udpauth"
 	"sitia.nu/airgap/src/version"
 )
 
@@ -379,11 +380,18 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 		), "To time is set to: %s", toTime.Format(time.RFC3339))
 	}
 
+	udpAuth, err := startUDPAuth(ctx, config, udpClient)
+	if err != nil {
+		Logger.Fatalf(logging.Event(logging.EventUDPAuthSend, logging.Failure()).Merge(logging.Err(err)),
+			"Cannot start authenticated UDP: %v", err)
+	}
+	defer stopUDPAuth(udpAuth)
+
 	// Send startup status message
 	Logger.Debug(logging.Event(logging.EventAppStart),
 		"Sending startup status message")
-	messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
-		fmt.Appendf(nil, "%s %s starting up with resendFileName: %s", protocol.GetTimestamp(), config.id, config.resendFileName), config.payloadSize)
+	messages := formatStatus(config, udpauth.CategoryStartup, udpauth.SeverityInfo,
+		fmt.Appendf(nil, "%s %s starting up with resendFileName: %s", protocol.GetTimestamp(), config.id, config.resendFileName))
 	if len(messages) > 0 {
 		if err := udpClient.SendMessage(messages[0]); err != nil {
 			Logger.Errorf(logging.Event(logging.EventMessageDeliver).Merge(logging.Err(err)),
@@ -618,7 +626,12 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 		var messages [][]byte
 		var err error
 		var messageType uint8
-		if config.encryption {
+		if udpAuth != nil {
+			messages, err = udpAuth.EncodeWait(ctx, sendID, received, isCompressed, 0)
+			if ctx.Err() != nil {
+				return false
+			}
+		} else if config.encryption {
 			var ciphertext []byte
 			if len(received) > math.MaxInt32-protocol.EncryptionOverhead {
 				err = fmt.Errorf("encrypted payload exceeds maximum %d bytes", math.MaxInt32)
@@ -939,8 +952,8 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 				), "STATISTICS: "+string(b))
 			}
 			Logger.Info(logging.Event(logging.EventAppStop), "Resend process finished. Exiting...")
-			messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
-				fmt.Appendf(nil, "%s %s finished", protocol.GetTimestamp(), config.id), config.payloadSize)
+			messages := formatStatus(config, udpauth.CategoryShutdown, udpauth.SeverityInfo,
+				fmt.Appendf(nil, "%s %s finished", protocol.GetTimestamp(), config.id))
 			if len(messages) > 0 {
 				udpAdapter.SendMessage(messages[0])
 			}
@@ -952,8 +965,8 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 			), "Received SIGTERM, shutting down")
 			cancelRun()
 			<-done
-			messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
-				fmt.Appendf(nil, "%s %s shutting down", protocol.GetTimestamp(), config.id), config.payloadSize)
+			messages := formatStatus(config, udpauth.CategoryShutdown, udpauth.SeverityInfo,
+				fmt.Appendf(nil, "%s %s shutting down", protocol.GetTimestamp(), config.id))
 			if len(messages) > 0 {
 				udpAdapter.SendMessage(messages[0])
 			}
@@ -972,6 +985,7 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 					).Merge(logging.Err(err)), "Failed reopening log file: %v", err)
 				}
 			}
+			sighupUDPAuth()
 			if fileName != "" {
 				rotation, err := Logger.ReloadSigningCertificate(fileName)
 				if err != nil {
@@ -982,12 +996,7 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 						logging.ErrorType(err),
 					), "Log-signing certificate reload failed: %v", err)
 				} else if rotation.Authenticated {
-					messages := protocol.FormatMessage(
-						protocol.TYPE_STATUS,
-						"STATUS",
-						rotation.Status,
-						config.payloadSize,
-					)
+					messages := formatStatus(config, udpauth.CategoryGeneral, udpauth.SeverityInfo, rotation.Status)
 					for _, message := range messages {
 						if err := udpAdapter.SendMessage(message); err != nil {
 							Logger.Errorf(logging.Event(

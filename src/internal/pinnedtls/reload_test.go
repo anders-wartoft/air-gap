@@ -26,3 +26,15 @@ func TestValidateReloadFileComments(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckReloadSettingsComparesNestedStructsWithMaps(t *testing.T) {
+	type nested struct{ explicit map[string]bool }
+	type config struct{ udpAuth nested }
+	a := config{nested{map[string]bool{"udpAuthEnabled": true}}}
+	if err := CheckReloadSettings(a, config{nested{map[string]bool{"udpAuthEnabled": true}}}); err != nil {
+		t.Fatalf("equal nested settings: %v", err)
+	}
+	if err := CheckReloadSettings(a, config{nested{map[string]bool{}}}); err == nil {
+		t.Fatal("changed nested settings must require a restart")
+	}
+}

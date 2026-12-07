@@ -11,11 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"sitia.nu/airgap/src/internal/envoverride"
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/properties"
 	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
+	"sitia.nu/airgap/src/udpauth"
 )
 
 // configStr builds the attributes for a configuration record whose value is a
@@ -118,6 +120,7 @@ type TransferConfiguration struct {
 	tcpTLSTrustedKeysDir    string // directory with JSON trust entries for pinned mode; holds the public keys of the upstream clients we accept
 	tcpTLSAutomaticRotation bool   // allow installing a new client pin presented by an already authenticated peer (default false)
 	tcpTLSPinIdleSeconds    int    // deactivate unused overlapping pins in memory after this many idle seconds; 0 (default) disables aging
+	udpAuth                 udpauth.Settings
 }
 
 // Builder pattern setters for TransferConfiguration
@@ -234,6 +237,7 @@ func defaultConfiguration() TransferConfiguration {
 	config.maxNrMessages = int(protocol.DefaultMaxNrMessages)
 	config.maxTCPConnections = 256
 	config.tcpAck = tcpack.Defaults()
+	config.udpAuth = udpauth.NewSettings(udpauth.RoleReceiver)
 	config.tcpShutdownTimeoutMs = 30000
 	config.keyExchangeMinIntervalSecs = 1
 	config.enableRxqOvfl = false     // default: disabled for maximum performance
@@ -275,6 +279,13 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := result.udpAuth.Set(key, value); handled {
+			if err != nil {
+				return result, fmt.Errorf("%s: %w", fileName, err)
+			}
+			Logger.Infof(configStr(logging.EventConfigParse, key, value), "%s: %s", key, value)
+			continue
+		}
 		switch key {
 		case "id":
 			Logger.Infof(configStr(logging.EventConfigParse, "id", value), "id: %s", value)
@@ -584,52 +595,59 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigOverride), "Checking configuration from environment variables...")
 
 	prefix := "AIRGAP_DOWNSTREAM_"
+	applied, err := config.udpAuth.ApplyEnvironment(prefix, os.LookupEnv, os.Getenv(prefix+"EMPTY_ENV_OVERRIDES") == "true")
+	if err != nil {
+		Logger.Fatal(configInvalid("udpAuth", "environment").Merge(logging.Err(err)), err)
+	}
+	for _, name := range applied {
+		Logger.Info(configStr(logging.EventConfigOverride, name, os.Getenv(name)), "Overriding UDP authentication configuration with environment variable "+name)
+	}
 	for _, setting := range tcpack.Environment {
-		if value := os.Getenv(prefix + setting.Name); value != "" {
+		if value, ok := envoverride.Lookup(prefix, setting.Name); ok {
 			if err := config.tcpAck.Set(setting.Property, value); err != nil {
 				Logger.Fatal(configInvalid(setting.Property, value), err)
 			}
 			Logger.Info(configStr(logging.EventConfigOverride, setting.Property, value), "Overriding TCP acknowledgement configuration")
 		}
 	}
-	if value := os.Getenv(prefix + "SOURCE_ID_ENABLED"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "SOURCE_ID_ENABLED"); ok {
 		if value != "true" && value != "false" {
 			Logger.Fatalf(configInvalid("sourceIdEnabled", value), "sourceIdEnabled must be true or false")
 		}
 		config.sourceIDEnabled = value == "true"
 	}
-	if value := os.Getenv(prefix + "RAW_TOPIC_PREFIX"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "RAW_TOPIC_PREFIX"); ok {
 		config.rawTopicPrefix = value
 	}
-	if value := os.Getenv(prefix + "RAW_DEFAULT_PARTITIONS"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "RAW_DEFAULT_PARTITIONS"); ok {
 		partitions, err := parseRawDefaultPartitions(value)
 		if err != nil {
 			Logger.Fatal(configInvalid("rawDefaultPartitions", value).Merge(logging.Err(err)), err)
 		}
 		config.rawDefaultPartitions = partitions
 	}
-	if id := os.Getenv(prefix + "ID"); id != "" {
+	if id, ok := envoverride.Lookup(prefix, "ID"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "id", id).With(
 			logging.Str("airgap.config.source", prefix+"ID"),
 		), "Overriding id with environment variable: "+prefix+"ID"+" with value: "+id)
 		config.id = id
 	}
 
-	if nic := os.Getenv(prefix + "NIC"); nic != "" {
+	if nic, ok := envoverride.Lookup(prefix, "NIC"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "nic", nic).With(
 			logging.Str("airgap.config.source", prefix+"NIC"),
 		), "Overriding nic with environment variable: "+prefix+"NIC"+" with value: "+nic)
 		config.nic = nic
 	}
 
-	if targetIP := os.Getenv(prefix + "TARGET_IP"); targetIP != "" {
+	if targetIP, ok := envoverride.Lookup(prefix, "TARGET_IP"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "targetIP", targetIP).With(
 			logging.Str("airgap.config.source", prefix+"TARGET_IP"),
 		), "Overriding targetIP with environment variable: "+prefix+"TARGET_IP"+" with value: "+targetIP)
 		config.targetIP = targetIP
 	}
 
-	if targetPort := os.Getenv(prefix + "TARGET_PORT"); targetPort != "" {
+	if targetPort, ok := envoverride.Lookup(prefix, "TARGET_PORT"); ok {
 		if port, err := strconv.Atoi(targetPort); err == nil {
 			Logger.Info(configStr(logging.EventConfigOverride, "targetPort", targetPort).With(
 				logging.Str("airgap.config.source", prefix+"TARGET_PORT"),
@@ -637,19 +655,19 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.targetPort = port
 		}
 	}
-	if bootstrapServers := os.Getenv(prefix + "BOOTSTRAP_SERVERS"); bootstrapServers != "" {
+	if bootstrapServers, ok := envoverride.Lookup(prefix, "BOOTSTRAP_SERVERS"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "bootstrapServers", bootstrapServers).With(
 			logging.Str("airgap.config.source", prefix+"BOOTSTRAP_SERVERS"),
 		), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
 		config.bootstrapServers = bootstrapServers
 	}
-	if clientID := os.Getenv(prefix + "CLIENT_ID"); clientID != "" {
+	if clientID, ok := envoverride.Lookup(prefix, "CLIENT_ID"); ok {
 		Logger.Infof(configStr(logging.EventConfigOverride, "clientId", clientID).With(
 			logging.Str("airgap.config.source", prefix+"CLIENT_ID"),
 		), "Overriding clientId with environment variable: %sCLIENT_ID with value: %s", prefix, clientID)
 		config.clientID = clientID
 	}
-	if mtu := os.Getenv(prefix + "MTU"); mtu != "" {
+	if mtu, ok := envoverride.Lookup(prefix, "MTU"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "mtu", mtu).With(
 			logging.Str("airgap.config.source", prefix+"MTU"),
 		), "Overriding mtu with environment variable: "+prefix+"MTU"+" with value: "+mtu)
@@ -665,19 +683,19 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.mtu = uint16(mtuInt)
 		}
 	}
-	if privateKeyGlob := os.Getenv(prefix + "PRIVATE_KEY_GLOB"); privateKeyGlob != "" {
+	if privateKeyGlob, ok := envoverride.Lookup(prefix, "PRIVATE_KEY_GLOB"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "privateKeyGlob", privateKeyGlob).With(
 			logging.Str("airgap.config.source", prefix+"PRIVATE_KEY_GLOB"),
 		), "Overriding privateKeyGlob with environment variable: "+prefix+"PRIVATE_KEY_GLOB"+" with value: "+privateKeyGlob)
 		config.privateKeyGlob = privateKeyGlob
 	}
-	if target := os.Getenv(prefix + "TARGET"); target != "" {
+	if target, ok := envoverride.Lookup(prefix, "TARGET"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "target", target).With(
 			logging.Str("airgap.config.source", prefix+"TARGET"),
 		), "Overriding target with environment variable: "+prefix+"TARGET"+" with value: "+target)
 		config.target = target
 	}
-	if transport := os.Getenv(prefix + "TRANSPORT"); transport != "" {
+	if transport, ok := envoverride.Lookup(prefix, "TRANSPORT"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "transport", transport).With(
 			logging.Str("airgap.config.source", prefix+"TRANSPORT"),
 		), "Overriding transport with environment variable: "+prefix+"TRANSPORT"+" with value: "+transport)
@@ -689,13 +707,13 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			), "Error in environment variable AIRGAP_DOWNSTREAM_TRANSPORT. Illegal value: %s. Legal values are: udp, tcp", transport)
 		}
 	}
-	if logLevel := os.Getenv(prefix + "LOG_LEVEL"); logLevel != "" {
+	if logLevel, ok := envoverride.Lookup(prefix, "LOG_LEVEL"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "logLevel", logLevel).With(
 			logging.Str("airgap.config.source", prefix+"LOG_LEVEL"),
 		), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
 		config.logLevel = logLevel
 	}
-	if logFileName := os.Getenv(prefix + "LOG_FILE_NAME"); logFileName != "" {
+	if logFileName, ok := envoverride.Lookup(prefix, "LOG_FILE_NAME"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "logFileName", logFileName).With(
 			logging.Str("airgap.config.source", prefix+"LOG_FILE_NAME"),
 		), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
@@ -706,31 +724,31 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			logging.Str("airgap.config.source", prefix),
 		).Merge(logging.Err(err)), "%v", err)
 	}
-	if certFile := os.Getenv(prefix + "CERT_FILE"); certFile != "" {
+	if certFile, ok := envoverride.Lookup(prefix, "CERT_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "certFile", certFile).With(
 			logging.Str("airgap.config.source", prefix+"CERT_FILE"),
 		), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
 		config.certFile = certFile
 	}
-	if keyFile := os.Getenv(prefix + "KEY_FILE"); keyFile != "" {
+	if keyFile, ok := envoverride.Lookup(prefix, "KEY_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "keyFile", keyFile).With(
 			logging.Str("airgap.config.source", prefix+"KEY_FILE"),
 		), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
 		config.keyFile = keyFile
 	}
-	if caFile := os.Getenv(prefix + "CA_FILE"); caFile != "" {
+	if caFile, ok := envoverride.Lookup(prefix, "CA_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "caFile", caFile).With(
 			logging.Str("airgap.config.source", prefix+"CA_FILE"),
 		), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
 		config.caFile = caFile
 	}
-	if topicTranslations := os.Getenv(prefix + "TOPIC_TRANSLATIONS"); topicTranslations != "" {
+	if topicTranslations, ok := envoverride.Lookup(prefix, "TOPIC_TRANSLATIONS"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "topicTranslations", topicTranslations).With(
 			logging.Str("airgap.config.source", prefix+"TOPIC_TRANSLATIONS"),
 		), "Overriding topicTranslations with environment variable: "+prefix+"TOPIC_TRANSLATIONS"+" with value: "+topicTranslations)
 		config.topicTranslations = topicTranslations
 	}
-	if logStatistics := os.Getenv(prefix + "LOG_STATISTICS"); logStatistics != "" {
+	if logStatistics, ok := envoverride.Lookup(prefix, "LOG_STATISTICS"); ok {
 		tmp, err := strconv.Atoi(logStatistics)
 		if err != nil {
 			Logger.Fatalf(configInvalid("logStatistics", logStatistics), "Error in config logStatistics. Illegal value: %s. Legal values are 0-60", logStatistics)
@@ -740,7 +758,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.logStatistics = int32(tmp)
 		}
 	}
-	if numReceivers := os.Getenv(prefix + "NUM_RECEIVERS"); numReceivers != "" {
+	if numReceivers, ok := envoverride.Lookup(prefix, "NUM_RECEIVERS"); ok {
 		tmp, err := strconv.Atoi(numReceivers)
 		if err != nil || tmp < 0 {
 			Logger.Fatalf(configInvalid("numReceivers", numReceivers), "Error in config numReceivers. Illegal value: %s. Legal values are non-negative integers", numReceivers)
@@ -749,21 +767,21 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.numReceiversConfigured = true
 		}
 	}
-	if value := os.Getenv(prefix + "NUM_WORKERS"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "NUM_WORKERS"); ok {
 		tmp, err := strconv.Atoi(value)
 		if err != nil || tmp < 1 {
 			Logger.Fatalf(configInvalid("numWorkers", value), "Error in config numWorkers. Illegal value: %s. Legal values are positive integers", value)
 		}
 		config.numWorkers = tmp
 	}
-	if value := os.Getenv(prefix + "MEMORY_LIMIT_BYTES"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "MEMORY_LIMIT_BYTES"); ok {
 		tmp, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || tmp < 0 {
 			Logger.Fatalf(configInvalid("memoryLimitBytes", value), "Error in config memoryLimitBytes. Legal values are non-negative integers")
 		}
 		config.memoryLimitBytes = tmp
 	}
-	if channelBufferSize := os.Getenv(prefix + "CHANNEL_BUFFER_SIZE"); channelBufferSize != "" {
+	if channelBufferSize, ok := envoverride.Lookup(prefix, "CHANNEL_BUFFER_SIZE"); ok {
 		tmp, err := strconv.Atoi(channelBufferSize)
 		if err != nil {
 			Logger.Fatalf(configInvalid("channelBufferSize", channelBufferSize), "Error in config channelBufferSize. Illegal value: %s. Legal values are positive integers", channelBufferSize)
@@ -773,21 +791,21 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.channelBufferSize = tmp
 		}
 	}
-	if value := os.Getenv(prefix + "KAFKA_RETRY_INTERVAL"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "KAFKA_RETRY_INTERVAL"); ok {
 		interval, err := parseKafkaRetryInterval(value)
 		if err != nil {
 			Logger.Fatal(configInvalid("kafkaRetryInterval", value).Merge(logging.Err(err)), err)
 		}
 		config.kafkaRetryInterval = interval
 	}
-	if value := os.Getenv(prefix + "PRODUCER_COMPRESSION"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "PRODUCER_COMPRESSION"); ok {
 		codec, err := parseProducerCompression(value)
 		if err != nil {
 			Logger.Fatal(configInvalid("producerCompression", value).Merge(logging.Err(err)), err)
 		}
 		config.producerCompression = codec
 	}
-	if batchSize := os.Getenv(prefix + "BATCH_SIZE"); batchSize != "" {
+	if batchSize, ok := envoverride.Lookup(prefix, "BATCH_SIZE"); ok {
 		tmp, err := strconv.Atoi(batchSize)
 		if err != nil {
 			Logger.Fatalf(configInvalid("batchSize", batchSize), "Error in config batchSize. Illegal value: %s. Legal values are positive integers", batchSize)
@@ -802,7 +820,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.batchSize = tmp
 		}
 	}
-	if readBufferMultiplier := os.Getenv(prefix + "READ_BUFFER_MULTIPLIER"); readBufferMultiplier != "" {
+	if readBufferMultiplier, ok := envoverride.Lookup(prefix, "READ_BUFFER_MULTIPLIER"); ok {
 		tmp, err := strconv.Atoi(readBufferMultiplier)
 		if err != nil {
 			Logger.Fatalf(configInvalid("readBufferMultiplier", readBufferMultiplier), "Error in config readBufferMultiplier. Illegal value: %s. Legal values are positive integers", readBufferMultiplier)
@@ -812,7 +830,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.readBufferMultiplier = uint16(tmp)
 		}
 	}
-	if rcvBufSize := os.Getenv(prefix + "RCV_BUF_SIZE"); rcvBufSize != "" {
+	if rcvBufSize, ok := envoverride.Lookup(prefix, "RCV_BUF_SIZE"); ok {
 		tmp, err := strconv.Atoi(rcvBufSize)
 		if err != nil {
 			Logger.Fatalf(configInvalid("rcvBufSize", rcvBufSize), "Error in config rcvBufSize. Illegal value: %s. Legal values are positive integers", rcvBufSize)
@@ -822,13 +840,13 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			config.rcvBufSize = tmp
 		}
 	}
-	if internalTopic := os.Getenv(prefix + "INTERNAL_TOPIC"); internalTopic != "" {
+	if internalTopic, ok := envoverride.Lookup(prefix, "INTERNAL_TOPIC"); ok {
 		config.topic = internalTopic
 	}
-	if keyPasswordFile := os.Getenv(prefix + "KEY_PASSWORD_FILE"); keyPasswordFile != "" {
+	if keyPasswordFile, ok := envoverride.Lookup(prefix, "KEY_PASSWORD_FILE"); ok {
 		config.keyPasswordFile = keyPasswordFile
 	}
-	if maximumDecompressSize := os.Getenv(prefix + "MAXIMUM_DECOMPRESS_SIZE"); maximumDecompressSize != "" {
+	if maximumDecompressSize, ok := envoverride.Lookup(prefix, "MAXIMUM_DECOMPRESS_SIZE"); ok {
 		var err error
 		config.maximumDecompressSize, err = convertUnitSufix(maximumDecompressSize)
 		if err != nil {
@@ -837,7 +855,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			), "Error converting maximumDecompressSize \"%s\" to integer value", maximumDecompressSize)
 		}
 	}
-	if v := os.Getenv(prefix + "MAX_CACHE_ENTRIES"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "MAX_CACHE_ENTRIES"); ok {
 		tmp, err := strconv.Atoi(v)
 		if err != nil || tmp < 1 {
 			Logger.Fatalf(configInvalid("maxCacheEntries", v).With(
@@ -849,7 +867,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding maxCacheEntries with environment variable: "+prefix+"MAX_CACHE_ENTRIES with value: "+v)
 		config.maxCacheEntries = tmp
 	}
-	if v := os.Getenv(prefix + "MAX_NR_MESSAGES"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "MAX_NR_MESSAGES"); ok {
 		tmp, err := strconv.Atoi(v)
 		if err != nil || tmp < 1 || tmp > 65535 {
 			Logger.Fatalf(configInvalid("maxNrMessages", v).With(
@@ -861,7 +879,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding maxNrMessages with environment variable: "+prefix+"MAX_NR_MESSAGES with value: "+v)
 		config.maxNrMessages = tmp
 	}
-	if v := os.Getenv(prefix + "MAX_TCP_CONNECTIONS"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "MAX_TCP_CONNECTIONS"); ok {
 		tmp, err := strconv.Atoi(v)
 		if err != nil || tmp < 1 {
 			Logger.Fatalf(configInvalid("maxTCPConnections", v).With(
@@ -873,7 +891,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding maxTCPConnections with environment variable: "+prefix+"MAX_TCP_CONNECTIONS with value: "+v)
 		config.maxTCPConnections = tmp
 	}
-	if value := os.Getenv(prefix + "TCP_SHUTDOWN_TIMEOUT_MS"); value != "" {
+	if value, ok := envoverride.Lookup(prefix, "TCP_SHUTDOWN_TIMEOUT_MS"); ok {
 		v, err := strconv.Atoi(value)
 		if err != nil || v <= 0 || int64(v) > math.MaxInt64/int64(time.Millisecond) {
 			Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid %sTCP_SHUTDOWN_TIMEOUT_MS: %s", prefix, value)
@@ -881,7 +899,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpShutdownTimeoutMs", value), "Overriding TCP shutdown timeout")
 		config.tcpShutdownTimeoutMs = v
 	}
-	if v := os.Getenv(prefix + "KEY_EXCHANGE_MIN_INTERVAL_SECS"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "KEY_EXCHANGE_MIN_INTERVAL_SECS"); ok {
 		tmp, err := strconv.Atoi(v)
 		if err != nil || tmp < 0 {
 			Logger.Fatalf(configInvalid("keyExchangeMinIntervalSecs", v).With(
@@ -893,7 +911,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding keyExchangeMinIntervalSecs with environment variable: "+prefix+"KEY_EXCHANGE_MIN_INTERVAL_SECS with value: "+v)
 		config.keyExchangeMinIntervalSecs = tmp
 	}
-	if v := os.Getenv(prefix + "ENABLE_RXQ_OVFL"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "ENABLE_RXQ_OVFL"); ok {
 		tmp := strings.ToLower(v)
 		if tmp != "true" && tmp != "false" {
 			Logger.Fatalf(configInvalid("enableRxqOvfl", v).With(
@@ -905,7 +923,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding enableRxqOvfl with environment variable: "+prefix+"ENABLE_RXQ_OVFL with value: "+v)
 		config.enableRxqOvfl = tmp == "true"
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_CERT_FILE"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_CERT_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpTLSCertFile", v).With(
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_CERT_FILE"),
 		), "Overriding tcpTLSCertFile with environment variable: "+prefix+"TCP_TLS_CERT_FILE with value: "+v)
@@ -935,26 +953,26 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	if v, present := os.LookupEnv(prefix + "TCP_TLS_TRUSTED_KEYS_DIR"); present {
 		config.tcpTLSTrustedKeysDir = v
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_KEY_FILE"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_KEY_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpTLSKeyFile", v).With(
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_KEY_FILE"),
 		), "Overriding tcpTLSKeyFile with environment variable: "+prefix+"TCP_TLS_KEY_FILE with value: "+v)
 		config.tcpTLSKeyFile = v
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_KEY_PASSWORD_FILE"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_KEY_PASSWORD_FILE"); ok {
 		Logger.Info(logging.Event(logging.EventConfigOverride,
 			logging.Str("airgap.config.setting", "tcpTLSKeyPasswordFile"),
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_KEY_PASSWORD_FILE"),
 		), "Overriding tcpTLSKeyPasswordFile with environment variable: "+prefix+"TCP_TLS_KEY_PASSWORD_FILE")
 		config.tcpTLSKeyPasswordFile = v
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_CA_FILE"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_CA_FILE"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpTLSCAFile", v).With(
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_CA_FILE"),
 		), "Overriding tcpTLSCAFile with environment variable: "+prefix+"TCP_TLS_CA_FILE with value: "+v)
 		config.tcpTLSCAFile = v
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_CLIENT_AUTH"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_CLIENT_AUTH"); ok {
 		mode := strings.ToLower(v)
 		switch mode {
 		case "none", "allow", "require":
@@ -968,13 +986,13 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			), "Error in env var %sTCP_TLS_CLIENT_AUTH. Illegal value: %s. Legal values are none, allow, require", prefix, v)
 		}
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_CLIENT_CN_REGEX"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_CLIENT_CN_REGEX"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpTLSClientCNRegex", v).With(
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_CLIENT_CN_REGEX"),
 		), "Overriding tcpTLSClientCNRegex with environment variable: "+prefix+"TCP_TLS_CLIENT_CN_REGEX with value: "+v)
 		config.tcpTLSClientCNRegex = v
 	}
-	if v := os.Getenv(prefix + "TCP_TLS_CIPHER_SUITES"); v != "" {
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_CIPHER_SUITES"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpTLSCipherSuites", v).With(
 			logging.Str("airgap.config.source", prefix+"TCP_TLS_CIPHER_SUITES"),
 		), "Overriding tcpTLSCipherSuites with environment variable: "+prefix+"TCP_TLS_CIPHER_SUITES with value: "+v)
@@ -998,6 +1016,10 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configStr(logging.EventConfigApplied, "bootstrapServers", config.bootstrapServers), "  bootstrapServers: %s", config.bootstrapServers)
 	Logger.Infof(configInt(logging.EventConfigApplied, "mtu", int64(config.mtu)), "  mtu: %d", config.mtu)
 	Logger.Infof(configStr(logging.EventConfigApplied, "privateKeyGlob", config.privateKeyGlob), "  privateKeyGlob: %s", config.privateKeyGlob)
+	for _, key := range udpauth.Properties(udpauth.RoleReceiver) {
+		value, _ := config.udpAuth.Value(key)
+		Logger.Infof(configStr(logging.EventConfigApplied, key, value), "  %s: %s", key, value)
+	}
 	Logger.Infof(configStr(logging.EventConfigApplied, "target", config.target), "  target: %s", config.target)
 	Logger.Infof(configStr(logging.EventConfigApplied, "logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
 	Logger.Infof(configStr(logging.EventConfigApplied, "logFileName", config.logFileName), "  logFileName: %s", config.logFileName)
@@ -1071,6 +1093,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 		}
 		key := kv[0]
 		value := kv[1]
+		if handled, err := config.udpAuth.Set(key, value); handled {
+			if err != nil {
+				Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
+			}
+			continue
+		}
 		switch key {
 		case "id":
 			config.id = value
@@ -1297,8 +1325,20 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 }
 
 // Check the configuration. On fail, will terminate the application
+// validateUDPAuth checks the UDP sender authentication settings and their
+// interaction with the transport and legacy encryption.
+func validateUDPAuth(c TransferConfiguration) error {
+	if err := c.udpAuth.Validate(); err != nil {
+		return err
+	}
+	return c.udpAuth.CheckTransport(c.transport, c.privateKeyGlob != "")
+}
+
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigLoad), "Validating the configuration...")
+	if err := validateUDPAuth(result); err != nil {
+		Logger.Fatal(configInvalid("udpAuth", strconv.FormatBool(result.udpAuth.Enabled)).Merge(logging.Err(err)), err)
+	}
 	if err := result.tcpAck.Validate(); err != nil {
 		Logger.Fatal(configInvalid("tcpAck", fmt.Sprint(result.tcpAck)), err)
 	}

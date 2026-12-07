@@ -208,6 +208,10 @@ func RunDownstream(transportReceiver TransportReceiver, stopChan <-chan struct{}
 	time.Sleep(2 * time.Second)
 }
 func handleUdpMessage(msg []byte) {
+	if r := udpAuthReceiver.Load(); r != nil {
+		handleAuthenticatedUDP(r, msg)
+		return
+	}
 	if pinnedtls.IsRotationFrame(msg) {
 		Logger.Error(logging.Event(logging.EventTLSPinRotate,
 			logging.Failure(),
@@ -438,6 +442,7 @@ func logStatistics(stopChan <-chan struct{}, receiver TransportReceiver) {
 				stats["SO_RXQ_OVFL"] = rxqOvflDrops
 				stats["SO_RXQ_OVFL_TOTAL"] = rxqOvflDropsTotal
 			}
+			udpAuthStats(stats)
 			if config.transport == "udp" {
 				stats["udp_read_batches_total"] = udp.ReadBatchesTotal.Load()
 				stats["udp_read_datagrams_total"] = udp.ReadDatagramsTotal.Load()
@@ -469,6 +474,16 @@ func logStatistics(stopChan <-chan struct{}, receiver TransportReceiver) {
 
 // Main launches the downstream application
 func Main(build string) {
+	if len(os.Args) > 1 && os.Args[1] == "--calibrate" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := calibrateHelper(ctx, os.Args[2:], os.Stderr)
+		stop()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "downstream --calibrate:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if handled, err := pinnedtls.GenerateCommand(os.Args[1:], "server", os.Stdout); handled {
 		if err != nil {
 			Logger.Fatal(logging.Event(logging.EventTLSPinVerify).Merge(logging.Err(err)), err)
@@ -643,6 +658,12 @@ func Main(build string) {
 		defer kafka.StopBackgroundThread()
 	}
 
+	if err := startUDPAuth(config); err != nil {
+		Logger.Fatal(logging.Event(logging.EventConfigInvalid,
+			logging.Str("airgap.config.setting", "udpAuthEnabled"),
+		).Merge(logging.Err(err)), err)
+	}
+	defer stopUDPAuth()
 	stopChan := make(chan struct{})
 	done := make(chan struct{})
 	var shutdownContext context.Context
@@ -719,6 +740,7 @@ func Main(build string) {
 					sendMessage(protocol.TYPE_STATUS, "", config.topic, rotation.Status)
 				}
 			}
+			sighupUDPAuth(config)
 			if tcpAdapter, ok := receiver.(*TCPAdapter); ok {
 				var err error
 				if tcpAdapter.pinned {

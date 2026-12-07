@@ -144,11 +144,11 @@ a graceful-shutdown signal.
 
 ## UDP sender authentication
 
-- [ ] Implement the interactive configuration utility described in the
+- [x] Implement the interactive configuration utility described in the
   [UDP sender authentication specification](./UDP-Sender-Authentication.md),
   covering upstream, create, resend, downstream, and dedup.
-- [ ] Implement the combined Kafka/UDP calibration and downstream helper
-  described in the same specification, with unit and Docker tests.
+- [x] Implement the combined Kafka/UDP calibration and downstream helper
+  described in the same specification, with unit and Docker tests (TC-62).
 - [ ] Resolve the open choices in the
   [UDP sender authentication specification](./UDP-Sender-Authentication.md)
   with the project before implementation.

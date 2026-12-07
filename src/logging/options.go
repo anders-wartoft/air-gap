@@ -123,6 +123,17 @@ var environmentBindings = []struct {
 	{"LOG_SIGNING_EKU", OptionSigningEKU},
 }
 
+// EnvironmentSuffix returns the environment variable suffix for a logging
+// option, or "" when the option is unknown.
+func EnvironmentSuffix(option string) string {
+	for _, binding := range environmentBindings {
+		if binding.option == option {
+			return binding.suffix
+		}
+	}
+	return ""
+}
+
 type signingConfiguration struct {
 	certificatePath string
 	keyPath         string
@@ -143,8 +154,8 @@ func ApplyEnvironmentOptions(prefix string) error {
 	for _, binding := range environmentBindings {
 		name := prefix + binding.suffix
 
-		value := os.Getenv(name)
-		if value == "" {
+		value, present := os.LookupEnv(name)
+		if !present || (value == "" && os.Getenv(prefix+"EMPTY_ENV_OVERRIDES") != "true") {
 			continue
 		}
 

@@ -250,3 +250,19 @@ func TestFranzUpstreamWithKafka(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionChangeLogRoundTrip(t *testing.T) {
+	partitions := map[string][]int32{"logs": {2, 0}, "a.b-c": {5}}
+	line := `{"msg":"Franz-go consumer (WithContext) upstream assigned partitions (count=3) [` + formatPartitions(partitions) + `]"}`
+	change, got, ok := ParsePartitionChange(line)
+	if !ok || change != "assigned" || len(got) != 2 || fmt.Sprint(got["logs"]) != "[0 2]" || fmt.Sprint(got["a.b-c"]) != "[5]" {
+		t.Fatalf("ParsePartitionChange(%q) = %q %v %v", line, change, got, ok)
+	}
+	change, got, ok = ParsePartitionChange("Franz-go consumer (WithContext) x revoked partitions (count=0) []")
+	if !ok || change != "revoked" || len(got) != 0 {
+		t.Fatalf("empty change = %q %v %v", change, got, ok)
+	}
+	if _, _, ok := ParsePartitionChange("Franz-go consumer started"); ok {
+		t.Fatal("unrelated line parsed")
+	}
+}

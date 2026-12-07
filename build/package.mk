@@ -32,8 +32,8 @@ package-dedup: package-dedup-rpm package-dedup-deb package-dedup-apk
 	@echo "✅ Dedup packages built"
 
 # Define build dependencies for each component
-build-deps-upstream: upstream resend
-build-deps-downstream: downstream
+build-deps-upstream: upstream resend airgap-cert-subject
+build-deps-downstream: downstream airgap-cert-subject
 build-deps-dedup: build-java create
 
 # Pattern rule: package-<component>-<format>

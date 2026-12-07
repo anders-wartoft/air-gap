@@ -17,23 +17,28 @@ PROFILE_FIELDS = {
 }
 
 
+def validate_profile(label, name, profile):
+    fields = PROFILE_FIELDS[name]
+    if not isinstance(profile, dict) or set(profile) != set(fields):
+        raise ValueError(f"{label}: expected exactly {', '.join(fields)}")
+    for key, maximum in fields.items():
+        value = profile[key]
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"{label}.{key}: expected integer 1..{maximum}, got {value!r}")
+
+
 def validate(document, require_udp=False):
     if not isinstance(document, dict) or set(document) != {"schemaVersion", *PROFILE_FIELDS}:
         raise ValueError("expected schemaVersion, legacyTcp, confirmedTcp and udp; unknown/missing keys are invalid")
     if type(document["schemaVersion"]) is not int or document["schemaVersion"] != 1:
         raise ValueError("unsupported schemaVersion; expected integer 1")
-    for name, fields in PROFILE_FIELDS.items():
+    for name in PROFILE_FIELDS:
         profile = document[name]
         if name == "udp" and profile is None:
             if require_udp:
                 raise ValueError("selected UDP testcases require a complete udp profile")
             continue
-        if not isinstance(profile, dict) or set(profile) != set(fields):
-            raise ValueError(f"{name}: expected exactly {', '.join(fields)}")
-        for key, maximum in fields.items():
-            value = profile[key]
-            if type(value) is not int or not 1 <= value <= maximum:
-                raise ValueError(f"{name}.{key}: expected integer 1..{maximum}, got {value!r}")
+        validate_profile(name, name, profile)
     return document
 
 
@@ -46,8 +51,46 @@ def unique_keys(pairs):
     return result
 
 
+def profile_values(topic, name, profile):
+    """Return a successful version 2 profile's values, or None for failed/skipped."""
+    if not isinstance(profile, dict) or profile.get("status") not in ("success", "failed", "skipped"):
+        raise ValueError(f"topic {topic}: {name}: expected status success, failed or skipped")
+    if profile["status"] != "success":
+        if not isinstance(profile.get("reason"), str) or not profile["reason"]:
+            raise ValueError(f"topic {topic}: {name}: a {profile['status']} profile needs a reason")
+        return None
+    if not isinstance(profile.get("values"), dict):
+        raise ValueError(f"topic {topic}: {name}: a successful profile needs values")
+    return profile["values"]
+
+
+def from_version_two(document, require_udp):
+    """Select the byte-ordered first topic that has every required profile."""
+    if set(document) != {"schemaVersion", "topics"} or not isinstance(document["topics"], dict):
+        raise ValueError("schemaVersion 2 expects exactly schemaVersion and topics")
+    required = [*PROFILE_FIELDS] if require_udp else ["legacyTcp", "confirmedTcp"]
+    candidates = []
+    for topic in sorted(document["topics"], key=lambda name: name.encode()):
+        profiles = document["topics"][topic]
+        if not isinstance(profiles, dict) or set(profiles) != set(PROFILE_FIELDS):
+            raise ValueError(f"topic {topic}: expected exactly {', '.join(PROFILE_FIELDS)}")
+        values = {name: profile_values(topic, name, profiles[name]) for name in PROFILE_FIELDS}
+        for name, profile in values.items():
+            if profile is not None:
+                validate_profile(f"topic {topic}: {name}", name, profile)
+        candidates.append((topic, values))
+    for topic, values in candidates:
+        if all(values[name] is not None for name in required):
+            print(f"Calibration file: using topic {topic}", file=sys.stderr)
+            return validate(dict(schemaVersion=1, **values), require_udp)
+    raise ValueError(f"no topic has successful {', '.join(required)} profiles")
+
+
 def load(path, require_udp=False):
-    return validate(json.loads(Path(path).read_text(), object_pairs_hook=unique_keys), require_udp)
+    document = json.loads(Path(path).read_text(), object_pairs_hook=unique_keys)
+    if isinstance(document, dict) and document.get("schemaVersion") == 2 and type(document["schemaVersion"]) is int:
+        return from_version_two(document, require_udp)
+    return validate(document, require_udp)
 
 
 def save(path, environment):

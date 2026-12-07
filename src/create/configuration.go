@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"sitia.nu/airgap/src/internal/envoverride"
 	"sitia.nu/airgap/src/internal/properties"
 	"sitia.nu/airgap/src/logging"
 )
@@ -183,23 +184,27 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.source", "environment"),
 		logging.Str("airgap.config.prefix", prefix),
 	), "Checking configuration from environment variables...")
-	if bootstrapServers := os.Getenv(prefix + "BOOTSTRAP_SERVERS"); bootstrapServers != "" {
+	if bootstrapServers, ok := envoverride.Lookup(prefix, "BOOTSTRAP_SERVERS"); ok {
 		Logger.Info(configOverride("environment", "bootstrapServers", bootstrapServers), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
 		config.bootstrapServers = bootstrapServers
 	}
-	if topic := os.Getenv(prefix + "TOPIC"); topic != "" {
+	if topic, ok := envoverride.Lookup(prefix, "TOPIC"); ok {
 		Logger.Info(configOverride("environment", "topic", topic), "Overriding topic with environment variable: "+prefix+"TOPIC"+" with value: "+topic)
 		config.topic = topic
 	}
-	if groupID := os.Getenv(prefix + "GROUP_ID"); groupID != "" {
+	if groupID, ok := envoverride.Lookup(prefix, "GROUP_ID"); ok {
 		Logger.Info(configOverride("environment", "groupID", groupID), "Overriding groupID with environment variable: "+prefix+"GROUP_ID"+" with value: "+groupID)
 		config.groupID = groupID
 	}
-	if logLevel := os.Getenv(prefix + "LOG_LEVEL"); logLevel != "" {
+	if keyPasswordFile, ok := envoverride.Lookup(prefix, "KEY_PASSWORD_FILE"); ok {
+		Logger.Info(configOverride("environment", "keyPasswordFile", keyPasswordFile), "Overriding keyPasswordFile with environment variable: "+prefix+"KEY_PASSWORD_FILE")
+		config.keyPasswordFile = keyPasswordFile
+	}
+	if logLevel, ok := envoverride.Lookup(prefix, "LOG_LEVEL"); ok {
 		Logger.Info(configOverride("environment", "logLevel", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
 		config.logLevel = logLevel
 	}
-	if logFileName := os.Getenv(prefix + "LOG_FILE_NAME"); logFileName != "" {
+	if logFileName, ok := envoverride.Lookup(prefix, "LOG_FILE_NAME"); ok {
 		Logger.Info(configOverride("environment", "logFileName", logFileName), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
 		config.logFileName = logFileName
 	}
@@ -210,23 +215,23 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			errAttr(err),
 		), "%v", err)
 	}
-	if certFile := os.Getenv(prefix + "CERT_FILE"); certFile != "" {
+	if certFile, ok := envoverride.Lookup(prefix, "CERT_FILE"); ok {
 		Logger.Info(configOverride("environment", "certFile", certFile), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
 		config.certFile = certFile
 	}
-	if keyFile := os.Getenv(prefix + "KEY_FILE"); keyFile != "" {
+	if keyFile, ok := envoverride.Lookup(prefix, "KEY_FILE"); ok {
 		Logger.Info(configOverride("environment", "keyFile", keyFile), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
 		config.keyFile = keyFile
 	}
-	if caFile := os.Getenv(prefix + "CA_FILE"); caFile != "" {
+	if caFile, ok := envoverride.Lookup(prefix, "CA_FILE"); ok {
 		Logger.Info(configOverride("environment", "caFile", caFile), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
 		config.caFile = caFile
 	}
-	if limit := os.Getenv(prefix + "LIMIT"); limit != "" {
+	if limit, ok := envoverride.Lookup(prefix, "LIMIT"); ok {
 		Logger.Info(configOverride("environment", "limit", limit), "Overriding limit with environment variable: "+prefix+"LIMIT"+" with value: "+limit)
 		config.limit = strings.ToLower(limit)
 	}
-	if resendFileName := os.Getenv(prefix + "RESEND_FILE_NAME"); resendFileName != "" {
+	if resendFileName, ok := envoverride.Lookup(prefix, "RESEND_FILE_NAME"); ok {
 		Logger.Info(configOverride("environment", "resendFileName", resendFileName), "Overriding resendFileName with environment variable: "+prefix+"RESEND_FILE_NAME"+" with value: "+resendFileName)
 		config.resendFileName = resendFileName
 	}

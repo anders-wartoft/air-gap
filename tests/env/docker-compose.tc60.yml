@@ -1,0 +1,16 @@
+services:
+  kafka:
+    extends:
+      file: docker-compose.tc57.yml
+      service: kafka
+  tests:
+    image: ${UPSTREAM_BASE_IMAGE:-docker.io/library/rockylinux:9}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
+    environment:
+      AIRGAP_TEST_BIN_DIR: /airgap/work/bin
+      AIRGAP_FRANZ_KAFKA_BROKER: kafka:9092
+    entrypoint: ["/airgap/work/udpauth.test", "-test.v", "-test.timeout=300s"]

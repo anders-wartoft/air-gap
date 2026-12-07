@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"flag"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -18,9 +18,11 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/internal/pinnedtls"
+	"sitia.nu/airgap/src/internal/udpauthrt"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/mtu"
 	"sitia.nu/airgap/src/protocol"
+	"sitia.nu/airgap/src/udpauth"
 	"sitia.nu/airgap/src/version"
 )
 
@@ -341,9 +343,14 @@ func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClie
 		logging.Int("airgap.config.value", int64(config.payloadSize)),
 	), "payloadSize: %d\n", config.payloadSize)
 
+	// Authenticated UDP reports certificate problems itself, so start it first.
+	if err := startUDPAuth(ctx, config, udpClient, int(config.payloadSize)); err != nil {
+		Logger.Fatal(logging.Event(logging.EventUDPAuth, logging.Failure(), logging.ErrorType(err)), err)
+	}
+
 	// Send startup status message
-	messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
-		fmt.Appendf(nil, "%s Upstream %s starting up...", protocol.GetTimestamp(), config.id), config.payloadSize)
+	messages, _ := formatStatus(config, udpauth.CategoryStartup, udpauth.SeverityInfo,
+		fmt.Appendf(nil, "%s Upstream %s starting up...", protocol.GetTimestamp(), config.id))
 	if len(messages) > 0 {
 		transportErr := udpClient.SendMessage(messages[0])
 		if transportErr != nil {
@@ -494,6 +501,9 @@ func kafkaHandler(timeFrom time.Time, udpClient UDPClient, id string, _ []byte, 
 // the result into wire messages. Returning an error instead of silently
 // formatting a nil ciphertext lets the caller substitute a lost-event guard.
 func encodeForTransport(id string, payload []byte, isCompressed bool) ([][]byte, error) {
+	if config.udpAuth.Enabled {
+		return encodeAuthenticated(id, payload, isCompressed)
+	}
 	var messageType uint8
 	if config.encryption {
 		if len(payload) > math.MaxInt32-protocol.EncryptionOverhead {
@@ -678,6 +688,19 @@ func kafkaHandlerWithContext(ctx context.Context, timeFrom time.Time, udpClient 
 
 	// Encrypt or not
 	messages, err := encodeForTransport(id, received, isCompressed)
+	if errors.Is(err, udpauth.ErrNotReady) {
+		// Authenticated UDP is paused: hold this event without committing it.
+		messages, err = waitForUDPAuth(ctx, id, received, isCompressed)
+		if err != nil && ctx.Err() != nil {
+			return false
+		}
+	}
+	if errors.Is(err, udpauthrt.ErrIDTooLong) {
+		Logger.Errorf(logging.Event(logging.EventUDPAuthSend, logging.Failure(),
+			logging.Str("airgap.message.id", id), logging.ErrorType(err)),
+			"%v; leaving the message unacknowledged", err)
+		return false
+	}
 	if err != nil {
 		Logger.Error(logging.Event(logging.EventProtocolEncode,
 			logging.Failure(),
@@ -855,8 +878,9 @@ func Main(build string) {
 	if len(os.Args) > 1 && os.Args[1] == "--calibrate" {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
-		if err := calibrateUDP(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil && err != flag.ErrHelp {
-			fmt.Fprintln(os.Stderr, err)
+		if err := calibrate(ctx, os.Args[2:], os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "upstream --calibrate:", err)
+			cancel()
 			os.Exit(1)
 		}
 		return
@@ -1163,8 +1187,8 @@ func Main(build string) {
 			cancelRun()
 			<-done
 			reloadWorkers.Wait()
-			messages := protocol.FormatMessage(protocol.TYPE_STATUS, "STATUS",
-				fmt.Appendf(nil, "%s Upstream %s terminating by signal...", protocol.GetTimestamp(), config.id), config.payloadSize)
+			messages, _ := formatStatus(config, udpauth.CategoryShutdown, udpauth.SeverityInfo,
+				fmt.Appendf(nil, "%s Upstream %s terminating by signal...", protocol.GetTimestamp(), config.id))
 			if len(messages) > 0 {
 				if adapter, ok := transportAdapter.(*UDPAdapter); ok && config.udpPacingDatagramsPerSecond > 0 {
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -1203,6 +1227,7 @@ func Main(build string) {
 						), "Failed reopening log file: %v", err)
 					}
 				}
+				sighupUDPAuth()
 				if fileName != "" {
 					rotation, err := Logger.ReloadSigningCertificate(fileName)
 					if err != nil {
@@ -1213,12 +1238,7 @@ func Main(build string) {
 							logging.ErrorType(err),
 						), "Log-signing certificate reload failed: %v", err)
 					} else if rotation.Authenticated {
-						messages := protocol.FormatMessage(
-							protocol.TYPE_STATUS,
-							"STATUS",
-							rotation.Status,
-							config.payloadSize,
-						)
+						messages, _ := formatStatus(config, udpauth.CategoryGeneral, udpauth.SeverityInfo, rotation.Status)
 						for _, message := range messages {
 							if err := transportAdapter.SendMessage(message); err != nil {
 								Logger.Errorf(logging.Event(

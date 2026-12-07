@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,9 +91,14 @@ func ReadUpstreamWithFranz(ctx context.Context, name string, offsetSeconds int, 
 			status[0]("running")
 		}
 	}
-	assigned := func() {
-		Logger.Infof(event, "Franz-go consumer (WithContext) %s assigned partitions", name)
-		healthy()
+	// Calibration parses these lines with ParsePartitionChange to find the
+	// trial consumer's partitions and rebalances during a trial.
+	partitionsChanged := func(change string, partitions map[string][]int32) {
+		Logger.Infof(event, "Franz-go consumer (WithContext) %s %s partitions (count=%d) [%s]",
+			name, change, partitionCount(partitions), formatPartitions(partitions))
+		if change == "assigned" {
+			healthy()
+		}
 	}
 	balancers := map[string]kgo.GroupBalancer{
 		"roundrobin": kgo.RoundRobinBalancer(), "range": kgo.RangeBalancer(), "sticky": kgo.StickyBalancer(),
@@ -126,7 +135,7 @@ func ReadUpstreamWithFranz(ctx context.Context, name string, offsetSeconds int, 
 	delay := -time.Duration(offsetSeconds) * time.Second
 	for ctx.Err() == nil {
 		err := runFranzConsumer(ctx, opts, delay, settings.ChannelBufferSize, deliver, settings.BeforeMessage,
-			func(err error) { fail(err, 0) }, healthy, assigned, settings)
+			func(err error) { fail(err, 0) }, healthy, partitionsChanged, settings)
 		if ctx.Err() != nil {
 			return
 		}
@@ -158,7 +167,7 @@ func ReadFromKafka(name string, offsetSeconds int, brokers, topics, group, times
 
 func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, pollLimit int,
 	deliver func(string, []byte, time.Time, []byte) bool, admit func(context.Context) error,
-	reportError func(error), healthy, assigned func(),
+	reportError func(error), healthy func(), partitionsChanged func(string, map[string][]int32),
 	confirmation ...ConsumerSettings,
 ) error {
 	var settings ConsumerSettings
@@ -199,8 +208,11 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 		}
 	}
 	opts = append(opts[:len(opts):len(opts)],
-		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) { assigned() }),
+		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {
+			partitionsChanged("assigned", partitions)
+		}),
 		kgo.OnPartitionsRevoked(func(ctx context.Context, cl *kgo.Client, partitions map[string][]int32) {
+			partitionsChanged("revoked", partitions)
 			stop(partitions)
 			if draining && pollContext.Err() != nil {
 				return // Final shutdown commits are made with the remaining drain budget.
@@ -211,7 +223,10 @@ func runFranzConsumer(ctx context.Context, opts []kgo.Opt, delay time.Duration, 
 				reportError(fmt.Errorf("commit delivered Kafka offsets on revoke: %w", err))
 			}
 		}),
-		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, partitions map[string][]int32) { stop(partitions) }),
+		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {
+			partitionsChanged("lost", partitions)
+			stop(partitions)
+		}),
 	)
 	cl, err := kgo.NewClient(opts...)
 	if err != nil {
@@ -377,4 +392,70 @@ func waitForFranzDelivery(ctx context.Context, deadline time.Time) bool {
 		}
 	}
 	return ctx.Err() == nil
+}
+
+// formatPartitions formats partitions as "topic:0,1;other:2", sorted.
+func formatPartitions(partitions map[string][]int32) string {
+	topics := make([]string, 0, len(partitions))
+	for topic := range partitions {
+		topics = append(topics, topic)
+	}
+	sort.Strings(topics)
+	var b strings.Builder
+	for _, topic := range topics {
+		ids := slices.Clone(partitions[topic])
+		slices.Sort(ids)
+		if b.Len() > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(topic)
+		b.WriteByte(':')
+		for i, id := range ids {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(int(id)))
+		}
+	}
+	return b.String()
+}
+
+var partitionChangePattern = regexp.MustCompile(`Franz-go consumer \(WithContext\) .* (assigned|revoked|lost) partitions \(count=\d+\) \[([^\]]*)\]`)
+
+// ParsePartitionChange parses a consumer partition change log line. It
+// returns the change ("assigned", "revoked" or "lost") and the partitions.
+func ParsePartitionChange(line string) (string, map[string][]int32, bool) {
+	m := partitionChangePattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", nil, false
+	}
+	partitions := map[string][]int32{}
+	for _, entry := range strings.Split(m[2], ";") {
+		if entry == "" {
+			continue
+		}
+		topic, ids, ok := strings.Cut(entry, ":")
+		if !ok {
+			return "", nil, false
+		}
+		for _, id := range strings.Split(ids, ",") {
+			if id == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(id, 10, 32)
+			if err != nil {
+				return "", nil, false
+			}
+			partitions[topic] = append(partitions[topic], int32(n))
+		}
+	}
+	return m[1], partitions, true
+}
+
+func partitionCount(partitions map[string][]int32) int {
+	n := 0
+	for _, ids := range partitions {
+		n += len(ids)
+	}
+	return n
 }

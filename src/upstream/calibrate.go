@@ -1,408 +1,496 @@
 package upstream
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/binary"
-	"flag"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/kmsg"
-	"github.com/twmb/franz-go/pkg/kversion"
+	"sitia.nu/airgap/src/calibration"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/protocol"
 	"sitia.nu/airgap/src/udp"
 )
 
-const calibrationFrameSize = 1400
+const (
+	calibrationUsage   = "usage: upstream --calibrate [upstream.properties] [--options=FILE] [--output=FILE]"
+	calibrationOutput  = "./tmp/calibration.json"
+	trialStopTimeout   = 10 * time.Second
+	calibrationWarning = "Synthetic records are written to the calibrated topics, are visible to their consumers, " +
+		"and advance the configured group's offsets; records are never deleted automatically"
+)
 
-var calibrationTopicPattern = regexp.MustCompile(`^airgap-calibration(-[a-zA-Z0-9.-]{1,80})?$`)
+type calibrationArgs struct {
+	props, options, output string
+}
 
-func calibrateUDP(ctx context.Context, args []string, out, diagnostics io.Writer) error {
-	flags := flag.NewFlagSet("upstream --calibrate", flag.ContinueOnError)
-	flags.SetOutput(diagnostics)
-	address := flags.String("address", "", "downstream UDP host:port")
-	nic := flags.String("nic", "", "optional upstream network interface")
-	topic := flags.String("topic", "", "dedicated downstream Kafka topic: airgap-calibration or airgap-calibration-NAME")
-	brokers := flags.String("brokers", "", "comma-separated downstream Kafka bootstrap addresses")
-	ca := flags.String("kafka-ca-file", "", "enable Kafka TLS with this CA PEM")
-	cert := flags.String("kafka-cert-file", "", "optional Kafka client certificate PEM")
-	key := flags.String("kafka-key-file", "", "optional Kafka client key PEM")
-	password := flags.String("kafka-key-password-file", "", "optional Kafka client key passphrase file")
-	rates := flags.String("rates", "12000,24000,40000,60000,85000", "increasing UDP datagram rates to test")
-	duration := flags.Duration("duration", 10*time.Second, "send duration per trial (1s..30s)")
-	drain := flags.Duration("drain", 3*time.Second, "Kafka observation time after sending (1s..30s)")
-	burst := flags.Int("burst", 32, "UDP burst in datagrams (1..256)")
-	measurePacing := flags.String("measure-pacing", "", "measure one trial with fixed DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST")
-	if err := flags.Parse(args); err != nil {
+func parseCalibrationArgs(args []string) (calibrationArgs, error) {
+	a := calibrationArgs{output: calibrationOutput}
+	for _, arg := range args {
+		switch {
+		case strings.HasPrefix(arg, "--options="):
+			a.options = strings.TrimPrefix(arg, "--options=")
+			if a.options == "" {
+				return a, fmt.Errorf("--options requires a file; %s", calibrationUsage)
+			}
+		case strings.HasPrefix(arg, "--output="):
+			a.output = strings.TrimPrefix(arg, "--output=")
+			if a.output == "" {
+				return a, fmt.Errorf("--output requires a file; %s", calibrationUsage)
+			}
+		case strings.HasPrefix(arg, "-"):
+			name, _, _ := strings.Cut(arg, "=")
+			return a, fmt.Errorf("unsupported calibration argument %s; %s", name, calibrationUsage)
+		case a.props == "":
+			a.props = arg
+		default:
+			return a, fmt.Errorf("unexpected argument %q; %s", arg, calibrationUsage)
+		}
+	}
+	return a, nil
+}
+
+func randomToken() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// calibrate runs `upstream --calibrate`: the combined Kafka and UDP
+// calibration coordinated with `downstream --calibrate`.
+func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error {
+	logf := func(format string, a ...any) {
+		fmt.Fprintf(diagnostics, "%s calibration: %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, a...))
+	}
+	a, err := parseCalibrationArgs(args)
+	if err != nil {
 		return err
 	}
-	measureMode, sweepOption := false, false
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "measure-pacing":
-			measureMode = true
-		case "rates", "burst":
-			sweepOption = true
-		}
-	})
-	if measureMode && sweepOption {
-		return fmt.Errorf("--measure-pacing cannot be combined with --rates or --burst")
-	}
-	host, portText, err := net.SplitHostPort(*address)
-	port, portErr := strconv.Atoi(portText)
-	if flags.NArg() != 0 || err != nil || portErr != nil || host == "" || port < 1 || port > 65535 ||
-		!calibrationTopicPattern.MatchString(*topic) || *brokers == "" || *duration < time.Second || *duration > 30*time.Second ||
-		*drain < time.Second || *drain > 30*time.Second || *burst < 1 || *burst > 256 {
-		return fmt.Errorf("calibration requires --address=HOST:PORT, --topic=airgap-calibration[-NAME], --brokers, valid time and burst limits, and no positional arguments")
-	}
-	var candidates []int
-	var fixedPacing [3]int
-	if measureMode {
-		parts := strings.Split(*measurePacing, ",")
-		if len(parts) != len(fixedPacing) {
-			return fmt.Errorf("--measure-pacing requires DATAGRAMS_PER_SECOND,BYTES_PER_SECOND,BURST")
-		}
-		for i, part := range parts {
-			fixedPacing[i], err = strconv.Atoi(part)
-			if err != nil {
-				return fmt.Errorf("invalid --measure-pacing value %q", part)
-			}
-		}
-		if fixedPacing[0] < 1 || fixedPacing[0] > 200000 ||
-			fixedPacing[1] < 1 || fixedPacing[1] > 200000*calibrationFrameSize ||
-			fixedPacing[2] < 1 || fixedPacing[2] > 256 {
-			return fmt.Errorf("--measure-pacing requires datagrams/s in 1..200000, bytes/s in 1..280000000 and burst in 1..256")
-		}
-	} else {
-		for _, s := range strings.Split(*rates, ",") {
-			rate, err := strconv.Atoi(s)
-			if err != nil || rate < 1000 || rate > 200000 || len(candidates) >= 10 ||
-				(len(candidates) > 0 && rate <= candidates[len(candidates)-1]) {
-				return fmt.Errorf("--rates must contain up to ten strictly increasing values in 1000..200000")
-			}
-			candidates = append(candidates, rate)
-		}
-	}
-	if (*cert == "") != (*key == "") || (*password != "" && *key == "") || (*cert != "" && *ca == "") {
-		return fmt.Errorf("Kafka client TLS requires --kafka-ca-file and a certificate/key pair")
-	}
-	opts := []kgo.Opt{
-		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
-		kgo.ClientID("airgap-calibration"),
-		kgo.MaxVersions(kversion.FromString("3.6.0")),
-		kgo.DialTimeout(5 * time.Second),
-		kgo.RequestTimeoutOverhead(5 * time.Second),
-		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-	}
-	if *ca != "" {
-		pem, err := os.ReadFile(*ca)
+	o := calibration.DefaultOptions()
+	if a.options != "" {
+		data, err := os.ReadFile(a.options)
 		if err != nil {
-			return err
+			return fmt.Errorf("read calibration options: %w", err)
 		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(pem) {
-			return fmt.Errorf("no certificates found in Kafka CA file")
+		if o, err = calibration.ParseOptions(data); err != nil {
+			return fmt.Errorf("%s: %w", a.options, err)
 		}
-		tlsConfig := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-		if *cert != "" {
-			pair, err := kafka.LoadTLSCertificate(*cert, *key, *password)
-			if err != nil {
-				return err
-			}
-			tlsConfig.Certificates = []tls.Certificate{pair}
-		}
-		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
 	}
+	var props []byte
+	if a.props != "" {
+		if props, err = os.ReadFile(a.props); err != nil {
+			return fmt.Errorf("read configuration: %w", err)
+		}
+	}
+	conf, err := ReadParameters(a.props, DefaultConfiguration())
+	if err != nil {
+		return fmt.Errorf("read configuration: %w", err)
+	}
+	conf = overrideConfiguration(conf)
+	conf = checkConfiguration(conf)
+	if err := conf.resolveSourceIdentity(); err != nil {
+		return err
+	}
+	config = conf
+	if conf.source != "kafka" {
+		return errors.New("calibration requires source=kafka")
+	}
+	var configured []string
+	for _, t := range strings.Split(conf.topic, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			configured = append(configured, t)
+		}
+	}
+	var pattern *regexp.Regexp
+	if conf.topicPattern != "" {
+		pattern = regexp.MustCompile(conf.topicPattern)
+	}
+	topics, err := o.ResolveTopics(configured, pattern)
+	if err != nil {
+		return err
+	}
+	if conf.certFile != "" || conf.keyFile != "" || conf.caFile != "" {
+		if _, err := kafka.SetTLSConfigParameters(conf.certFile, conf.keyFile, conf.caFile, conf.keyPasswordFile); err != nil {
+			return fmt.Errorf("Kafka TLS: %w", err)
+		}
+	}
+	kafkaOpts, err := kafka.FranzClientOptions(conf.bootstrapServers, conf.id+"-calibration")
+	if err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logf("%s", calibrationWarning)
+
+	host := o.Control.HelperAddress
+	if host == "" {
+		host = conf.targetIP
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(o.Control.Port))
+	logf("connecting to the calibration helper at %s", addr)
+	client, err := calibration.Connect(ctx, addr, calibration.ClientConfig{
+		Session:          randomToken(),
+		Options:          o,
+		ConnectTimeout:   time.Duration(o.Control.ConnectTimeoutSeconds) * time.Second,
+		ReconnectTimeout: time.Duration(o.Control.ReconnectTimeoutSeconds) * time.Second,
+		Log:              logf,
+	})
+	if err != nil {
+		err = fmt.Errorf("calibration helper at %s: %w", addr, err)
+		res := calibration.NewResult(topics)
+		for _, t := range topics {
+			for _, p := range calibration.Profiles {
+				res.SetFailed(t, p, err.Error())
+			}
+		}
+		if path, werr := res.Write(a.output); werr == nil {
+			logf("partial result written to %s", path)
+		}
+		return err
+	}
+	env := &calibrationEnv{conf: conf, props: props, exe: exe, kafka: kafkaOpts, o: client.Options(), log: logf}
+	defer env.close()
+	res, err := calibration.Calibrate(ctx, calibration.CoordinatorConfig{
+		Options: client.Options(),
+		Topics:  topics,
+		Helper:  &partitionHelper{Client: client, env: env},
+		Env:     env,
+		Run:     randomToken(),
+		Log:     logf,
+	})
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	if ferr := client.Finish(finishCtx); ferr != nil {
+		logf("stopping the calibration helper: %v", ferr)
+	}
+	cancel()
+	path, werr := res.Write(a.output)
+	if werr != nil {
+		return errors.Join(err, fmt.Errorf("write calibration result: %w", werr))
+	}
+	if err != nil {
+		logf("partial result written to %s", path)
+		return err
+	}
+	if rerr := os.Remove(calibration.PartialPath(a.output)); rerr != nil && !os.IsNotExist(rerr) {
+		logf("removing the stale partial result: %v", rerr)
+	}
+	logf("calibration result written to %s", path)
+	return nil
+}
+
+// partitionHelper records the destination partition count reported when a
+// downstream trial starts, so records go only to existing partitions.
+type partitionHelper struct {
+	*calibration.Client
+	env *calibrationEnv
+}
+
+func (h *partitionHelper) StartTrial(ctx context.Context, spec calibration.TrialSpec) (string, error) {
+	info, err := h.Client.StartTrialInfo(ctx, spec)
+	if err != nil {
+		return "", err
+	}
+	h.env.mu.Lock()
+	h.env.destPartitions = info.Partitions
+	h.env.mu.Unlock()
+	return info.Destination, nil
+}
+
+type calibrationEnv struct {
+	conf  TransferConfiguration
+	props []byte
+	exe   string
+	kafka []kgo.Opt
+	o     calibration.Options
+	log   func(string, ...any)
+
+	mu             sync.Mutex
+	producer       *kgo.Client
+	destPartitions int32
+	trial          *upstreamTrial
+	next           int
+}
+
+func (e *calibrationEnv) close() {
+	if e.producer != nil {
+		e.producer.Close()
+	}
+}
+
+func (e *calibrationEnv) WireTopic(topic string) (string, string) {
+	wire := topic
+	if t, ok := e.conf.translations[topic]; ok {
+		wire = t
+	}
+	if e.conf.sourceIDEnabled {
+		return wire, e.conf.sourceID
+	}
+	return wire, ""
+}
+
+// trialSettings adds the settings every upstream trial needs to the
+// coordinator's settings for one topic.
+func (e *calibrationEnv) trialSettings(topic string, settings map[string]string) (map[string]string, error) {
+	out := map[string]string{}
+	for k, v := range settings {
+		out[k] = v
+	}
+	// One sending thread with no delay, using the configured group.
+	thread := "now"
+	if len(e.conf.sendingThreads) > 0 {
+		for name := range e.conf.sendingThreads[0] {
+			thread = name
+		}
+	}
+	threads, err := json.Marshal([]map[string]int{{thread: 0}})
+	if err != nil {
+		return nil, err
+	}
+	out["sendingThreads"] = string(threads)
+	out["source"] = "kafka"
+	out["topic"] = topic
+	out["topicPattern"] = ""
+	out["eps"] = "-1"
+	out["logLevel"] = "INFO"
+	if out["transport"] == "udp" {
+		out["encryption"] = "false"
+		out["compressWhenLengthExceeds"] = "0"
+	}
+	return out, nil
+}
+
+func (e *calibrationEnv) StartKafkaTrial(ctx context.Context, topic string, settings map[string]string) (calibration.KafkaTrial, error) {
+	settings, err := e.trialSettings(topic, settings)
+	if err != nil {
+		return nil, err
+	}
+	props, err := calibration.TrialProperties(e.props, calibration.UpstreamSide, settings)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp("", "airgap-calibration-upstream-*.properties")
+	if err != nil {
+		return nil, err
+	}
+	_, err = f.Write(props)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return nil, err
+	}
+	keys := make([]string, 0, len(settings))
+	for k := range settings {
+		keys = append(keys, k)
+	}
+	env := calibration.TrialEnvironment(os.Environ(), "AIRGAP_UPSTREAM_", keys)
+	t := &upstreamTrial{topic: topic, ready: make(chan struct{})}
+	t.proc, err = calibration.StartProcess(e.exe, []string{f.Name()}, env, f.Name(), t.onLine)
+	if err != nil {
+		os.Remove(f.Name())
+		return nil, err
+	}
+	startup := time.Duration(e.o.TrialStartupTimeoutSeconds) * time.Second
+	timer := time.NewTimer(startup)
+	defer timer.Stop()
+	fail := func(err error) (calibration.KafkaTrial, error) {
+		t.proc.Stop(trialStopTimeout)
+		return nil, err
+	}
+	select {
+	case <-t.ready:
+	case <-t.proc.Done():
+		return fail(calibration.ProfileFailure("upstream trial did not start: %v", t.proc.ExitError()))
+	case <-timer.C:
+		msg := fmt.Sprintf("upstream trial was not assigned Kafka partitions within %s", startup)
+		if p := t.proc.Problems(); len(p) > 0 {
+			msg += ": " + p[0]
+		}
+		return fail(calibration.ProfileFailure("%s", msg))
+	case <-ctx.Done():
+		return fail(ctx.Err())
+	}
+	if err := t.Err(); err != nil {
+		return fail(calibration.ProfileFailure("upstream trial: %v", err))
+	}
+	if len(t.assigned) == 0 {
+		return fail(fmt.Errorf("%w for topic %s; other members of the configured consumer group may hold all its partitions",
+			calibration.ErrNoPartitions, topic))
+	}
+	e.mu.Lock()
+	e.trial = t
+	e.mu.Unlock()
+	return t, nil
+}
+
+func (e *calibrationEnv) producerClient() (*kgo.Client, error) {
+	if e.producer != nil {
+		return e.producer, nil
+	}
+	opts := append(slices.Clone(e.kafka), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerLinger(5*time.Millisecond))
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
-		return fmt.Errorf("connect to verification Kafka: %w", err)
+		return nil, err
 	}
-	defer client.Close()
-	if err := client.Ping(ctx); err != nil {
-		return fmt.Errorf("connect to verification Kafka: %w", err)
+	e.producer = client
+	return client, nil
+}
+
+// Produce writes values round robin to the partitions assigned to the
+// running trial that map to an existing destination partition.
+func (e *calibrationEnv) Produce(ctx context.Context, topic string, values [][]byte) error {
+	e.mu.Lock()
+	t, dest := e.trial, e.destPartitions
+	e.mu.Unlock()
+	if t == nil || t.topic != topic {
+		return fmt.Errorf("no upstream trial is running for topic %s", topic)
 	}
-	partitions, err := calibrationTopicPartitions(ctx, client, *topic)
-	if err != nil {
-		return fmt.Errorf("read pre-created verification topic %q: %w", *topic, err)
+	var partitions []int32
+	for _, p := range t.partitions() {
+		if dest <= 0 || int64(p)+int64(e.conf.partitionStartValue) < int64(dest) {
+			partitions = append(partitions, p)
+		}
 	}
-	if len(partitions) == 0 || len(partitions) > 64 {
-		return fmt.Errorf("verification topic must have 1..64 partitions")
+	if len(partitions) == 0 {
+		return calibration.ProfileFailure("none of the trial's partitions %v of topic %s maps to one of the %d destination partitions (partitionStartValue %d)",
+			t.partitions(), topic, dest, e.conf.partitionStartValue)
 	}
-	conn, err := udp.NewUDPConnWithNIC(*address, *nic)
+	client, err := e.producerClient()
 	if err != nil {
 		return err
+	}
+	records := make([]*kgo.Record, len(values))
+	for i, v := range values {
+		records[i] = &kgo.Record{Topic: topic, Partition: partitions[e.next%len(partitions)], Value: v}
+		e.next++
+	}
+	if err := client.ProduceSync(ctx, records...).FirstErr(); err != nil {
+		return fmt.Errorf("produce synthetic records to %s: %w", topic, err)
+	}
+	return nil
+}
+
+func (e *calibrationEnv) SendUDP(ctx context.Context, s calibration.UDPSend) (calibration.UDPSent, error) {
+	e.mu.Lock()
+	dest := max(e.destPartitions, 1)
+	e.mu.Unlock()
+	addr := net.JoinHostPort(e.conf.targetIP, strconv.Itoa(e.conf.targetPort))
+	conn, err := udp.NewUDPConnWithNIC(addr, e.conf.nic)
+	if err != nil {
+		return calibration.UDPSent{}, err
 	}
 	defer conn.Close()
-	probe := calibrationTrial{topic: *topic, rate: 1000, bytesPerSecond: 1000 * calibrationFrameSize, burst: 1, duration: time.Second, drain: *drain, partitions: partitions, limit: len(partitions)}
-	sent, received, _, _, err := probe.run(ctx, conn, client, opts)
-	if err != nil {
-		return fmt.Errorf("routing probe: %w", err)
-	}
-	if sent != len(partitions) || sent != received {
-		return fmt.Errorf("routing probe verified %d/%d partitions; check downstream UDP readiness and topic routing", received, len(partitions))
-	}
-	trial := func(rate, bytesPerSecond, trialBurst int) (int, int, int, error) {
-		c := calibrationTrial{topic: *topic, rate: rate, bytesPerSecond: bytesPerSecond, burst: trialBurst, duration: *duration, drain: *drain, partitions: partitions}
-		sent, received, datagrams, elapsed, err := c.run(ctx, conn, client, opts)
-		achieved := 0
-		if elapsed > 0 {
-			achieved = int(float64(datagrams) / elapsed.Seconds())
+	if !s.Probe {
+		if err := conn.ConfigurePacing(ctx, s.Rate, int(s.BytesPerSecond), s.Burst); err != nil {
+			return calibration.UDPSent{}, err
 		}
-		fmt.Fprintf(diagnostics, "calibration: cap=%d datagrams/s measured=%d datagrams/s sent=%d verified=%d\n",
-			rate, achieved, sent, received)
-		return sent, received, achieved, err
 	}
-	if measureMode {
-		sent, received, achieved, err := trial(fixedPacing[0], fixedPacing[1], fixedPacing[2])
-		if err != nil {
-			return err
-		}
-		if sent == 0 || sent != received {
-			fmt.Fprintf(diagnostics, "calibration: fixed-pacing trial verified %d/%d records\n", received, sent)
-		}
-		_, err = fmt.Fprintf(out, "measuredDatagramsPerSecond=%d\nsentRecords=%d\nverifiedRecords=%d\n", achieved, sent, received)
-		return err
+	wire, source := e.WireTopic(s.Topic)
+	prefix := wire + "_"
+	if source != "" {
+		prefix = source + "_" + prefix
 	}
-	var recommended int
-	for _, rate := range candidates {
-		sent, received, achieved, err := trial(rate, rate*calibrationFrameSize, *burst)
-		if err != nil {
-			return err
-		}
-		if sent == 0 || sent != received {
+	var sent calibration.UDPSent
+	var buf []byte
+	start := time.Now()
+	for seq := s.FirstSeq; ctx.Err() == nil; seq++ {
+		if s.Probe && sent.Records >= int64(dest) || !s.Probe && time.Since(start) >= s.Duration {
 			break
 		}
-		if achieved > rate {
-			achieved = rate
+		buf = calibration.BuildPayload(buf[:0], s.Run, s.Trial, seq, s.PayloadMin, s.PayloadMax)
+		id := prefix + strconv.FormatInt(int64(seq%uint64(dest)), 10) + "_" + strconv.FormatUint(seq, 10)
+		frames, err := protocol.FormatMessageChecked(protocol.TYPE_CLEARTEXT, id, buf, uint16(e.o.UDP.FrameBytes))
+		if err != nil {
+			return sent, err
 		}
-		recommended = max(recommended, achieved*80/100)
+		if err := conn.SendMessages(frames); err != nil {
+			return sent, fmt.Errorf("send UDP: %w", err)
+		}
+		sent.Records++
+		sent.Datagrams += int64(len(frames))
 	}
-	if recommended == 0 {
-		return fmt.Errorf("no loss-free calibration trial; verify topic routing and try lower rates")
-	}
-	sent, received, _, err = trial(recommended, recommended*calibrationFrameSize, *burst)
-	if err != nil {
-		return err
-	}
-	if sent == 0 || sent != received {
-		return fmt.Errorf("confirmation at %d datagrams/s lost records; no settings recommended", recommended)
-	}
-	_, err = fmt.Fprintf(out, "udpPacingDatagramsPerSecond=%d\nudpPacingBytesPerSecond=%d\nudpPacingBurstDatagrams=%d\n",
-		recommended, recommended*calibrationFrameSize, *burst)
-	return err
+	sent.Elapsed = time.Since(start)
+	return sent, ctx.Err()
 }
 
-type calibrationTrial struct {
-	topic                       string
-	rate, bytesPerSecond, burst int
-	duration, drain             time.Duration
-	partitions                  []int32
-	limit                       int
+// upstreamTrial is an upstream process consuming the calibrated topic.
+type upstreamTrial struct {
+	topic string
+	proc  *calibration.Process
+	ready chan struct{}
+
+	mu         sync.Mutex
+	assigned   []int32
+	started    bool
+	rebalanced bool
+	tcpErr     error
 }
 
-func (c calibrationTrial) run(ctx context.Context, conn *udp.UDPConn, client *kgo.Client, options []kgo.Opt) (sent, received, datagrams int, elapsed time.Duration, err error) {
-	if err = ctx.Err(); err != nil {
+func (t *upstreamTrial) onLine(line calibration.LogLine) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if strings.Contains(line.Body, "Failed to connect to TCP server") && t.tcpErr == nil {
+		t.tcpErr = errors.New(line.Body)
+		if !t.started {
+			t.started = true
+			close(t.ready)
+		}
 		return
 	}
-	startOffsets, err := calibrationOffsets(ctx, client, c.topic, c.partitions, -1)
-	if err != nil {
-		return 0, 0, 0, 0, err
+	change, partitions, ok := kafka.ParsePartitionChange(line.Body)
+	if !ok {
+		return
 	}
-	consumeOffsets := make(map[int32]kgo.Offset, len(c.partitions))
-	partitionIndices := make(map[int32]int, len(c.partitions))
-	prefixes := make([]string, len(c.partitions))
-	for i, partition := range c.partitions {
-		consumeOffsets[partition] = kgo.NewOffset().At(startOffsets[partition])
-		partitionIndices[partition] = i
-		prefixes[i] = fmt.Sprintf("%s_%d_", c.topic, partition)
+	got := slices.Clone(partitions[t.topic])
+	slices.Sort(got)
+	switch {
+	case !t.started && change == "assigned":
+		t.assigned, t.started = got, true
+		close(t.ready)
+	case !t.started:
+	case change == "assigned" && !slices.Equal(got, t.assigned), change != "assigned" && len(got) > 0:
+		t.rebalanced = true
 	}
-	consumeOptions := append([]kgo.Opt(nil), options...)
-	consumeOptions = append(consumeOptions,
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{c.topic: consumeOffsets}),
-		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-	)
-	consumer, err := kgo.NewClient(consumeOptions...)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	defer consumer.Close()
-
-	readCtx, stop := context.WithCancel(ctx)
-	var readers sync.WaitGroup
-	defer func() { stop(); readers.Wait() }()
-	failures := make(chan error, 1)
-	fail := func(err error) {
-		select {
-		case failures <- err:
-			stop()
-		default:
-		}
-	}
-	var payloadTemplate [1600]byte
-	if _, err := rand.Read(payloadTemplate[:]); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	base := 1_000_000_000_000_000 + binary.BigEndian.Uint64(payloadTemplate[:8])%8_000_000_000_000_000
-	seen := make([]bool, c.rate*int(c.duration/time.Second+1)+c.burst+1)
-	var mu sync.Mutex
-	verified := 0
-	highest := -1
-	readers.Add(1)
-	go func() {
-		defer readers.Done()
-		for readCtx.Err() == nil {
-			fetches := consumer.PollRecords(readCtx, 256)
-			for _, failure := range fetches.Errors() {
-				if readCtx.Err() == nil {
-					fail(failure.Err)
-				}
-			}
-			fetches.EachRecord(func(record *kgo.Record) {
-				index, ok := partitionIndices[record.Partition]
-				if !ok {
-					fail(fmt.Errorf("unexpected partition %d in verification topic %q", record.Partition, c.topic))
-					return
-				}
-				offsetText, ok := strings.CutPrefix(string(record.Key), prefixes[index])
-				offset, parseErr := strconv.ParseUint(offsetText, 10, 64)
-				if !ok || parseErr != nil || offset < base || offset-base >= uint64(len(seen)) {
-					fail(fmt.Errorf("unexpected record in verification topic %q; keep it isolated", c.topic))
-					return
-				}
-				seq := int(offset - base)
-				if seq%len(c.partitions) != index || len(record.Value) != 400+seq%1201 ||
-					binary.BigEndian.Uint64(record.Value[:8]) != offset || !bytes.Equal(record.Value[8:], payloadTemplate[8:len(record.Value)]) {
-					fail(fmt.Errorf("corrupt calibration record %d", seq))
-					return
-				}
-				mu.Lock()
-				if seen[seq] {
-					mu.Unlock()
-					fail(fmt.Errorf("duplicate calibration record %d", seq))
-					return
-				}
-				seen[seq] = true
-				verified++
-				highest = max(highest, seq)
-				mu.Unlock()
-			})
-		}
-	}()
-
-	if err := conn.ConfigurePacing(readCtx, c.rate, c.bytesPerSecond, c.burst); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	var payload = payloadTemplate
-	start := time.Now()
-	for readCtx.Err() == nil && time.Since(start) < c.duration && (c.limit == 0 || sent < c.limit) {
-		id := prefixes[sent%len(c.partitions)] + strconv.FormatUint(base+uint64(sent), 10)
-		binary.BigEndian.PutUint64(payload[:8], base+uint64(sent))
-		frames, formatErr := protocol.FormatMessageChecked(protocol.TYPE_CLEARTEXT, id, payload[:400+sent%1201], calibrationFrameSize)
-		if formatErr != nil {
-			err = formatErr
-			break
-		}
-		if err = conn.SendMessages(frames); err != nil {
-			break
-		}
-		sent++
-		datagrams += len(frames)
-	}
-	elapsed = time.Since(start)
-	if err == nil && readCtx.Err() == nil {
-		timer := time.NewTimer(c.drain)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-readCtx.Done():
-		}
-	}
-	stop()
-	readers.Wait()
-	received = verified
-	select {
-	case failure := <-failures:
-		err = failure
-	default:
-		if err == nil {
-			err = ctx.Err()
-		}
-	}
-	if err == nil && highest >= sent {
-		err = fmt.Errorf("received calibration records that were not sent")
-	}
-	return
 }
 
-func calibrationTopicPartitions(ctx context.Context, client *kgo.Client, topic string) ([]int32, error) {
-	req := kmsg.NewPtrMetadataRequest()
-	req.Topics = []kmsg.MetadataRequestTopic{{Topic: &topic}}
-	resp, err := req.RequestWith(ctx, client)
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range resp.Topics {
-		if item.Topic != nil && *item.Topic == topic {
-			if item.ErrorCode != 0 {
-				return nil, kerr.TypedErrorForCode(item.ErrorCode)
-			}
-			partitions := make([]int32, 0, len(item.Partitions))
-			for _, partition := range item.Partitions {
-				if partition.ErrorCode != 0 {
-					return nil, kerr.TypedErrorForCode(partition.ErrorCode)
-				}
-				partitions = append(partitions, partition.Partition)
-			}
-			return partitions, nil
-		}
-	}
-	return nil, fmt.Errorf("verification topic %q not found", topic)
+func (t *upstreamTrial) partitions() []int32 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.assigned
 }
 
-func calibrationOffsets(ctx context.Context, client *kgo.Client, topic string, partitions []int32, timestamp int64) (map[int32]int64, error) {
-	req := kmsg.NewPtrListOffsetsRequest()
-	req.ReplicaID = -1
-	entry := kmsg.NewListOffsetsRequestTopic()
-	entry.Topic = topic
-	for _, partition := range partitions {
-		requestPartition := kmsg.NewListOffsetsRequestTopicPartition()
-		requestPartition.Partition = partition
-		requestPartition.Timestamp = timestamp
-		entry.Partitions = append(entry.Partitions, requestPartition)
-	}
-	req.Topics = []kmsg.ListOffsetsRequestTopic{entry}
-	resp, err := req.RequestWith(ctx, client)
+func (t *upstreamTrial) Rebalanced() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rebalanced
+}
+
+func (t *upstreamTrial) Err() error {
+	t.mu.Lock()
+	err := t.tcpErr
+	t.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	offsets := make(map[int32]int64, len(partitions))
-	for _, item := range resp.Topics {
-		if item.Topic != topic {
-			continue
-		}
-		for _, partition := range item.Partitions {
-			if partition.ErrorCode != 0 {
-				return nil, kerr.TypedErrorForCode(partition.ErrorCode)
-			}
-			offsets[partition.Partition] = partition.Offset
-		}
-	}
-	if len(offsets) != len(partitions) {
-		return nil, fmt.Errorf("Kafka returned offsets for %d of %d verification partitions", len(offsets), len(partitions))
-	}
-	return offsets, nil
+	return t.proc.ExitError()
+}
+
+func (t *upstreamTrial) Stop() error {
+	t.proc.Stop(trialStopTimeout)
+	return nil
 }

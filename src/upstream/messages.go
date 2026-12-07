@@ -13,6 +13,7 @@ import (
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/logging"
+	"sitia.nu/airgap/src/udpauth"
 )
 
 // Configurable Airgap events.
@@ -193,7 +194,7 @@ func formatSendingThreads(threads []map[string]int) string {
 // when a new configuration field is added without being listed here, so this
 // map cannot silently fall behind the configuration.
 func templateValues(c TransferConfiguration) map[string]string {
-	return map[string]string{
+	values := map[string]string{
 		"id":                                  c.id,
 		"sourceIdEnabled":                     strconv.FormatBool(c.sourceIDEnabled),
 		"sourceId":                            c.sourceID,
@@ -283,7 +284,12 @@ func templateValues(c TransferConfiguration) map[string]string {
 		"translations":                        formatTranslations(c.translations),
 		"filter":                              describePresence(c.filter == nil),
 		"inputFilter":                         describePresence(c.inputFilter == nil),
+		"udpAuth":                             strconv.FormatBool(c.udpAuth.Enabled),
 	}
+	for _, key := range udpauth.Properties(udpauth.RoleSender) {
+		values[key], _ = c.udpAuth.Value(key)
+	}
+	return values
 }
 
 // Renderings for the fields that do not hold a configured setting. They are

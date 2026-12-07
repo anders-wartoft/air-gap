@@ -1,0 +1,476 @@
+// Package udpauthdocker is TC-60: authenticated UDP between real upstream,
+// downstream and resend processes and Kafka, using OpenSSL-generated
+// certificates. It runs inside the TC-60 Docker container.
+package udpauthdocker
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+)
+
+type process struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+	log  string
+}
+
+func start(t *testing.T, role, name, config string) *process {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, name+".properties")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, name+".log")
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(os.Getenv("AIRGAP_TEST_BIN_DIR"), role), path)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		log.Close()
+		t.Fatal(err)
+	}
+	p := &process{cmd: cmd, done: make(chan struct{}), log: logPath}
+	go func() {
+		p.err = cmd.Wait()
+		log.Close()
+		close(p.done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-p.done:
+		default:
+			cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-p.done:
+			case <-time.After(10 * time.Second):
+				cmd.Process.Kill()
+				<-p.done
+			}
+		}
+		if t.Failed() {
+			t.Logf("%s log:\n%s", name, p.output())
+		}
+	})
+	return p
+}
+
+func (p *process) output() string {
+	data, _ := os.ReadFile(p.log)
+	return string(data)
+}
+
+func (p *process) waitLog(t *testing.T, marker string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if strings.Contains(p.output(), marker) {
+			return
+		}
+		select {
+		case <-p.done:
+			if strings.Contains(p.output(), marker) {
+				return
+			}
+			t.Fatalf("process exited before logging %q: %v", marker, p.err)
+		default:
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("process did not log %q", marker)
+}
+
+func (p *process) wait(t *testing.T, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case <-p.done:
+		return p.err
+	case <-time.After(timeout):
+		t.Fatalf("process did not exit within %s", timeout)
+		return nil
+	}
+}
+
+func openssl(t *testing.T, args ...string) {
+	t.Helper()
+	out, err := exec.Command("openssl", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("openssl %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+const leafExtensions = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyAgreement\n"
+
+// selfSigned writes base.crt and an unencrypted PKCS#8 base.key into dir.
+func selfSigned(t *testing.T, dir, base, subject string) {
+	t.Helper()
+	openssl(t, "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+		"-keyout", filepath.Join(dir, base+".key"), "-out", filepath.Join(dir, base+".crt"), "-days", "2",
+		"-subj", subject, "-addext", "basicConstraints=critical,CA:FALSE",
+		"-addext", "keyUsage=critical,digitalSignature,keyAgreement")
+	chmodKey(t, filepath.Join(dir, base+".key"))
+}
+
+// caSigned issues base.crt/base.key into dir from the CA in caDir.
+func caSigned(t *testing.T, caDir, dir, base, subject string) {
+	t.Helper()
+	work := t.TempDir()
+	csr, ext := filepath.Join(work, base+".csr"), filepath.Join(work, "ext.cnf")
+	if err := os.WriteFile(ext, []byte(leafExtensions), 0600); err != nil {
+		t.Fatal(err)
+	}
+	openssl(t, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+		"-keyout", filepath.Join(dir, base+".key"), "-out", csr, "-subj", subject)
+	openssl(t, "x509", "-req", "-in", csr, "-CA", filepath.Join(caDir, "ca.crt"), "-CAkey", filepath.Join(caDir, "ca.key"),
+		"-CAcreateserial", "-out", filepath.Join(dir, base+".crt"), "-days", "2", "-extfile", ext)
+	chmodKey(t, filepath.Join(dir, base+".key"))
+}
+
+func chmodKey(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// subject extracts the DN with airgap-cert-subject, as provisioning does.
+func subject(t *testing.T, cert string) string {
+	t.Helper()
+	out, err := exec.Command(filepath.Join(os.Getenv("AIRGAP_TEST_BIN_DIR"), "airgap-cert-subject"), cert).Output()
+	if err != nil {
+		t.Fatalf("airgap-cert-subject %s: %v", cert, err)
+	}
+	return strings.TrimSuffix(string(out), "\n")
+}
+
+func mkdirs(t *testing.T, root string, names ...string) map[string]string {
+	t.Helper()
+	dirs := map[string]string{}
+	for _, n := range names {
+		dirs[n] = filepath.Join(root, n)
+		if err := os.MkdirAll(dirs[n], 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dirs
+}
+
+func copyFile(t *testing.T, from, to string) {
+	t.Helper()
+	data, err := os.ReadFile(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type fixture struct {
+	ctx    context.Context
+	client *kgo.Client
+	broker string
+	prefix string
+	dest   string
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	broker := os.Getenv("AIRGAP_FRANZ_KAFKA_BROKER")
+	if broker == "" || os.Getenv("AIRGAP_TEST_BIN_DIR") == "" {
+		t.Skip("Docker Kafka broker and Linux binaries are required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	t.Cleanup(cancel)
+	client, err := kgo.NewClient(kgo.SeedBrokers(broker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	prefix := fmt.Sprintf("tc60-%d", time.Now().UnixNano())
+	return &fixture{ctx: ctx, client: client, broker: broker, prefix: prefix, dest: prefix + "-received"}
+}
+
+func (f *fixture) topic(name string) string { return f.prefix + "-" + name }
+
+func (f *fixture) createTopics(t *testing.T, names ...string) {
+	t.Helper()
+	req := kmsg.NewPtrCreateTopicsRequest()
+	for _, name := range names {
+		req.Topics = append(req.Topics, kmsg.CreateTopicsRequestTopic{Topic: name, NumPartitions: 1, ReplicationFactor: 1})
+	}
+	reply, err := req.RequestWith(f.ctx, f.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range reply.Topics {
+		if topic.ErrorCode != 0 {
+			t.Fatalf("create topic %s: code %d", topic.Topic, topic.ErrorCode)
+		}
+	}
+}
+
+func (f *fixture) produce(t *testing.T, topic, prefix string, from, to int) {
+	t.Helper()
+	var records []*kgo.Record
+	for i := from; i < to; i++ {
+		records = append(records, &kgo.Record{Topic: topic, Value: fmt.Appendf(nil, "%s-%d", prefix, i)})
+	}
+	if err := f.client.ProduceSync(f.ctx, records...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitReceived reads the destination topic until every wanted value has been
+// seen at least the given number of times, and returns all value counts.
+func (f *fixture) waitReceived(t *testing.T, want map[string]int, timeout time.Duration) map[string]int {
+	t.Helper()
+	reader, err := kgo.NewClient(kgo.SeedBrokers(f.broker), kgo.ConsumeTopics(f.dest),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	got := map[string]int{}
+	deadline := time.Now().Add(timeout)
+	for {
+		satisfied := true
+		for v, n := range want {
+			satisfied = satisfied && got[v] >= n
+		}
+		if satisfied {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("destination did not receive %v within %s; got %v", want, timeout, got)
+		}
+		ctx, cancel := context.WithTimeout(f.ctx, time.Second)
+		fetches := reader.PollFetches(ctx)
+		cancel()
+		fetches.EachRecord(func(r *kgo.Record) { got[string(r.Value)]++ })
+	}
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
+func values(prefix string, from, to int) map[string]int {
+	m := map[string]int{}
+	for i := from; i < to; i++ {
+		m[fmt.Sprintf("%s-%d", prefix, i)] = 1
+	}
+	return m
+}
+
+func (f *fixture) downstream(t *testing.T, name string, port int, translations, auth string) *process {
+	p := start(t, "downstream", name, fmt.Sprintf(`id=%s
+nic=lo
+targetIP=127.0.0.1
+targetPort=%d
+transport=udp
+target=kafka
+bootstrapServers=%s
+topic=%s
+topicTranslations=%s
+mtu=1500
+logLevel=INFO
+%s`, name, port, f.broker, f.dest, translations, auth))
+	p.waitLog(t, "Using UDP receiver adapter", 20*time.Second)
+	return p
+}
+
+func (f *fixture) upstream(t *testing.T, name, topic string, port int, auth string) *process {
+	return start(t, "upstream", name, fmt.Sprintf(`id=%s
+nic=lo
+targetIP=127.0.0.1
+targetPort=%d
+transport=udp
+source=kafka
+bootstrapServers=%s
+topic=%s
+groupID=%s
+sendingThreads=[{"now":0}]
+payloadSize=1400
+logLevel=INFO
+%s`, name, port, f.broker, topic, topic, auth))
+}
+
+func senderAuth(dn, recipientDN, identity, recipients string) string {
+	return fmt.Sprintf(`udpAuthEnabled=true
+udpAuthSenderDN=%s
+udpAuthRecipientDN=%s
+udpAuthIdentityDir=%s
+udpAuthRecipientCertDir=%s
+udpAuthPreannounceSeconds=2
+udpAuthExchangeIntervalSeconds=1
+udpAuthDirectoryCheckSeconds=2
+`, dn, recipientDN, identity, recipients)
+}
+
+func TestFailClosedWithoutTrustConfiguration(t *testing.T) {
+	f := setup(t)
+	p := start(t, "downstream", "tc60-misconfigured", fmt.Sprintf(`id=tc60-misconfigured
+nic=lo
+targetIP=127.0.0.1
+targetPort=%d
+transport=udp
+target=kafka
+bootstrapServers=%s
+topic=%s
+mtu=1500
+udpAuthEnabled=true
+`, freeUDPPort(t), f.broker, f.dest))
+	if err := p.wait(t, 20*time.Second); err == nil {
+		t.Fatal("downstream must refuse to start authenticated UDP without identity and trust configuration")
+	}
+	if out := p.output(); !strings.Contains(out, "udpAuthSenderTrustMode") || !strings.Contains(out, "udpAuthIdentityDir") {
+		t.Fatalf("startup error must name the missing settings:\n%s", out)
+	}
+}
+
+// TestPinnedSenders covers a trusted pinned upstream, a legacy upstream, an
+// untrusted upstream claiming the trusted DN, and authenticated resend.
+func TestPinnedSenders(t *testing.T) {
+	f := setup(t)
+	d := mkdirs(t, t.TempDir(), "up-id", "up-recip", "down-id", "down-trust", "rogue-id")
+	selfSigned(t, d["down-id"], "downstream-2027", "/O=TC60, Inc./CN=downstream-1")
+	selfSigned(t, d["up-id"], "upstream-2027", "/O=TC60, Inc./OU=Diode/CN=upstream-1")
+	selfSigned(t, d["rogue-id"], "rogue", "/O=TC60, Inc./OU=Diode/CN=upstream-1")
+	copyFile(t, filepath.Join(d["down-id"], "downstream-2027.crt"), filepath.Join(d["up-recip"], "downstream-2027.crt"))
+	copyFile(t, filepath.Join(d["up-id"], "upstream-2027.crt"), filepath.Join(d["down-trust"], "upstream-2027.crt"))
+	senderDN := subject(t, filepath.Join(d["up-id"], "upstream-2027.crt"))
+	recipientDN := subject(t, filepath.Join(d["down-id"], "downstream-2027.crt"))
+	if senderDN != `CN=upstream-1,OU=Diode,O=TC60\, Inc.` {
+		t.Fatalf("unexpected sender DN %q", senderDN)
+	}
+	allowlist := filepath.Join(t.TempDir(), "allowed-senders.txt")
+	if err := os.WriteFile(allowlist, []byte("# pinned upstreams\n"+senderDN+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	trusted, legacy, rogue := f.topic("trusted"), f.topic("legacy"), f.topic("rogue")
+	f.createTopics(t, trusted, legacy, rogue, f.dest)
+	port := freeUDPPort(t)
+	down := f.downstream(t, "tc60-downstream", port,
+		fmt.Sprintf(`{"%s":"%s","%s":"%s","%s":"%s"}`, trusted, f.dest, legacy, f.dest, rogue, f.dest),
+		fmt.Sprintf(`udpAuthEnabled=true
+udpAuthRecipientDN=%s
+udpAuthIdentityDir=%s
+udpAuthSenderTrustMode=pin
+udpAuthSenderTrustDir=%s
+udpAuthSenderAllowlistFile=%s
+udpAuthDirectoryCheckSeconds=2
+`, recipientDN, d["down-id"], d["down-trust"], allowlist))
+
+	f.produce(t, trusted, "trusted", 0, 20)
+	f.upstream(t, "tc60-trusted", trusted, port, senderAuth(senderDN, recipientDN, d["up-id"], d["up-recip"]))
+	f.waitReceived(t, values("trusted", 0, 20), 60*time.Second)
+	down.waitLog(t, "Received unauthenticated category=startup severity=info", 10*time.Second)
+
+	f.produce(t, legacy, "legacy", 0, 5)
+	f.upstream(t, "tc60-legacy", legacy, port, "")
+	down.waitLog(t, "Rejected non-authenticated datagram", 30*time.Second)
+
+	f.produce(t, rogue, "rogue", 0, 5)
+	f.upstream(t, "tc60-rogue", rogue, port, senderAuth(senderDN, recipientDN, d["rogue-id"], d["up-recip"]))
+	down.waitLog(t, "rejected key exchange", 30*time.Second)
+
+	// Later trusted events bound the time the rejected events had to arrive.
+	time.Sleep(3 * time.Second)
+	f.produce(t, trusted, "trusted", 20, 25)
+	got := f.waitReceived(t, values("trusted", 20, 25), 30*time.Second)
+	for v := range got {
+		if strings.HasPrefix(v, "legacy-") || strings.HasPrefix(v, "rogue-") {
+			t.Fatalf("untrusted event %q reached Kafka", v)
+		}
+	}
+
+	gaps := filepath.Join(t.TempDir(), "gaps.json")
+	if err := os.WriteFile(gaps, fmt.Appendf(nil, `{"type":"all","results":[{"topic":"%s","partition":0,"gaps":[[0,2]]}]}`, trusted), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resend := start(t, "resend", "tc60-resend", fmt.Sprintf(`id=tc60-resend
+nic=lo
+targetIP=127.0.0.1
+targetPort=%d
+bootstrapServers=%s
+topic=%s
+groupID=%s-resend
+resendFileName=%s
+from=1970-01-01T00:00:00Z
+limit=all
+payloadSize=1400
+eps=-1
+logLevel=INFO
+%s`, port, f.broker, trusted, trusted, gaps, senderAuth(senderDN, recipientDN, d["up-id"], d["up-recip"])))
+	if err := resend.wait(t, 60*time.Second); err != nil {
+		t.Fatalf("resend failed: %v", err)
+	}
+	f.waitReceived(t, map[string]int{"trusted-0": 2, "trusted-1": 2, "trusted-2": 2}, 30*time.Second)
+	down.waitLog(t, "starting up with resendFileName", 10*time.Second)
+}
+
+// TestCASenders covers CA-issued sender trust and rejection of a pinned-only
+// self-signed sender by a CA-mode downstream.
+func TestCASenders(t *testing.T) {
+	f := setup(t)
+	d := mkdirs(t, t.TempDir(), "ca", "up-id", "up-recip", "down-id", "down-trust", "self-id")
+	openssl(t, "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+		"-keyout", filepath.Join(d["ca"], "ca.key"), "-out", filepath.Join(d["ca"], "ca.crt"), "-days", "2",
+		"-subj", "/O=TC60/CN=TC60 Issuing CA", "-addext", "basicConstraints=critical,CA:TRUE",
+		"-addext", "keyUsage=critical,keyCertSign,cRLSign")
+	copyFile(t, filepath.Join(d["ca"], "ca.crt"), filepath.Join(d["down-trust"], "ca.crt"))
+	caSigned(t, d["ca"], d["up-id"], "upstream-ca", "/O=TC60/CN=upstream-ca")
+	selfSigned(t, d["self-id"], "upstream-self", "/O=TC60/CN=upstream-self")
+	selfSigned(t, d["down-id"], "downstream", "/O=TC60/CN=downstream-ca")
+	copyFile(t, filepath.Join(d["down-id"], "downstream.crt"), filepath.Join(d["up-recip"], "downstream.crt"))
+	recipientDN := subject(t, filepath.Join(d["down-id"], "downstream.crt"))
+
+	issued, self := f.topic("issued"), f.topic("self")
+	f.createTopics(t, issued, self, f.dest)
+	port := freeUDPPort(t)
+	down := f.downstream(t, "tc60-ca-downstream", port,
+		fmt.Sprintf(`{"%s":"%s","%s":"%s"}`, issued, f.dest, self, f.dest),
+		fmt.Sprintf(`udpAuthEnabled=true
+udpAuthRecipientDN=%s
+udpAuthIdentityDir=%s
+udpAuthSenderTrustMode=ca
+udpAuthSenderTrustDir=%s
+`, recipientDN, d["down-id"], d["down-trust"]))
+
+	f.produce(t, self, "self", 0, 5)
+	f.upstream(t, "tc60-self", self, port,
+		senderAuth(subject(t, filepath.Join(d["self-id"], "upstream-self.crt")), recipientDN, d["self-id"], d["up-recip"]))
+	down.waitLog(t, "rejected key exchange", 30*time.Second)
+
+	f.produce(t, issued, "issued", 0, 10)
+	f.upstream(t, "tc60-issued", issued, port,
+		senderAuth(subject(t, filepath.Join(d["up-id"], "upstream-ca.crt")), recipientDN, d["up-id"], d["up-recip"]))
+	got := f.waitReceived(t, values("issued", 0, 10), 60*time.Second)
+	for v := range got {
+		if strings.HasPrefix(v, "self-") {
+			t.Fatalf("self-signed sender event %q reached Kafka through a CA-mode downstream", v)
+		}
+	}
+}

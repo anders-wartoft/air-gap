@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
+# Batch UDP calibration for the Docker test runner. Runs the combined
+# `downstream --calibrate` helper and `upstream --calibrate` against the TC-52
+# stress topology, then exports the UDP profile as pacing.properties and
+# worker-recommendation.properties. The Kafka stages use only the batch's
+# current settings so the preflight stays short.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 source "$HERE/lib/docker-test.sh"
-source "$HERE/lib/udp-calibration.sh"
 
 [[ $# -ge 1 && $# -le 2 ]] || { echo "usage: $0 RESULTS_DIR [BIN_DIR]" >&2; exit 2; }
 workers="${CALIBRATION_WORKERS:-2,10,20}"
@@ -19,23 +23,46 @@ for candidate in "${candidates[@]}"; do
     }
     previous="$candidate"
 done
+initial="${candidates[0]}"
+for candidate in "${candidates[@]}"; do
+    [[ "$candidate" != 10 ]] || initial=10
+done
+poll="${TC52_KAFKA_POLL_SIZE:-${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-512}}"
+batch="${TC52_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}}"
+ack_mode="${AIRGAP_TEST_TCP_ACK_MODE:-64}"
+ack_window="${AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT:-256}"
+# The confirmed TCP profile may use other poll and batch sizes than plain
+# TCP; both stages measure both so neither gets the other's (possibly slow)
+# settings forced on it.
+ack_poll="${AIRGAP_TEST_ACK_KAFKA_POLL_SIZE:-$poll}"
+ack_batch="${AIRGAP_TEST_ACK_BATCH_SIZE:-$batch}"
+for value in "$poll" "$batch" "$ack_mode" "$ack_window" "$ack_poll" "$ack_batch"; do
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "UDP calibration: invalid Kafka setting $value" >&2; exit 2; }
+done
+polls="$poll"; [[ "$ack_poll" == "$poll" ]] || polls="$poll, $ack_poll"
+batches="$batch"; [[ "$ack_batch" == "$batch" ]] || batches="$batch, $ack_batch"
 
 mkdir -p "$1"
 results="$(cd "$1" && pwd)"
 project="airgap-calibration-$(LC_ALL=C od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 work="$(mktemp -d "${TMPDIR:-/tmp}/airgap-calibration.XXXXXX")"
 export TC52_WORK="$work" TC52_RESULTS="$results" TC52_DURATION=20 TC52_WARMUP=3 TC52_WINDOW=10000
-export AIRGAP_TEST_UDP_PACING=""
-export AIRGAP_TEST_NUM_WORKERS=""
+export AIRGAP_TEST_UDP_PACING="" AIRGAP_TEST_NUM_WORKERS=""
 compose() { docker compose -p "$project" -f "$HERE/docker-compose.tc52.yml" "$@"; }
 started=0
+helper=""
 cleanup() {
     local rc=$?
+    if [[ -n "$helper" ]]; then
+        docker logs "$helper" >"$results/downstream-helper.log" 2>&1 || rc=1
+        docker rm -f "$helper" >/dev/null 2>&1 || rc=1
+    fi
     if (( started )); then
-        compose logs --no-color downstream target-kafka >"$results/services.log" 2>&1 || rc=1
+        compose logs --no-color source-kafka target-kafka >"$results/services.log" 2>&1 || rc=1
         compose down -v --remove-orphans >&2 || rc=1
     fi
-    rm -f "$work/bin/upstream" "$work/bin/downstream" "$work/downstream.properties"
+    rm -f "$work/bin/upstream" "$work/bin/downstream" "$work/downstream.properties" \
+        "$work/upstream.properties" "$work/options.json"
     rmdir "$work/bin" "$work" || rc=1
     exit "$rc"
 }
@@ -44,7 +71,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 chmod 0755 "$work"
 mkdir -m 0755 "$work/bin"
-rm -f "$results/pacing.properties" "$results/worker-recommendation.properties" "$results/worker-comparison.csv"
+rm -f "$results/pacing.properties" "$results/worker-recommendation.properties" "$results/worker-comparison.csv" \
+    "$results/calibration.json" "$results/calibration.partial.json"
 cd "$ROOT"
 if [[ -n "${2:-}" ]]; then
     cp "$2/upstream" "$2/downstream" "$work/bin/"
@@ -56,87 +84,72 @@ else
     esac
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "$work/bin/" ./src/cmd/upstream ./src/cmd/downstream
 fi
+
+cat >"$work/upstream.properties" <<EOF
+id=TC52-US
+nic=eth0
+targetIP=downstream
+targetPort=1234
+transport=udp
+source=kafka
+bootstrapServers=source-kafka:9092
+topic=stress
+groupID=tc52-calibration
+sendingThreads=[{"now":0}]
+encryption=false
+payloadSize=1400
+compressWhenLengthExceeds=0
+logLevel=INFO
+EOF
+source "$HERE/lib/udp-calibration.sh"
+airgap_write_stress_downstream_config udp "$batch" "$initial" >"$work/downstream.properties"
+cat >"$work/options.json" <<EOF
+{
+  "topics": ["stress"],
+  "kafka": {"pollSizes": [$polls], "batchSizes": [$batches], "ackModes": [$ack_mode], "ackWindows": [$ack_window],
+            "repetitions": 1, "warmupSeconds": 1, "durationSeconds": 3, "drainSeconds": 20},
+  "udp": {"burstDatagrams": ${TC54_BURST_DATAGRAMS:-32}, "workerCounts": [$workers], "initialWorkers": $initial},
+  "control": {"connectTimeoutSeconds": 60, "firstClientTimeoutSeconds": 120}
+}
+EOF
+chmod 0644 "$work"/*.properties "$work/options.json"
+cp "$work/upstream.properties" "$work/downstream.properties" "$work/options.json" "$results/"
+
 started=1
-compose up -d --wait target-kafka
-for topic in transfer airgap-internal airgap-calibration-tests; do
-    compose exec -T target-kafka kafka-topics --bootstrap-server localhost:9092 --create \
-        --topic "$topic" --partitions 10 --config retention.bytes=104857600 --config segment.bytes=16777216
+compose up -d --wait source-kafka target-kafka
+for broker in source-kafka:stress target-kafka:transfer target-kafka:airgap-internal; do
+    compose exec -T "${broker%%:*}" kafka-topics --bootstrap-server localhost:9092 --create \
+        --topic "${broker#*:}" --partitions 10 --config retention.bytes=104857600 --config segment.bytes=16777216
 done
-printf 'workers,measured_datagrams_per_second,sent_records,verified_records\n' >"$results/worker-comparison.csv"
-best_rate=0
-best_worker=""
-for candidate in normal "${candidates[@]}"; do
-    if [[ "$candidate" == 10 ]]; then
-        confirmation=""
-        while IFS= read -r line; do
-            if [[ "$line" == "calibration: cap="* ]]; then
-                confirmation="$line"
-            fi
-        done <"$results/calibration-normal.log"
-        pattern='^calibration: cap=([1-9][0-9]*) datagrams/s measured=(0|[1-9][0-9]*) datagrams/s sent=(0|[1-9][0-9]*) verified=(0|[1-9][0-9]*)$'
-        [[ "$confirmation" =~ $pattern ]] && (( BASH_REMATCH[1] == rate && BASH_REMATCH[3] > 0 && BASH_REMATCH[3] == BASH_REMATCH[4] )) || {
-            echo "UDP calibration: missing valid 10-worker confirmation trial" >&2; exit 1;
-        }
-        printf 'measuredDatagramsPerSecond=%s\nsentRecords=%s\nverifiedRecords=%s\n' \
-            "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" >"$results/calibration-10.out"
-        cp "$results/calibration-normal.log" "$results/calibration-10.log"
-        cp "$results/downstream-normal.log" "$results/downstream-10.log"
-        cp "$results/downstream-normal.properties" "$results/downstream-10.properties"
-        echo "UDP calibration: reused the initial 10-worker confirmation trial"
-    else
-        trial_workers="$candidate"
-        [[ "$trial_workers" != normal ]] || trial_workers=10
-        airgap_write_stress_downstream_config udp "${TC52_BATCH_SIZE:-${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}}" "$trial_workers" >"$work/downstream.properties"
-        cp "$work/downstream.properties" "$results/downstream-$candidate.properties"
-        compose up -d --no-deps --force-recreate downstream
-        deadline=$((SECONDS + 90))
-        while true; do
-            compose logs --no-color downstream >"$results/downstream-$candidate.log"
-            count="$(grep -c 'UDP socket [0-9][0-9]*: SO_RCVBUF requested=' "$results/downstream-$candidate.log" || true)"
-            [[ "$count" == 1 ]] && break
-            (( SECONDS < deadline )) || { echo "UDP calibration: downstream did not become ready for workers=$candidate" >&2; exit 1; }
-            sleep 1
-        done
-        args=(--calibrate --address=downstream:1234 --nic=eth0 --brokers=target-kafka:9092
-            --topic=airgap-calibration-tests)
-        if [[ "$candidate" == normal ]]; then
-            args+=(--burst="${TC54_BURST_DATAGRAMS:-32}")
-        else
-            args+=(--measure-pacing="$AIRGAP_TEST_UDP_PACING")
-        fi
-        if ! compose run --rm --no-deps -T --entrypoint /airgap/bin/upstream upstream \
-            "${args[@]}" >"$results/calibration-$candidate.out" 2>"$results/calibration-$candidate.log"; then
-            cat "$results/calibration-$candidate.log" >&2
-            echo "UDP calibration failed for workers=$candidate; no recommendation" >&2
-            exit 1
-        fi
-    fi
-    if [[ "$candidate" == normal ]]; then
-        airgap_load_udp_calibration "$results/calibration-normal.out"
-        IFS=, read -r rate _ <<<"$AIRGAP_TEST_UDP_PACING"
-        continue
-    fi
-    measurement="$(cat "$results/calibration-$candidate.out")"
-    pattern='^measuredDatagramsPerSecond=(0|[1-9][0-9]*)'$'\n''sentRecords=(0|[1-9][0-9]*)'$'\n''verifiedRecords=(0|[1-9][0-9]*)$'
-    [[ "$measurement" =~ $pattern ]] || {
-        echo "UDP calibration: invalid throughput measurement for workers=$candidate" >&2; exit 1;
+helper="$(compose run -d --no-deps --use-aliases --entrypoint /airgap/bin/downstream downstream \
+    --calibrate /airgap/work/downstream.properties --options=/airgap/work/options.json)"
+deadline=$((SECONDS + 60))
+until docker logs "$helper" 2>&1 | grep -q 'calibration helper listening'; do
+    (( SECONDS < deadline )) && [[ "$(docker inspect -f '{{.State.Running}}' "$helper")" == true ]] || {
+        docker logs "$helper" >&2 || true
+        echo "UDP calibration: downstream calibration helper did not start" >&2; exit 1;
     }
-    measured="${BASH_REMATCH[1]}" sent="${BASH_REMATCH[2]}" verified="${BASH_REMATCH[3]}"
-    (( verified <= sent )) || { echo "UDP calibration: invalid verified count for workers=$candidate" >&2; exit 1; }
-    (( measured <= rate )) || measured="$rate"
-    printf '%s,%s,%s,%s\n' "$candidate" "$measured" "$sent" "$verified" >>"$results/worker-comparison.csv"
-    if (( sent == 0 || sent != verified )); then
-        echo "UDP calibration: workers=$candidate did not deliver all records ($verified/$sent)" >&2
-    elif (( measured > best_rate )); then
-        best_rate="$measured"
-        best_worker="$candidate"
-    fi
+    sleep 1
 done
-[[ -n "$best_worker" ]] || { echo "UDP calibration: no worker count delivered all records; no recommendation" >&2; exit 1; }
-cp "$results/calibration-normal.out" "$results/calibration.out"
-cp "$results/calibration-normal.log" "$results/calibration.log"
-cp "$results/downstream-$best_worker.log" "$results/downstream-ready.log"
-cp "$results/downstream-$best_worker.properties" "$results/downstream.properties"
-cp "$results/calibration.out" "$results/pacing.properties"
-printf 'numWorkers=%s\n' "$best_worker" >"$results/worker-recommendation.properties"
-echo "UDP calibration: best tested workers=$best_worker at $best_rate loss-free datagrams/s (ties favor fewer workers)"
+if ! compose run --rm --no-deps -T --entrypoint /airgap/bin/upstream upstream \
+    --calibrate /airgap/work/upstream.properties --options=/airgap/work/options.json \
+    --output=/airgap/results/calibration.json >"$results/calibration.out" 2>"$results/calibration.log"; then
+    cat "$results/calibration.log" >&2
+    echo "UDP calibration failed; no recommendation" >&2
+    exit 1
+fi
+
+values="$(python3 "$HERE/lib/calibration-file.py" load "$results/calibration.json" 1)"
+read -r _ udp_batch _ _ _ _ datagrams bytes burst selected <<<"$values"
+printf 'udpPacingDatagramsPerSecond=%s\nudpPacingBytesPerSecond=%s\nudpPacingBurstDatagrams=%s\n' \
+    "$datagrams" "$bytes" "$burst" >"$results/pacing.properties"
+printf 'numWorkers=%s\n' "$selected" >"$results/worker-recommendation.properties"
+printf 'workers,datagrams_per_second,achieved_datagrams_per_second,loss_free\n' >"$results/worker-comparison.csv"
+pattern='UDP ([0-9]+) workers at ([0-9]+) datagrams/second: achieved ([0-9]+), loss-free (true|false)'
+while IFS= read -r line; do
+    [[ "$line" =~ $pattern ]] &&
+        printf '%s,%s,%s,%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" \
+            >>"$results/worker-comparison.csv"
+done <"$results/calibration.log"
+airgap_write_stress_downstream_config udp "$udp_batch" "$selected" >"$results/downstream.properties"
+echo "UDP calibration: $datagrams datagrams/s, $bytes bytes/s, burst $burst; selected workers=$selected"
