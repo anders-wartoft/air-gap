@@ -1,9 +1,6 @@
 package upstream
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/logging"
 )
 
@@ -346,56 +342,19 @@ func TestTemplateValuesCoversEveryConfigurationField(t *testing.T) {
 
 // TestTemplateValuesHoldNoSecrets guards the one exception to exposing
 // everything: a rendered template is written to the log and delivered to
-// downstream, and the symmetric key is what protects that delivery.
+// downstream.
 func TestTemplateValuesHoldNoSecrets(t *testing.T) {
 	c := DefaultConfiguration()
-	c.key = []byte("symmetric-key-material")
-	c.newkey = []byte("next-symmetric-key")
 	c.keyPasswordFile = "/secret/password-file"
 
 	values := templateValues(c)
-	for name, value := range values {
-		if strings.Contains(value, "symmetric-key") {
-			t.Errorf("template value %q leaks key material: %q", name, value)
-		}
-	}
-	if values["key"] != valueRedacted || values["newkey"] != valueRedacted {
-		t.Errorf("key material in use must render as %q, got %q and %q",
-			valueRedacted, values["key"], values["newkey"])
-	}
 	if values["keyPasswordFile"] != valueRedacted {
 		t.Errorf("keyPasswordFile must render as %q, got %q", valueRedacted, values["keyPasswordFile"])
 	}
 
 	empty := templateValues(DefaultConfiguration())
-	if empty["key"] != valueNone || empty["newkey"] != valueNone {
-		t.Errorf("absent key material must render as %q, got %q and %q",
-			valueNone, empty["key"], empty["newkey"])
-	}
 	if empty["keyPasswordFile"] != valueNone {
 		t.Errorf("absent keyPasswordFile must render as %q, got %q", valueNone, empty["keyPasswordFile"])
-	}
-}
-
-func TestTemplateValuesRenderPublicKeyAsFingerprint(t *testing.T) {
-	c := DefaultConfiguration()
-	if got := templateValues(c)["publicKey"]; got != valueNone {
-		t.Errorf("publicKey without a key = %q, want %q", got, valueNone)
-	}
-
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("rsa.GenerateKey() error = %v", err)
-	}
-	c.publicKey = &key.PublicKey
-
-	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatalf("x509.MarshalPKIXPublicKey() error = %v", err)
-	}
-	want := pinnedtls.Fingerprint(spki)
-	if got := templateValues(c)["publicKey"]; got != want {
-		t.Errorf("publicKey = %q, want %q", got, want)
 	}
 }
 

@@ -1,6 +1,9 @@
 # air-gap Kafka to Kafka Topic Transfer over UDP/TCP with Guaranteed Delivery
 
-This project aims to solve the problem of transferring events from a Kafka topic in near real time over an unsecure UDP or TCP connection with guaranteed once-only delivery of the events. This can be useful, e.g., for transmitting log events over a hardware diode. The information leaving the sending side may be encrypted with symmetric keys and the key exchange is automatic with use of public key encryption.
+This project transfers events from Kafka topics over UDP or TCP, including
+hardware-diode deployments. For UDP deployments requiring encryption and
+sender authentication, use authenticated UDP (`udpAuthEnabled`); see
+[UDP sender authentication](docs/UDP-Sender-Authentication.md).
 
 ## Overview
 
@@ -40,7 +43,9 @@ go run src/cmd/upstream/main.go config/upstream.properties
 3\. **Next steps:**
 
 - Connect to real Kafka by editing the config files.
-- Enable encryption by setting `publicKeyFile` and related fields.
+- For encrypted, sender-authenticated UDP, configure `udpAuthEnabled` and the
+  certificate and trust directories described in
+  [UDP sender authentication](docs/UDP-Sender-Authentication.md).
 - See the rest of this README and [Deduplication.md](docs/Deduplication.md) for advanced usage, gap detection, and production deployment.
 - A short [Installation and Configuration.md](docs/Installation%20and%20Configuration.md) guide is available.
 - More help for setting up encryption to Kafka can be found here: [Kafka-encryption.md](docs/Kafka-encryption.md)
@@ -125,25 +130,42 @@ In a new terminal, start the client (sender) with:
 go run src/cmd/upstream/main.go config/upstream.properties
 ```
 
-A few messages should now be sent from upstream and received by downstream. From here, add encryption and connections to Kafka to enable all features.
+A few messages should now be sent from upstream and received by downstream. From here, configure Kafka connections and, when needed, authenticated UDP.
 
 ## Principle of Transmission
 
 ### Upstream
 
-Upstream has two main purposes, to read events from the upstream Kafka, and to send the events to the UDP receiver. Since the UDP transmission may be insecure, we may encrypt the events using symmetric AES256 in GCM mode. The key is generated on startup, and at configurable intervals. The key is also sent over the UDP transmission to the receiver, encrypted with the receiver's public key, that we store in a file upstream. To change the public key, it should suffice to add a new key and change the configuration file to point to the new key. When the next key generation is set, the new key will be used instead of the old.
-
-The encryption is only enabled if the `encrypted` property is set to true and the `publicKeyFile` is set to the downstream public certificate pem file.
+Upstream has two main purposes, to read events from the upstream Kafka, and to send the events to the UDP receiver. UDP encryption and sender authentication are provided by authenticated UDP,
+enabled with `udpAuthEnabled`; see
+[UDP sender authentication](docs/UDP-Sender-Authentication.md). The legacy
+unauthenticated UDP encryption settings have been removed. See
+[Encryption.md](docs/Encryption.md) for compatibility behavior and migration.
 
 ### Downstream
 
-Downstrem should receive UDP data (encrypted and unencrypted) and write events to the downstream Kafka on a configured topic. When upstream starts, cleartext events will be generated, as well as an encrypted key (if encryption is enabled). The cleartext messages should be forwarded to the downstream Kafka, key exchange messages should be handled internally and encrypted messages should be decrypted and then forwarded to the downstream Kafka.
-
-On downstream startup, a file glob is read from the configuration file. When a key exchange message is received, the file glob is used to load all private key files that matches the glob. The encrypted message is decrypted with all the private keys until one succeeds. To know if an encryption was successful or not, the symmetric key that upstream sends is prepended with a known string before encryption, a so called guard. When the decrypted message starts with the guard, the rest is used as the new symmetric key. Downstream writes the events to the downstream Kafka with the upstream Kafka topic name, partition id and position as the downstream key. The name of the downstream Kafka topic downstream writes to is configurable. That topic is then consumed by gap-detection.
+Downstream receives UDP or TCP data and writes events to a configured Kafka
+topic. With authenticated UDP enabled, it verifies the sender and decrypts
+authenticated UDP data before delivery. Without authenticated UDP, the UDP
+transport does not provide confidentiality. Downstream writes events with the
+upstream Kafka topic name, partition ID and position as the downstream key;
+the topic can be configured and is then consumed by gap detection.
 
 #### Performance
 
-UDP receive is normally faster than Kafka writes. Downstream receives and decrypts events, then copies them into a bounded dispatcher queue. Full batches dispatch immediately; partial batches flush on a 10 ms timer. The franz-go asynchronous producer forms Kafka requests and reports their results independently. When the pending batch is full, receiver workers wait for space: TCP backpressures its sender, while UDP can lose packets when its receive buffers fill. Socket acceptance and enqueue statistics are not Kafka delivery acknowledgments. If the performance is not enough, first try to add nodes to the Kafka cluster and add the nodes to the bootstrapServers configuration in the downstream process. You can also try to add several events together before writing them to the upstream Kafka, since there is some overhead for each Kafka event, especially for writing. As a last resort, the upstream sender can be set to throttle (eps property), e.g., by adding a small time.Sleep after each sent event. You should be able to securely transmit tens of thousand events every second using one transmission chain, but for large installations you might have to add more sender/receiver chains, as well as upgrade the Kafka instances.
+UDP receive is normally faster than Kafka writes. Downstream validates and
+decrypts authenticated UDP when `udpAuthEnabled` is enabled, then copies
+events into a bounded dispatcher queue. Full batches dispatch immediately;
+partial batches flush on a 10 ms timer. The franz-go asynchronous producer
+forms Kafka requests and reports their results independently. When the pending
+batch is full, receiver workers wait for space: TCP backpressures its sender,
+while UDP can lose packets when its receive buffers fill. Socket acceptance
+and enqueue statistics are not Kafka delivery acknowledgments. If performance
+is insufficient, first try adding nodes to the Kafka cluster and configure
+them in downstream's `bootstrapServers`. You can also batch events before
+writing them to upstream Kafka, since each event has overhead. As a last
+resort, throttle the upstream sender with `eps`. For large installations, add
+more sender/receiver chains or upgrade the Kafka instances.
 
 #### Upstream memory bounds for large Kafka records
 
@@ -387,13 +409,11 @@ the same placeholder, whichever notation the configuration file uses. An
 unknown placeholder is left exactly as written, so a typo is visible in the
 output instead of silently rendering an empty field.
 
-Four settings hold something other than a configured value, so they resolve to
-a description of their state rather than to their contents:
+Three settings hold something other than a configured value, so they resolve
+to a description of their state rather than to their contents:
 
 | Placeholder | Resolves to |
 | --- | --- |
-| `{key}`, `{newkey}` | `(redacted)` when a symmetric key is in use, `(none)` when it is not. A message is written to the log and, for a lost event, delivered downstream, and the symmetric key is exactly what protects that delivery, so the material itself is never rendered. |
-| `{publicKey}` | The SHA-256 fingerprint of the key read from `publicKeyFile`, for example `SHA256:k7p...=`, or `(none)`. A public key is not secret, but its PEM body is far too long for a log line. |
 | `{filter}`, `{inputFilter}` | `(set)` or `(none)`. These are compiled from `deliverFilter` and `inputFilterRules`, which are available verbatim under their own names. |
 | `{translations}` | The topic translations in force as `from=to` pairs, or `(none)`. |
 
@@ -725,41 +745,17 @@ See [Resend.md](docs/Resend.md) for details regarding the create and resend appl
 
 ## Keys
 
-Generate keystore with certificate or obtain otherwise.
+For UDP encryption and sender authentication, follow the current
+[authenticated UDP certificate and trust setup](docs/UDP-Sender-Authentication.md).
+For Kafka TLS credentials, see [Kafka encryption](docs/Kafka-encryption.md).
 
-```bash
-keytool -genkey -alias keyalias -keyalg RSA -validity 365 -keystore keystore.jks -storetype JKS
-```
-
-Export the java keystore to a PKCS12 keystore:
-
-```bash
-keytool -importkeystore  -srckeystore keystore.jks  -destkeystore keystore.p12  -deststoretype PKCS12 -srcalias keyalias
-```
-
-Export certificate using openssl:
-
-```bash
-openssl pkcs12 -in keystore.p12  -nokeys -out cert.pem
-```
-
-Export unencrypted private key:
-
-```bash
-openssl pkcs12 -in keystore.p12  -nodes -nocerts -out key.pem
-```
-
-Now, add the cert.pem to upstream (public key) and the
-key.pem to downstream. Downstream can have several private keys,
-if all of the filenames are covered by the same file glob
-
-### Upstream certificate (for TCP mTLS and future UDP signing)
+### TCP mTLS certificates
 
 Certificates follow the X.509 standard and use `.crt` / `.key` file extensions.
 Private keys are AES-256 encrypted; the passphrase is stored in a separate password file
 (one line, no trailing whitespace). The same certificate and key are used for TCP mTLS
-(authenticating upstream to downstream) and will also be used for UDP payload signing
-in a future update.
+(authenticating upstream to downstream). Authenticated UDP uses its separately
+configured identity and trust directories.
 
 ```bash
 # Generate a CA key and self-signed CA certificate (do this once per environment)
@@ -850,7 +846,11 @@ tcpTLSClientCNRegex=^upstream-[0-9]+$
 
 ## Encryption
 
-The provided solution encrypts data in transit over the UDP connection. If needed, add TLS and authentication to all the Kafka connections. If the event generation is also secured with Kafka TLS, then no part of the event chain needs to be in clear text.
+Authenticated UDP encrypts data in transit with AES-256-GCM and authenticates
+senders. Configure `udpAuthEnabled` and provision certificates and trust as
+described in [UDP sender authentication](docs/UDP-Sender-Authentication.md).
+For Kafka connections, configure Kafka TLS independently. See
+[Encryption.md](docs/Encryption.md) for compatibility and migration details.
 
 For information about franz-go, see <https://github.com/twmb/franz-go>.
 
@@ -943,7 +943,8 @@ on one hardware setup and is a starting point, not a capacity guarantee.
 
 ### Upstream Settings
 
-The upstream OS must be configured for static route and arp for the ip address used to send UDP. Upstream will need both a public key and a configuration file with the following properties:
+The upstream OS must be configured with the required static route and ARP
+entry for its UDP destination. A basic configuration is:
 
 ```bash
 id=Upstream_1
@@ -954,15 +955,9 @@ source=kafka
 bootstrapServers=192.168.153.138:9092
 topic=transfer
 groupID=test
-# The from parameter will issue a new kafka client id
-# and search from the beginning of the topic until the
-# insert time for the event is at least this time, then
-# start to emit the events. Handy for resending of events
-# format for from=2024-01-28T10:24:55+01:00
+# The from parameter can select a Kafka event timestamp for resending.
+# Format: from=2024-01-28T10:24:55+01:00
 from=
-publicKeyFile=certs/server2.pem
-# Every n seconds, generate a new symmetric key
-generateNewSymmetricKeyEvery=500
 # Read the MTU from the nic (and subtract space for IPv6 and UDP headers), or set manually
 payloadSize=auto
 ```
@@ -1026,10 +1021,7 @@ export AIRGAP_UPSTREAM_TARGET_IP=255.255.255.255
 | udpPacingBytesPerSecond | AIRGAP_UPSTREAM_UDP_PACING_BYTES_PER_SECOND | 0 | Maximum encoded UDP payload bytes per second, including Airgap framing but not UDP/IP headers. |
 | udpPacingBurstDatagrams | AIRGAP_UPSTREAM_UDP_PACING_BURST_DATAGRAMS | 32 | Maximum burst size in datagrams, from `1` to `256`. Keep this at least `udpPacingDatagramsPerSecond / 1000`: each pacer timer wake-up releases at most one burst, so smaller values limit effective throughput below the configured rate (at a 24,000/s cap, burst 8 sustained ~11,000 datagrams/s while burst 32 reached ~22,000). |
 | from | AIRGAP_UPSTREAM_FROM | | Don't read anything from Kafka that was delivered to Kafka before this timestamp |
-| enryption | AIRGAP_UPSTREAM_ENCRYPTION | false | true - encrypt all payload when sending to downstream air-gap. Status messages are still in clear text to help configuration and set-up |
-| publicKeyFile | AIRGAP_UPSTREAM_PUBLIC_KEY_FILE | | If encryption is on, this is the public key of the receiver |
 | source | AIRGAP_UPSTREAM_SOURCE | random | source of the messages, kafka or random. Use random for testing only |
-| generateNewSymmetricKeyEvery | AIRGAP_UPSTREAM_GENERATE_NEW_SYMMETRIC_KEY_EVERY | | How often should we change the encryption key (symmetric key)? |
 | logFileName | AIRGAP_UPSTREAM_LOG_FILE_NAME | | If configured, all logs will be written to this file instead of the console. This will take effekt after the configuration is read and no errors occurs |
 | logFormat | AIRGAP_UPSTREAM_LOG_FORMAT | text | `text` for the usual one line per record, or `otel` for OpenTelemetry Logs as OTLP/JSON. See [Logging.md](docs/Logging.md) |
 | (environment only) | AIRGAP_LOG_REPEAT_INTERVAL | 10000 | Milliseconds between summaries of repeated application log records; `0` disables suppression. Shared by all Go services. See [Logging.md](docs/Logging.md#repeated-messages) |
@@ -1119,14 +1111,11 @@ nic=en0
 targetIP=127.0.0.1
 targetPort=1234
 bootstrapServers=192.168.153.138:9092
-privateKeyFiles=certs/private*.pem
 target=kafka
 verbose=true
 mtu=auto
 clientId=downstream
 ```
-
-The property privateKeyFiles should point to one or more private key files that will be tried in decrypting key exchange events from upstream.
 
 ### All settings for downstream
 
@@ -1142,7 +1131,6 @@ The property privateKeyFiles should point to one or more private key files that 
 | mtu | AIRGAP_DOWNSTREAM_MTU | 0 | 0 - ask the NIC for the MTU, else enter a positive integer |
 | target | AIRGAP_DOWNSTREAM_TARGET | kafka | kafka, cmd and null are valid values. cmd will print the output to the console, null will just forget the received message but collect statistics of received events to calculate EPS when terminated. |
 | transport | AIRGAP_DOWNSTREAM_TRANSPORT | udp | Transport protocol to use: udp or tcp. Use tcp when no diode is needed |
-| privateKeyFiles | AIRGAP_DOWNSTREAM_PRIVATE_KEY_GLOB | | Glob covering all private key files to load |
 | logFileName | AIRGAP_DOWNSTREAM_LOG_FILE_NAME | | If configured, all logs will be written to this file instead of the console. This will take effekt after the configuration is read and no errors occurs |
 | logFormat | AIRGAP_DOWNSTREAM_LOG_FORMAT | text | `text` for the usual one line per record, or `otel` for OpenTelemetry Logs as OTLP/JSON. See [Logging.md](docs/Logging.md) |
 | (environment only) | AIRGAP_LOG_REPEAT_INTERVAL | 10000 | Milliseconds between summaries of repeated application log records; `0` disables suppression. Shared by all Go services. See [Logging.md](docs/Logging.md#repeated-messages) |
@@ -1168,7 +1156,6 @@ The property privateKeyFiles should point to one or more private key files that 
 | maxCacheEntries | AIRGAP_DOWNSTREAM_MAX_CACHE_ENTRIES | 100000 | Maximum number of in-flight fragment-reassembly entries held simultaneously in the fragment cache. Each unique message ID that arrives with `nrMessages > 1` occupies one entry until all fragments have been received or the 30 s TTL expires. Without a cap, flooding the listening port with packets bearing unique IDs exhausts memory. Raise this value if you see "Fragment cache full" warnings at your expected peak throughput. |
 | maxNrMessages | AIRGAP_DOWNSTREAM_MAX_NR_MESSAGES | 4096 | Maximum value of the `nrMessages` field accepted in a single packet. A packet claiming more fragments than this is rejected before any memory is allocated for it. At MTU 1500 a 1 MiB payload fragments into at most ~730 parts; the default of 4096 gives ample headroom while blocking implausibly large values that would create cache entries that can never complete. |
 | maxTCPConnections | AIRGAP_DOWNSTREAM_MAX_TCP_CONNECTIONS | 256 | Maximum number of simultaneously active TCP connections (TCP transport only). Each accepted connection owns a goroutine; an attacker who opens many connections and sends nothing can exhaust memory and goroutine stacks. Connections beyond this limit are closed immediately with a warning. Raise if you have many legitimate concurrent senders. |
-| keyExchangeMinIntervalSecs | AIRGAP_DOWNSTREAM_KEY_EXCHANGE_MIN_INTERVAL_SECS | 1 | Minimum number of seconds that must elapse between two accepted `KEY_EXCHANGE` messages. Each key-exchange packet triggers RSA-OAEP decryption for every loaded private key; without a floor a packet flood pins a CPU core. Legitimate key rotation happens every hundreds of seconds so a value of 1 has no effect in normal operation. Set to `0` to disable rate-limiting entirely. |
 | tcpTLSCertFile | AIRGAP_DOWNSTREAM_TCP_TLS_CERT_FILE | | (TCP only) Server certificate file (X.509, `.crt`). When set, TLS is enabled on the TCP listener. See the **Keys** section for how to generate this |
 | tcpTLSKeyFile | AIRGAP_DOWNSTREAM_TCP_TLS_KEY_FILE | | (TCP+TLS) Server private key PEM file |
 | tcpTLSKeyPasswordFile | AIRGAP_DOWNSTREAM_TCP_TLS_KEY_PASSWORD_FILE | | (TCP+TLS) Path to a file containing the password to decrypt an encrypted `tcpTLSKeyFile` |
@@ -1186,7 +1173,6 @@ The four settings above protect the downstream listening port against denial-of-
 - **`maxCacheEntries`** — increase only if you see `"Fragment cache full"` warnings during normal high-throughput operation. Estimate the required value as: `peak concurrent in-flight multi-part messages × average fragments per message`. On a heavily loaded deployment receiving 1 MiB payloads at MTU 1500, ~730 cache entries are active per message; 100 000 covers roughly 136 concurrent such messages.
 - **`maxNrMessages`** — keep this at least as large as upstream's `maxNrMessages`. Raise both settings together when larger fragmented events are required.
 - **`maxTCPConnections`** — relevant only when `transport=tcp`. Match to the number of legitimate concurrent upstream senders plus a small safety margin (e.g., `numUpstreamInstances + 10`).
-- **`keyExchangeMinIntervalSecs`** — keep at `1` or higher in all production deployments. The only reason to set it to `0` is during testing when you want to cycle keys very rapidly.
 
 ### Configuration Examples
 
@@ -1254,7 +1240,6 @@ nic=enp1s0                # Use a high-performance NIC if available
 targetIP=0.0.0.0          # Bind to all interfaces
 targetPort=1234           # Use your desired UDP port
 bootstrapServers=192.168.153.138:9092
-privateKeyFiles=certs/private*.pem
 target=kafka
 mtu=auto
 clientId=downstream
@@ -1380,7 +1365,8 @@ bash tests/env/calibrate-test-udp.sh /tmp/airgap-calibration
 ```
 
 It runs the combined calibration against the TC-52 stress topology, using the
-batch's current Kafka settings, and writes `calibration.json`,
+batch's current legacy and confirmed TCP Kafka settings as sorted, unique
+candidates, and writes `calibration.json`,
 `pacing.properties`, `worker-recommendation.properties`, and
 `worker-comparison.csv` (one row per worker trial). Set `CALIBRATION_WORKERS`
 to a comma-separated increasing list to test other worker counts. These are
@@ -2004,6 +1990,7 @@ StartLimitIntervalSec=60
 Type=simple
 User=root
 Group=root
+UMask=0027
 LimitNOFILE=1024
 StandardOutput=append:/var/log/airgap/upstream/stdout.log
 StandardError=append:/var/log/airgap/upstream/stderr.log
@@ -2022,7 +2009,7 @@ ExecStart=/opt/airgap/upstream/bin/fedora-upstream /opt/airgap/upstream/upstream
 PermissionsStartOnly=true
 ExecStartPre=/bin/mkdir -p /var/log/airgap/upstream
 ExecStartPre=/bin/chown root:root /var/log/airgap/upstream
-ExecStartPre=/bin/chmod 755 /var/log/airgap/upstream
+ExecStartPre=/bin/chmod 750 /var/log/airgap/upstream
 SyslogIdentifier=root
 
 [Install]
@@ -2043,6 +2030,7 @@ StartLimitIntervalSec=60
 Type=simple
 User=root
 Group=root
+UMask=0027
 LimitNOFILE=1024
 StandardOutput=append:/var/log/airgap/upstream/stdout.log
 StandardError=append:/var/log/airgap/upstream/stderr.log
@@ -2060,8 +2048,6 @@ Environment="AIRGAP_UPSTREAM_PAYLOAD_SIZE=auto"
 Environment="AIRGAP_UPSTREAM_LOG_FILE_NAME=/var/log/airgap/upstream/upstream.log"
 Environment="AIRGAP_UPSTREAM_VERBOSE=true"
 #Environment='AIRGAP_UPSTREAM_SENDING_THREADS={"now": 0}'
-#Environment="AIRGAP_UPSTREAM_GENERATE_NEW_SYMMETRIC_KEY_EVERY=3600"
-#Environment="AIRGAP_UPSTREAM_PUBLIC_KEY_FILE=/opt/kafka/certs/server2.pem"
 #Environment="AIRGAP_UPSTREAM_CERT_FILE="
 #Environment="AIRGAP_UPSTREAM_KEY_FILE="
 #Environment="AIRGAP_UPSTREAM_CA_FILE="
@@ -2082,7 +2068,7 @@ ExecStart=/opt/airgap/upstream/bin/fedora-upstream
 PermissionsStartOnly=true
 ExecStartPre=/bin/mkdir -p /var/log/airgap/upstream
 ExecStartPre=/bin/chown root:root /var/log/airgap/upstream
-ExecStartPre=/bin/chmod 755 /var/log/airgap/upstream
+ExecStartPre=/bin/chmod 750 /var/log/airgap/upstream
 SyslogIdentifier=root
 
 [Install]

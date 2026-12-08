@@ -267,7 +267,6 @@ func (e *calibrationEnv) trialSettings(topic string, settings map[string]string)
 	out["eps"] = "-1"
 	out["logLevel"] = "INFO"
 	if out["transport"] == "udp" {
-		out["encryption"] = "false"
 		out["compressWhenLengthExceeds"] = "0"
 	}
 	return out, nil

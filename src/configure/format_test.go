@@ -159,6 +159,36 @@ func TestFormatsPreserveInactiveSettings(t *testing.T) {
 	}
 }
 
+func TestFormatsExplainHowToExtractCertificateDNs(t *testing.T) {
+	for _, name := range []string{"upstream", "resend", "downstream"} {
+		c := Find(name)
+		for format, render := range map[string]func(*Component, map[string]string, Options) ([]byte, error){
+			"properties": FormatProperties,
+			"env":        FormatEnv,
+		} {
+			t.Run(name+"/"+format, func(t *testing.T) {
+				data, err := render(c, c.Defaults(), Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, block := range strings.Split(string(data), "\n\n") {
+					if !strings.Contains(block, "RFC 4514") {
+						continue
+					}
+					found = true
+					if !strings.Contains(block, "airgap-cert-subject /path/to/") {
+						t.Errorf("DN setting lacks certificate extraction guidance:\n%s", block)
+					}
+				}
+				if !found {
+					t.Fatal("generated file has no RFC 4514 guidance")
+				}
+			})
+		}
+	}
+}
+
 func TestFormatReportsUnrepresentableValue(t *testing.T) {
 	c := Find("upstream")
 	values := c.Defaults()

@@ -4,12 +4,16 @@
 package udpauthdocker
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -472,5 +476,291 @@ udpAuthSenderTrustDir=%s
 		if strings.HasPrefix(v, "self-") {
 			t.Fatalf("self-signed sender event %q reached Kafka through a CA-mode downstream", v)
 		}
+	}
+}
+
+type udpBenchmarkSettings struct {
+	datagrams, bytes, burst int
+	poll, batch, workers    int
+}
+
+func calibratedUDPBenchmarkSettings() (udpBenchmarkSettings, error) {
+	var settings udpBenchmarkSettings
+	pacing := strings.Split(os.Getenv("TC60_UDP_PACING"), ",")
+	if len(pacing) != 3 {
+		return settings, fmt.Errorf("TC60_UDP_PACING must contain calibrated datagrams/s,bytes/s,burst")
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+		dest  *int
+		max   int
+	}{
+		{"datagrams/s", pacing[0], &settings.datagrams, 0},
+		{"bytes/s", pacing[1], &settings.bytes, 0},
+		{"burst", pacing[2], &settings.burst, 256},
+		{"TC60_KAFKA_POLL_SIZE", os.Getenv("TC60_KAFKA_POLL_SIZE"), &settings.poll, 65536},
+		{"TC60_BATCH_SIZE", os.Getenv("TC60_BATCH_SIZE"), &settings.batch, 512},
+		{"TC60_NUM_WORKERS", os.Getenv("TC60_NUM_WORKERS"), &settings.workers, 128},
+	} {
+		value, err := strconv.Atoi(field.value)
+		if err != nil || value < 1 || (field.max > 0 && value > field.max) {
+			return settings, fmt.Errorf("invalid calibrated %s: %q", field.name, field.value)
+		}
+		*field.dest = value
+	}
+	return settings, nil
+}
+
+func TestCalibratedUDPBenchmarkSettings(t *testing.T) {
+	for _, tt := range []struct {
+		name, setting, value, wantError string
+	}{
+		{name: "uses calibration"},
+		{"missing pacing", "TC60_UDP_PACING", "", "TC60_UDP_PACING"},
+		{"incomplete pacing", "TC60_UDP_PACING", "24000,33600000", "TC60_UDP_PACING"},
+		{"invalid rate", "TC60_UDP_PACING", "bad,33600000,32", "datagrams/s"},
+		{"excessive burst", "TC60_UDP_PACING", "24000,33600000,257", "burst"},
+		{"missing workers", "TC60_NUM_WORKERS", "", "TC60_NUM_WORKERS"},
+		{"invalid batch", "TC60_BATCH_SIZE", "513", "TC60_BATCH_SIZE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TC60_UDP_PACING", "24000,33600000,32")
+			t.Setenv("TC60_KAFKA_POLL_SIZE", "128")
+			t.Setenv("TC60_BATCH_SIZE", "512")
+			t.Setenv("TC60_NUM_WORKERS", "2")
+			if tt.setting != "" {
+				t.Setenv(tt.setting, tt.value)
+			}
+			got, err := calibratedUDPBenchmarkSettings()
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("settings error = %v, want %s", err, tt.wantError)
+				}
+				return
+			}
+			want := udpBenchmarkSettings{datagrams: 24000, bytes: 33600000, burst: 32, poll: 128, batch: 512, workers: 2}
+			if err != nil || got != want {
+				t.Fatalf("settings = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestAuthenticatedEncryptedUDPThroughput(t *testing.T) {
+	for _, profile := range []string{"fixed", "calibrated"} {
+		t.Run(profile, func(t *testing.T) {
+			runAuthenticatedEncryptedUDPThroughput(t, profile)
+		})
+	}
+}
+
+func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
+	t.Helper()
+	f := setup(t)
+	settings := udpBenchmarkSettings{datagrams: 12000, bytes: 14000000, burst: 32, poll: 4, batch: 32, workers: 10}
+	if profile == "calibrated" {
+		var err error
+		settings, err = calibratedUDPBenchmarkSettings()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("%s authenticated UDP settings: datagrams/s=%d bytes/s=%d burst=%d poll=%d batch=%d workers=%d",
+		profile, settings.datagrams, settings.bytes, settings.burst, settings.poll, settings.batch, settings.workers)
+	d := mkdirs(t, t.TempDir(), "up-id", "up-recip", "down-id", "down-trust")
+	selfSigned(t, d["down-id"], "downstream", "/O=TC60/CN=downstream-perf")
+	selfSigned(t, d["up-id"], "upstream", "/O=TC60/OU=Diode/CN=upstream-perf")
+	copyFile(t, filepath.Join(d["down-id"], "downstream.crt"), filepath.Join(d["up-recip"], "downstream.crt"))
+	copyFile(t, filepath.Join(d["up-id"], "upstream.crt"), filepath.Join(d["down-trust"], "upstream.crt"))
+	senderDN := subject(t, filepath.Join(d["up-id"], "upstream.crt"))
+	recipientDN := subject(t, filepath.Join(d["down-id"], "downstream.crt"))
+	allowlist := filepath.Join(t.TempDir(), "allowed-senders.txt")
+	if err := os.WriteFile(allowlist, []byte(senderDN+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	createRequest := kmsg.NewPtrCreateTopicsRequest()
+	sourceTopic, targetTopic, internalTopic := f.topic("stress"), f.dest, f.topic("internal")
+	group := f.topic("perf")
+	for _, name := range []string{sourceTopic, targetTopic, internalTopic} {
+		createRequest.Topics = append(createRequest.Topics, kmsg.CreateTopicsRequestTopic{
+			Topic: name, NumPartitions: 10, ReplicationFactor: 1,
+		})
+	}
+	reply, err := createRequest.RequestWith(f.ctx, f.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range reply.Topics {
+		if topic.ErrorCode != 0 {
+			t.Fatalf("create topic %s: code %d", topic.Topic, topic.ErrorCode)
+		}
+	}
+
+	port := freeUDPPort(t)
+	down := start(t, "downstream", "tc60-perf-downstream", fmt.Sprintf(`id=tc60-perf-downstream
+	nic=lo
+	targetIP=127.0.0.1
+	targetPort=%d
+	transport=udp
+	target=kafka
+	bootstrapServers=%s
+	topic=%s
+	topicTranslations={"%s":"%s"}
+	internalTopic=%s
+	batchSize=%d
+	numWorkers=%d
+	mtu=1500
+	logLevel=INFO
+	logStatistics=1
+	enableRxqOvfl=true
+	udpAuthEnabled=true
+	udpAuthRecipientDN=%s
+	udpAuthIdentityDir=%s
+	udpAuthSenderTrustMode=pin
+	udpAuthSenderTrustDir=%s
+	udpAuthSenderAllowlistFile=%s
+	udpAuthDirectoryCheckSeconds=2
+	`, port, f.broker, targetTopic, sourceTopic, targetTopic, internalTopic, settings.batch, settings.workers,
+		recipientDN, d["down-id"], d["down-trust"], allowlist))
+	down.waitLog(t, "Using UDP receiver adapter", 20*time.Second)
+
+	up := start(t, "upstream", "tc60-perf-upstream", fmt.Sprintf(`id=tc60-perf-upstream
+	nic=lo
+	targetIP=127.0.0.1
+	targetPort=%d
+	transport=udp
+	source=kafka
+	bootstrapServers=%s
+	topic=%s
+	groupID=%s
+	kafkaChannelBufferSize=%d
+	from=1970-01-01T00:00:00+00:00
+	sendingThreads=[{"now":0}]
+	payloadSize=1400
+	udpPacingDatagramsPerSecond=%d
+	udpPacingBytesPerSecond=%d
+	udpPacingBurstDatagrams=%d
+	logLevel=INFO
+	%s`, port, f.broker, sourceTopic, group, settings.poll, settings.datagrams, settings.bytes, settings.burst,
+		senderAuth(senderDN, recipientDN, d["up-id"], d["up-recip"])))
+	up.waitLog(t, "now up and running", 20*time.Second)
+
+	loadgen := filepath.Join(os.Getenv("AIRGAP_TEST_BIN_DIR"), "airgap-load")
+	summaryPath := filepath.Join(t.TempDir(), "summary.json")
+	if results := os.Getenv("TC60_RESULTS_DIR"); results != "" {
+		summaryPath = filepath.Join(results, profile+"-summary.json")
+	}
+	duration := os.Getenv("TC60_BENCH_DURATION")
+	if duration == "" {
+		duration = "60s"
+	}
+	cmd := exec.Command(loadgen, "stress",
+		"--source-brokers", f.broker, "--target-brokers", f.broker,
+		"--source-group", group, "--source-topic", sourceTopic, "--target-topic", targetTopic, "--partitions", "10",
+		"--duration", duration, "--warmup", "20s", "--window", "10000", "--drain", "30s",
+		"--summary", summaryPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	stalled := false
+	for scanner.Scan() {
+		line := scanner.Text()
+		t.Logf("%s load: %s", profile, line)
+		if !stalled && strings.Contains(line, `"phase":"measure"`) {
+			if err := down.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+				t.Fatalf("pause downstream for performance sample: %v", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+			if err := down.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+				t.Fatalf("resume downstream after performance sample: %v", err)
+			}
+			stalled = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("read load-generator output: %v", err)
+	}
+	driverErr := cmd.Wait()
+
+	var result struct {
+		DeliveredEPS   float64 `json:"delivered_eps"`
+		TotalDelivered uint64  `json:"total_delivered"`
+		Acknowledged   uint64  `json:"source_acknowledged"`
+		Outstanding    int     `json:"outstanding"`
+		P99LatencyMS   *int    `json:"p99_latency_ms"`
+		Errors         string  `json:"errors"`
+	}
+	data, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("load generator summary: %v; stderr: %s", err, stderr.String())
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatalf("parse load generator summary: %v", err)
+	}
+	if result.P99LatencyMS == nil {
+		t.Fatalf("load generator did not report p99 latency: %s", data)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	up.stop()
+	down.stop()
+	drops, err := socketDrops(down.output())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("TC60_UDP_PERF|%s|%.0f|%d|%d|%d\n",
+		profile, result.DeliveredEPS, *result.P99LatencyMS, result.Outstanding, drops)
+	if !stalled {
+		t.Error("load generator did not reach its measurement phase; downstream stall was not injected")
+	}
+	if driverErr != nil || result.Errors != "" || result.Outstanding != 0 ||
+		result.TotalDelivered != result.Acknowledged || drops != 0 {
+		t.Errorf("authenticated/encrypted UDP workload incomplete: driver=%v summary=%+v socketDrops=%d stderr=%s",
+			driverErr, result, drops, stderr.String())
+	}
+}
+
+func socketDrops(output string) (int64, error) {
+	const marker = "STATISTICS: "
+	var last int64 = -1
+	for _, line := range strings.Split(output, "\n") {
+		i := strings.Index(line, marker)
+		if i < 0 {
+			continue
+		}
+		var stats struct {
+			Total int64 `json:"SO_RXQ_OVFL_TOTAL"`
+		}
+		if err := json.Unmarshal([]byte(line[i+len(marker):]), &stats); err != nil {
+			return 0, fmt.Errorf("parse downstream socket statistics: %w", err)
+		}
+		last = stats.Total
+	}
+	if last < 0 {
+		return 0, fmt.Errorf("downstream did not report SO_RXQ_OVFL_TOTAL")
+	}
+	return last, nil
+}
+
+func (p *process) stop() {
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-p.done:
+	case <-time.After(10 * time.Second):
+		_ = p.cmd.Process.Kill()
+		<-p.done
 	}
 }

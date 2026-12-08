@@ -10,7 +10,14 @@ services:
         condition: service_healthy
     volumes:
       - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
+      - ${TC60_RESULTS:?TC60_RESULTS is required}:/airgap/results:z
     environment:
       AIRGAP_TEST_BIN_DIR: /airgap/work/bin
       AIRGAP_FRANZ_KAFKA_BROKER: kafka:9092
-    entrypoint: ["/airgap/work/udpauth.test", "-test.v", "-test.timeout=300s"]
+      TC60_BENCH_DURATION: ${TC60_BENCH_DURATION:-60s}
+      TC60_UDP_PACING: ${AIRGAP_TEST_UDP_PACING:-}
+      TC60_KAFKA_POLL_SIZE: ${AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE:-512}
+      TC60_BATCH_SIZE: ${AIRGAP_DOWNSTREAM_BATCH_SIZE:-512}
+      TC60_NUM_WORKERS: ${AIRGAP_TEST_NUM_WORKERS:-}
+      TC60_RESULTS_DIR: /airgap/results
+    entrypoint: ["/airgap/work/udpauth.test", "-test.v", "-test.timeout=600s"]

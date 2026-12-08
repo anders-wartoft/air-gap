@@ -8,26 +8,24 @@
 # downstream container's wire interface, produce a one-shot burst of
 # known content via a fresh lg-producer container, stop the capture, then
 # assert both (a) what is/isn't visible on the wire and (b) what Kafka
-# ends up with after downstream decompresses/decrypts it.
+# ends up with after downstream decompresses it.
 #
-#   Phase A — short messages (<100 bytes), no encryption:
+#   Phase A — short messages (<100 bytes):
 #     compressWhenLengthExceeds=100 means these stay UNcompressed, so the
 #     plaintext MUST be visible on the wire capture.
-#   Phase B — long messages (>100 bytes), no encryption:
+#   Phase B — long messages (>100 bytes):
 #     these exceed the threshold and get gzip-compressed, so the plaintext
 #     must NOT appear in the capture (opaque compressed bytes instead).
-#   Phase C — long messages (>100 bytes), WITH encryption:
-#     upstream-a is swapped to upstream-airgap-15b-docker.properties
-#     (encryption=true). Plaintext must still not appear (now ciphertext).
 #
-# In all three phases, kafka-downstream[transfer] must show the correct
-# ORIGINAL plaintext — downstream decompresses (and decrypts, phase C)
-# before writing to Kafka, regardless of what the wire looked like.
+# The former encrypted Phase C was retired with legacy UDP encryption.
+# Authenticated UDP encryption is covered by TC-60.
+# In both remaining phases, kafka-downstream[transfer] must show the correct
+# ORIGINAL plaintext — downstream decompresses before writing to Kafka.
 #
 # Env inherited from run-testcase.sh's manifest (set -o allexport across
 # `source testcases/15.env`): UPSTREAM_A_CONFIG, TC15_SHORT_LG_CONFIG,
-# TC15_LONG_LG_CONFIG, TC15_ENCRYPTED_UPSTREAM_CONFIG, TC15_SHORT_MARKER,
-# TC15_LONG_MARKER, TC15_CAPTURE_SECONDS, TC15_ENCRYPTION_SETTLE_SECONDS.
+# TC15_LONG_LG_CONFIG, TC15_SHORT_MARKER, TC15_LONG_MARKER,
+# TC15_CAPTURE_SECONDS.
 # Explicitly passed: PROJECT_NAME, TC_ID.
 
 set -uo pipefail
@@ -44,14 +42,12 @@ KAFKA_DOWN_BROKER="${PROJECT}-kafka-downstream-1"
 
 SHORT_LG_CONFIG="${TC15_SHORT_LG_CONFIG:-/airgap/config/testcases/upstream-lg-15.properties}"
 LONG_LG_CONFIG="${TC15_LONG_LG_CONFIG:-/airgap/config/testcases/upstream-lg-15b.properties}"
-ENCRYPTED_UPSTREAM_CONFIG="${TC15_ENCRYPTED_UPSTREAM_CONFIG:-/airgap/config/testcases/upstream-airgap-15b-docker.properties}"
 # Unique substrings present in ONLY one of the two LG message templates —
 # see upstream-lg-15.properties ("should not be longer") vs
 # upstream-lg-15b.properties ("To get the message longer").
 SHORT_MARKER="${TC15_SHORT_MARKER:-should not be longer than 100 bytes}"
 LONG_MARKER="${TC15_LONG_MARKER:-To get the message longer than 100 bytes}"
 CAPTURE_SECONDS="${TC15_CAPTURE_SECONDS:-3}"
-ENCRYPTION_SETTLE_SECONDS="${TC15_ENCRYPTION_SETTLE_SECONDS:-8}"
 
 overall_rc=0
 
@@ -134,7 +130,7 @@ ensure_container "$DOWNSTREAM_CTR" || exit 2
 ensure_container "$KAFKA_DOWN_BROKER" || exit 2
 
 echo
-echo "═══ Phase A: short messages (<100 bytes), no encryption — expect PLAINTEXT on the wire ═══"
+echo "═══ Phase A: short messages (<100 bytes) — expect PLAINTEXT on the wire ═══"
 wire_state="$(capture_and_check phaseA "$SHORT_LG_CONFIG" "$SHORT_MARKER")"
 if [[ "$wire_state" == "PRESENT" ]]; then
     report_check "Phase A wire capture (short, uncompressed)" "plaintext visible" "found" 0 || overall_rc=1
@@ -144,7 +140,7 @@ fi
 check_kafka_content phaseA "$SHORT_MARKER" || overall_rc=1
 
 echo
-echo "═══ Phase B: long messages (>100 bytes), no encryption — expect NO plaintext on the wire (compressed) ═══"
+echo "═══ Phase B: long messages (>100 bytes) — expect NO plaintext on the wire (compressed) ═══"
 wire_state="$(capture_and_check phaseB "$LONG_LG_CONFIG" "$LONG_MARKER")"
 if [[ "$wire_state" == "ABSENT" ]]; then
     report_check "Phase B wire capture (long, compressed)" "plaintext absent (gzip)" "not found" 0 || overall_rc=1
@@ -152,25 +148,6 @@ else
     report_check "Phase B wire capture (long, compressed)" "plaintext absent (gzip)" "FOUND — not compressed" 1 || overall_rc=1
 fi
 check_kafka_content phaseB "$LONG_MARKER" || overall_rc=1
-
-echo
-echo "═══ Phase C: long messages (>100 bytes), WITH encryption — expect NO plaintext on the wire (ciphertext) ═══"
-echo "swapping upstream-a to ${ENCRYPTED_UPSTREAM_CONFIG}"
-if ! UPSTREAM_A_CONFIG="$ENCRYPTED_UPSTREAM_CONFIG" \
-        docker compose up -d --force-recreate --no-deps upstream-a \
-        </dev/null >/dev/null 2>&1; then
-    report_check "upstream-a recreate with encrypted config" "success" "docker compose up -d failed" 1 || overall_rc=1
-else
-    echo "settling ${ENCRYPTION_SETTLE_SECONDS}s for the symmetric-key exchange to complete"
-    sleep "$ENCRYPTION_SETTLE_SECONDS"
-    wire_state="$(capture_and_check phaseC "$LONG_LG_CONFIG" "$LONG_MARKER")"
-    if [[ "$wire_state" == "ABSENT" ]]; then
-        report_check "Phase C wire capture (long, encrypted+compressed)" "plaintext absent (ciphertext)" "not found" 0 || overall_rc=1
-    else
-        report_check "Phase C wire capture (long, encrypted+compressed)" "plaintext absent (ciphertext)" "FOUND — not encrypted" 1 || overall_rc=1
-    fi
-    check_kafka_content phaseC "$LONG_MARKER" || overall_rc=1
-fi
 
 echo
 report_summary "testcase 15" "$overall_rc"

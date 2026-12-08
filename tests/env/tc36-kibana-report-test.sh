@@ -46,7 +46,7 @@ airgap_docker_run --rm \
   -v "${ROOT}:/repo:ro" \
   -w /work \
   "${VERIFIER_IMAGE}" \
-  python3 -m unittest -v test_verify_integrity_report.py
+  python3 -m unittest -v test_verify_integrity_report.py test_verify_log_chain.py
 
 # Print what the operator would have seen, so a command-line run shows the
 # reports instead of only the final verdict. Set TC36_QUIET=1 to suppress.
@@ -297,8 +297,8 @@ grep -q "Event 11:" "${TMPDIR}/kibana-tampered-report.txt"
 [[ "$(tail -n 1 "${TMPDIR}/kibana-tampered.out")" == "Overall result: ❌" ]]
 [[ "$(tail -n 1 "${TMPDIR}/kibana-tampered-report.txt")" == "Overall result: ❌" ]]
 
-# Generate file-based cases. The valid case deliberately interleaves two
-# run/segment pairs and restarts a third chain inside one pair.
+# Generate file-based cases. The valid case deliberately interleaves chains
+# and restarts a third run in a new segment.
 python3 - "$TMPDIR" <<'PY'
 import copy
 import hashlib
@@ -309,7 +309,20 @@ root = Path(sys.argv[1])
 
 def make_event(seq, prev_chain, body, run_id, segment_id, restart=False, version="v1"):
     payload_hash = hashlib.sha256(body.encode('utf-8')).digest()
-    chain_prev = prev_chain
+    service_name = "demo"
+    instance_id = f"instance-{run_id}"
+    process_start = 1_700_000_000_000_000_000
+    if restart:
+        chain_prev = hashlib.sha256(
+            b"airgap-log-chain-v1\x00genesis\x00"
+            + service_name.encode("utf-8")
+            + b"\x00"
+            + instance_id.encode("utf-8")
+            + b"\x00"
+            + process_start.to_bytes(8, "big")
+        ).digest()
+    else:
+        chain_prev = prev_chain
     time_unix_nano = 1_700_000_100_000_000_000 + seq
     severity_number = 9
     severity_text = "INFO"
@@ -327,7 +340,10 @@ def make_event(seq, prev_chain, body, run_id, segment_id, restart=False, version
     return {
         "_source": {
             "resourceLogs": [{
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "demo"}}]},
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": service_name}},
+                    {"key": "service.instance.id", "value": {"stringValue": instance_id}},
+                ]},
                 "scopeLogs": [{
                     "logRecords": [{
                         "timeUnixNano": str(time_unix_nano),
@@ -342,6 +358,7 @@ def make_event(seq, prev_chain, body, run_id, segment_id, restart=False, version
                             {"key": "airgap.log.chain.prev", "value": {"stringValue": chain_prev.hex()}},
                             {"key": "airgap.log.chain", "value": {"stringValue": chain.hex()}},
                             {"key": "airgap.log.integrity.version", "value": {"stringValue": version}},
+                            *([{"key": "airgap.log.process.start_unix_nano", "value": {"intValue": str(process_start)}}] if restart else []),
                             *([{"key": "airgap.log.chain.restart", "value": {"boolValue": True}}] if restart else []),
                         ],
                         "body": {"stringValue": body},
@@ -356,7 +373,7 @@ event_b0, chain_b0 = make_event(0, b"b-genesis", "b0", "run-b", "segment-b", Tru
 event_a1, chain_a1 = make_event(1, chain_a0, "a1", "run-a", "segment-a")
 event_b1, chain_b1 = make_event(1, chain_b0, "b1", "run-b", "segment-b")
 event_c0, chain_c0 = make_event(0, b"c-genesis", "c0", "run-c", "segment-c", True)
-event_c5, chain_c5 = make_event(5, b"new-genesis", "c5", "run-c", "segment-c", True)
+event_c5, chain_c5 = make_event(5, b"new-genesis", "c5", "run-c", "segment-c2", True)
 independent_hits = [event_a0, event_b0, event_a1, event_b1, event_c0, event_c5]
 with open(root / "independent.json", "w", encoding="utf-8") as handle:
     json.dump({"hits": {"hits": independent_hits}}, handle)
@@ -374,6 +391,26 @@ next(
 )["value"]["stringValue"] = recomputed
 with open(root / "independent-tampered.json", "w", encoding="utf-8") as handle:
     json.dump({"hits": {"hits": tampered_independent}}, handle)
+
+# Reproduce a forged restart marker after an edited record. The edited first
+# event has a valid recomputed body hash and chain link; the second event keeps
+# its original predecessor but falsely declares a restart.
+forged_restart_first, _ = make_event(
+    0, b"unused", "a0 rewritten", "run-a", "segment-a", True
+)
+forged_restart_second = copy.deepcopy(event_a1)
+forged_restart_attrs = forged_restart_second["_source"]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+forged_restart_attrs.extend([
+    {"key": "airgap.log.process.start_unix_nano", "value": {"intValue": "1700000000000000000"}},
+    {"key": "airgap.log.chain.restart", "value": {"boolValue": True}},
+])
+with open(root / "independent-forged-restart.json", "w", encoding="utf-8") as handle:
+    json.dump(
+        {"hits": {"hits": [
+            forged_restart_first, event_b0, forged_restart_second, event_b1, event_c0, event_c5
+        ]}},
+        handle,
+    )
 
 bad_version, _ = make_event(0, b"v2-genesis", "unsupported", "run-v2", "segment-v2", True, "v2")
 tampered, _ = make_event(0, b"bad-genesis", "tampered", "run-bad", "segment-bad", True)
@@ -420,6 +457,19 @@ grep -q "\[chain\] ❌ value FAILED (SHA256)" "${TMPDIR}/independent-tampered.ou
 grep -q "a1 rewritten with a matching hash" "${TMPDIR}/independent-tampered.out"
 [[ "$(tail -n 1 "${TMPDIR}/independent-tampered.out")" == "Overall result: ❌" ]]
 [[ "$(tail -n 1 "${TMPDIR}/independent-tampered-report.txt")" == "Overall result: ❌" ]]
+
+if airgap_docker_run --rm -v "${HERE}:/work" -v "${TMPDIR}:/tmp/testwork" -w /work "${VERIFIER_IMAGE}" \
+  python3 /work/verify_integrity_report.py \
+    --events-file /tmp/testwork/independent-forged-restart.json \
+    --max-details 10 \
+    >"${TMPDIR}/independent-forged-restart.out" 2>&1; then
+  echo "forged restart marker hid an edited record in the signed-window verifier" >&2
+  cat "${TMPDIR}/independent-forged-restart.out" >&2
+  exit 1
+fi
+grep -q "restart marker is only valid on the first record of a segment" \
+  "${TMPDIR}/independent-forged-restart.out"
+[[ "$(tail -n 1 "${TMPDIR}/independent-forged-restart.out")" == "Overall result: ❌" ]]
 
 if airgap_docker_run --rm -v "${HERE}:/work" -v "${TMPDIR}:/tmp/testwork" -w /work "${VERIFIER_IMAGE}" \
   python3 /work/verify_integrity_report.py \

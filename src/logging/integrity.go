@@ -273,6 +273,9 @@ func (s *integrityState) stamp(timestamp time.Time, level LogLevel, body string)
 
 	if s.restartPending {
 		attrs = append(attrs, Attr{Key: AttrChainRestart, Value: "true", IsBool: true})
+		attrs = append(attrs, Attr{
+			Key: AttrProcessStart, Value: strconv.FormatInt(processStartUnixNano(), 10), IsInt: true,
+		})
 		s.restartPending = false
 	}
 

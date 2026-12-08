@@ -77,7 +77,7 @@ func TestTrialSettingsUseOneUndelayedThread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["sendingThreads"] != `[{"later":0}]` || got["topic"] != "src" || got["eps"] != "-1" || got["encryption"] != "false" {
+	if got["sendingThreads"] != `[{"later":0}]` || got["topic"] != "src" || got["eps"] != "-1" || got["compressWhenLengthExceeds"] != "0" {
 		t.Errorf("settings = %v", got)
 	}
 }

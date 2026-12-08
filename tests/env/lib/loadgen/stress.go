@@ -146,6 +146,7 @@ func validateStressPayload(payload []byte, minSize, maxSize int) (uint64, int64,
 
 type stressOptions struct {
 	source, target, group        string
+	sourceTopic, targetTopic     string
 	partitions, minSize, maxSize int
 	window                       int
 	duration, warmup, drain      time.Duration
@@ -194,6 +195,8 @@ func stress(args []string) {
 	source := flags.String("source-brokers", "source-kafka:9092", "source Kafka brokers")
 	target := flags.String("target-brokers", "target-kafka:9092", "downstream Kafka brokers")
 	group := flags.String("source-group", "tc52-now", "upstream Kafka consumer group")
+	sourceTopic := flags.String("source-topic", "stress", "source Kafka topic")
+	targetTopic := flags.String("target-topic", "transfer", "destination Kafka topic")
 	partitions := flags.Int("partitions", 10, "partition count on both topics")
 	minSize := flags.Int("min-size", 400, "smallest payload")
 	maxSize := flags.Int("max-size", 1600, "largest payload")
@@ -203,12 +206,13 @@ func stress(args []string) {
 	drain := flags.Duration("drain", 15*time.Second, "maximum final drain")
 	summaryPath := flags.String("summary", "", "optional JSON summary file")
 	_ = flags.Parse(args)
-	if *partitions < 1 || *minSize < 24 || *maxSize < *minSize || *maxSize > 65535 ||
+	if *sourceTopic == "" || *targetTopic == "" || *partitions < 1 || *minSize < 24 || *maxSize < *minSize || *maxSize > 65535 ||
 		*window < 1 || *duration <= 0 || *warmup < 0 || *drain <= 0 {
 		fatalf("invalid stress parameters")
 	}
 	result, err := runStress(stressOptions{
 		source: *source, target: *target, group: *group,
+		sourceTopic: *sourceTopic, targetTopic: *targetTopic,
 		partitions: *partitions, minSize: *minSize, maxSize: *maxSize,
 		window: *window, duration: *duration, warmup: *warmup, drain: *drain,
 	}, os.Stdout)
@@ -275,7 +279,7 @@ func runStress(o stressOptions, out io.Writer) (result stressSummary, retErr err
 		partitionIDs[p] = int32(p)
 		consumeOffsets[int32(p)] = kgo.NewOffset().AtStart()
 	}
-	targetClient.AddConsumePartitions(map[string]map[int32]kgo.Offset{"transfer": consumeOffsets})
+	targetClient.AddConsumePartitions(map[string]map[int32]kgo.Offset{o.targetTopic: consumeOffsets})
 	receivers.Add(1)
 	go func() {
 		defer receivers.Done()
@@ -283,7 +287,7 @@ func runStress(o stressOptions, out io.Writer) (result stressSummary, retErr err
 			fetches := targetClient.PollRecords(receiveCtx, 256)
 			for _, fetchErr := range fetches.Errors() {
 				if receiveCtx.Err() == nil {
-					fail(fmt.Errorf("consume transfer topic: %w", fetchErr.Err))
+					fail(fmt.Errorf("consume %s topic: %w", o.targetTopic, fetchErr.Err))
 				}
 			}
 			fetches.EachRecord(func(record *kgo.Record) {
@@ -322,7 +326,7 @@ func runStress(o stressOptions, out io.Writer) (result stressSummary, retErr err
 			}
 			recordSeq := seq
 			record := &kgo.Record{
-				Topic: "stress", Partition: int32(recordSeq % uint64(o.partitions)),
+				Topic: o.sourceTopic, Partition: int32(recordSeq % uint64(o.partitions)),
 				Value: stressPayload(recordSeq, sent, o.minSize, o.maxSize),
 			}
 			sourceClient.Produce(context.Background(), record, func(_ *kgo.Record, err error) {
@@ -374,19 +378,19 @@ func runStress(o stressOptions, out io.Writer) (result stressSummary, retErr err
 				waiting = false
 				continue
 			}
-			committed, err := kafkaCommittedOffsets(context.Background(), sourceClient, o.group, "stress", partitionIDs)
+			committed, err := kafkaCommittedOffsets(context.Background(), sourceClient, o.group, o.sourceTopic, partitionIDs)
 			if err != nil {
 				retErr = err
 				waiting = false
 				continue
 			}
-			sourceEnds, err := kafkaOffsets(context.Background(), sourceClient, "stress", partitionIDs, -1)
+			sourceEnds, err := kafkaOffsets(context.Background(), sourceClient, o.sourceTopic, partitionIDs, -1)
 			if err != nil {
 				retErr = err
 				waiting = false
 				continue
 			}
-			targetEnds, err := kafkaOffsets(context.Background(), targetClient, "transfer", partitionIDs, -1)
+			targetEnds, err := kafkaOffsets(context.Background(), targetClient, o.targetTopic, partitionIDs, -1)
 			if err != nil {
 				retErr = err
 				waiting = false

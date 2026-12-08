@@ -651,7 +651,6 @@ func TestEncodeForTransportCleartext(t *testing.T) {
 	defer func() { config = saved }()
 
 	config = DefaultConfiguration()
-	config.encryption = false
 	config.payloadSize = 1400
 
 	messages, err := encodeForTransport("transfer_0_1", []byte("hello"), false)
@@ -663,29 +662,13 @@ func TestEncodeForTransportCleartext(t *testing.T) {
 	}
 }
 
-func TestEncodeForTransportEncryptionErrorIsReturned(t *testing.T) {
-	saved := config
-	defer func() { config = saved }()
-
-	config = DefaultConfiguration()
-	config.encryption = true
-	config.key = []byte("too-short-key")
-	config.payloadSize = 1400
-
-	if _, err := encodeForTransport("transfer_0_1", []byte("hello"), false); err == nil {
-		t.Fatal("expected an error for an invalid symmetric key")
-	}
-}
-
 func TestFramingFailureSavesOriginalAndHandlesGuard(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		encrypted bool
-		guard     bool
+		name  string
+		guard bool
 	}{
-		{"cleartext", false, true},
-		{"encrypted", true, true},
-		{"guard-disabled", false, false},
+		{"cleartext", true},
+		{"guard-disabled", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			saved := config
@@ -693,8 +676,6 @@ func TestFramingFailureSavesOriginalAndHandlesGuard(t *testing.T) {
 			config = DefaultConfiguration()
 			config.lostEventDirectory = t.TempDir()
 			config.lostEventGuard = tt.guard
-			config.encryption = tt.encrypted
-			config.key = []byte("0123456789abcdef0123456789abcdef")
 			const id = "t_0_1"
 			config.payloadSize = 13 + uint16(len(id)) + 1
 			original := bytes.Repeat([]byte("x"), 65536)
@@ -720,22 +701,13 @@ func TestFramingFailureSavesOriginalAndHandlesGuard(t *testing.T) {
 			cache := protocol.CreateMessageCache()
 			var payload []byte
 			for _, frame := range transport.messages {
-				kind, gotID, part, err := protocol.ParseMessage(frame, cache)
+				_, gotID, part, err := protocol.ParseMessage(frame, cache)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if part != nil {
 					if gotID != id {
 						t.Fatalf("guard ID = %q, want %q", gotID, id)
-					}
-					if tt.encrypted {
-						if !protocol.IsMessageType(kind, protocol.TYPE_MESSAGE) {
-							t.Fatalf("guard type = %d, want encrypted", kind)
-						}
-						part, err = protocol.Decrypt(part, config.key)
-						if err != nil {
-							t.Fatal(err)
-						}
 					}
 					payload = part
 				}
@@ -752,12 +724,10 @@ func TestUnencodableGuardLeavesOriginalUnacknowledged(t *testing.T) {
 		name, id   string
 		mtu        uint16
 		compressed bool
-		encrypted  bool
 		maxEvent   int
 	}{
-		{"header-too-large", "longtopic_0_1", 20, false, false, 0},
-		{"oversize-guard-header-too-large", "longtopic_0_1", 20, false, false, 1},
-		{"encryption-error-after-compression", "t_0_1", 1400, true, true, 0},
+		{"header-too-large", "longtopic_0_1", 20, false, 0},
+		{"oversize-guard-header-too-large", "longtopic_0_1", 20, false, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			saved := config
@@ -766,8 +736,6 @@ func TestUnencodableGuardLeavesOriginalUnacknowledged(t *testing.T) {
 			config.lostEventDirectory = t.TempDir()
 			config.payloadSize = tt.mtu
 			config.maxEventBytes = tt.maxEvent
-			config.encryption = tt.encrypted
-			config.key = []byte("invalid")
 			if tt.compressed {
 				config.compressWhenLengthExceeds = 1
 			}
@@ -797,14 +765,11 @@ func TestReceiverFragmentLimitHandlesOversizedEvents(t *testing.T) {
 	const capacity = mtu - 13 - len(id)
 	for _, tt := range []struct {
 		name      string
-		encrypted bool
 		length    int
 		wantGuard bool
 	}{
-		{"cleartext-at-limit", false, 2 * capacity, false},
-		{"cleartext-over-limit", false, 2*capacity + 1, true},
-		{"encrypted-at-limit", true, 2*capacity - protocol.EncryptionOverhead, false},
-		{"encrypted-over-limit", true, 2*capacity - protocol.EncryptionOverhead + 1, true},
+		{"cleartext-at-limit", 2 * capacity, false},
+		{"cleartext-over-limit", 2*capacity + 1, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			saved := config
@@ -812,8 +777,6 @@ func TestReceiverFragmentLimitHandlesOversizedEvents(t *testing.T) {
 			config = DefaultConfiguration()
 			config.payloadSize = mtu
 			config.maxNrMessages = 2
-			config.encryption = tt.encrypted
-			config.key = []byte("0123456789abcdef0123456789abcdef")
 			config.lostEventDirectory = t.TempDir()
 			original := bytes.Repeat([]byte("x"), tt.length)
 			transport := &captureTransport{}
@@ -832,13 +795,6 @@ func TestReceiverFragmentLimitHandlesOversizedEvents(t *testing.T) {
 					if gotID != id {
 						t.Fatalf("message ID = %q, want %q", gotID, id)
 					}
-					if tt.encrypted {
-						part, err = protocol.Decrypt(part, config.key)
-						if err != nil {
-							t.Fatal(err)
-						}
-					}
-
 					payload = part
 				}
 			}
@@ -879,7 +835,6 @@ func TestUnencryptedCompressionThreshold(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config = DefaultConfiguration()
-			config.encryption = false
 			config.payloadSize = 1400
 			config.compressWhenLengthExceeds = tt.threshold
 			original := bytes.Repeat([]byte("a"), tt.length)

@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"sitia.nu/airgap/src/kafka"
 )
 
 // Fingerprint is the SHA-256 fingerprint of a DER leaf certificate.
@@ -92,7 +94,7 @@ func parseCertificates(data []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
-var errEncryptedKey = errors.New("private key is encrypted; only unencrypted keys are supported")
+var errEncryptedKey = errors.New("private key is encrypted")
 
 // parsePrivateKey parses an unencrypted PKCS#8 or SEC1 P-256 PEM key.
 func parsePrivateKey(data []byte) (*ecdsa.PrivateKey, error) {
@@ -219,7 +221,7 @@ func loadCandidates(dir string, dn DN) ([]candidate, []string, error) {
 }
 
 // loadIdentities returns candidates with matching, usable private keys.
-func loadIdentities(dir string, dn DN) ([]*Identity, []string, error) {
+func loadIdentities(dir string, dn DN, passwordFile string) ([]*Identity, []string, error) {
 	cands, warnings, err := loadCandidates(dir, dn)
 	if err != nil {
 		return nil, warnings, err
@@ -227,12 +229,7 @@ func loadIdentities(dir string, dn DN) ([]*Identity, []string, error) {
 	var out []*Identity
 	for _, c := range cands {
 		keyPath := strings.TrimSuffix(c.path, ".crt") + ".key"
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("certificate %s has no usable private key %s: %v", c.path, keyPath, err))
-			continue
-		}
-		key, err := parsePrivateKey(data)
+		key, err := loadIdentityPrivateKey(keyPath, passwordFile)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("certificate %s: private key %s: %v", c.path, keyPath, err))
 			continue
@@ -247,6 +244,22 @@ func loadIdentities(dir string, dn DN) ([]*Identity, []string, error) {
 		out = append(out, &Identity{Fingerprint: c.fp, Cert: c.chain[0], Chain: c.chain, Key: key, CertPath: c.path, KeyPath: keyPath})
 	}
 	return out, warnings, nil
+}
+
+func loadIdentityPrivateKey(keyPath, passwordFile string) (*ecdsa.PrivateKey, error) {
+	data, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	key, err := parsePrivateKey(data)
+	if !errors.Is(err, errEncryptedKey) {
+		return key, err
+	}
+	decrypted, err := kafka.DecryptPrivateKeyPEM(data, passwordFile)
+	if err != nil {
+		return nil, err
+	}
+	return parsePrivateKey(decrypted)
 }
 
 // expiryAllowed applies an expiry-age limit (-1 unlimited, 0 none).
@@ -327,7 +340,7 @@ func chooseCandidate(cands []candidate, now time.Time, maxExpired int64) (*candi
 
 // SelectIdentity selects the sender (or recipient) identity for dn in dir.
 func SelectIdentity(dir string, dn DN, now time.Time, maxExpiredSeconds int64) (IdentitySelection, error) {
-	ids, warnings, err := loadIdentities(dir, dn)
+	ids, warnings, err := loadIdentities(dir, dn, "")
 	if err != nil {
 		return IdentitySelection{Warnings: warnings}, err
 	}

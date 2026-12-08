@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -455,25 +454,6 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 		logging.Int("airgap.resend.result.count", int64(len(jsonFilter.Results))),
 	), "Resend filter content length: %d", len(jsonFilter.Results))
 
-	// Encryption setup (unchanged)
-	if config.encryption {
-		Logger.Infof(logging.Event(logging.EventCryptoKeyLoad,
-			logging.Str("file.path", config.publicKeyFile),
-		), "Creating initial key with public key file: %s", config.publicKeyFile)
-		if adapter, ok := udpClient.(*UDPAdapter); ok {
-			sendNewKey(adapter.conn, &config)
-		} else {
-			Logger.Error(logging.Event(logging.EventCryptoKeyExchange,
-				logging.Failure(),
-				logging.Str("error.type", "unexpected.adapter.type"),
-			), "udpClient is not of type *UDPAdapter")
-		}
-	} else {
-		Logger.Info(logging.Event(logging.EventConfigApplied,
-			logging.Str("airgap.config.setting", "encryption"),
-			logging.Str("airgap.config.value", "false"),
-		), "No encryption will be used.")
-	}
 	// Context that will be cancelled when all partitions are done
 	// ctx, cancel := context.WithCancel(context.Background())
 	// defer cancel()
@@ -630,24 +610,6 @@ func runResend(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClient
 			messages, err = udpAuth.EncodeWait(ctx, sendID, received, isCompressed, 0)
 			if ctx.Err() != nil {
 				return false
-			}
-		} else if config.encryption {
-			var ciphertext []byte
-			if len(received) > math.MaxInt32-protocol.EncryptionOverhead {
-				err = fmt.Errorf("encrypted payload exceeds maximum %d bytes", math.MaxInt32)
-			} else {
-				err = protocol.ValidateMessageSize(sendID, len(received)+protocol.EncryptionOverhead, config.payloadSize)
-			}
-			if err == nil {
-				ciphertext, err = protocol.Encrypt(received, config.key)
-			}
-			if isCompressed {
-				messageType = protocol.Merge(protocol.TYPE_MESSAGE, protocol.TYPE_COMPRESSED_GZIP)
-			} else {
-				messageType = protocol.Merge(protocol.TYPE_MESSAGE, 0)
-			}
-			if err == nil {
-				messages, err = protocol.FormatMessageChecked(messageType, sendID, ciphertext, config.payloadSize)
 			}
 		} else {
 			if isCompressed {
@@ -809,18 +771,17 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 	// Read configuration from file, if added
 	var err error
 	config, err = readParameters(fileName, config)
+	if err != nil {
+		Logger.Fatalf(logging.Event(logging.EventConfigLoad,
+			logging.Str("file.path", fileName),
+		).Merge(logging.Err(err)), "Error reading configuration file %s: %v", fileName, err)
+	}
 	// May override with environment variables
 	config = overrideConfiguration(config)
 	// Apply command line overrides
 	config = parseCommandLineOverrides(overrideArgs, config)
 	// Make sure we have everything we need in the config
 	config = checkConfiguration(config)
-	if err != nil {
-		Logger.Fatalf(logging.Event(logging.EventConfigLoad,
-			logging.Str("file.path", fileName),
-		).Merge(logging.Err(err)), "Error reading configuration file %s: %v", fileName, err)
-	}
-
 	// Set the log file name
 	if config.logFileName != "" {
 		Logger.Info(logging.Event(logging.EventConfigApplied,

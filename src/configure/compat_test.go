@@ -46,6 +46,35 @@ func TestDefaultsAreCompatible(t *testing.T) {
 	}
 }
 
+func TestResendTimeRangeMustBeOrdered(t *testing.T) {
+	v := defaults(t)
+	v["upstream"]["topic"] = "transfer"
+	v["resend"]["from"] = "2026-02-01T00:00:00Z"
+	v["resend"]["to"] = "2026-01-01T00:00:00Z"
+	if !hasIssue(Check(v), false, "earlier", Ref{"resend", "to"}) {
+		t.Fatal("reversed resend timestamps were accepted")
+	}
+	v["resend"]["to"] = ""
+	if errs := errorsOnly(Check(v)); len(errs) != 0 {
+		t.Fatalf("empty cutoff must retain the runtime's now behavior: %v", errs)
+	}
+}
+
+func TestKafkaTLSRequiresCertificateKeyAndCA(t *testing.T) {
+	v := defaults(t)
+	v["upstream"]["source"], v["upstream"]["topic"] = "kafka", "transfer"
+	for _, component := range []string{"upstream", "resend", "downstream", "create"} {
+		v[component]["caFile"] = "/certs/ca.crt"
+		if !hasIssue(Check(v), false, "Kafka TLS requires", Ref{component, "certFile"}) {
+			t.Errorf("%s accepted a CA-only configuration unsupported by the runtime", component)
+		}
+		v[component]["certFile"], v[component]["keyFile"] = "/certs/client.crt", "/certs/client.key"
+	}
+	if errs := errorsOnly(Check(v)); len(errs) != 0 {
+		t.Fatalf("complete TLS settings rejected: %v", errs)
+	}
+}
+
 func TestSharedSettingsMustMatch(t *testing.T) {
 	v := defaults(t)
 	v["upstream"]["topic"] = "transfer"

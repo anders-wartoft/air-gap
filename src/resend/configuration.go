@@ -2,7 +2,6 @@ package resend
 
 import (
 	"bufio"
-	"crypto/rsa"
 	"fmt"
 	"os"
 	"strconv"
@@ -19,49 +18,42 @@ import (
 )
 
 type TransferConfiguration struct {
-	sourceIDEnabled              bool
-	sourceID                     string
-	sourceTopicTranslations      map[string]string
-	id                           string                   // unique id for this resend
-	nic                          string                   // network interface card
-	targetIP                     string                   // target IP address
-	targetPort                   int                      // target port
-	payloadSize                  uint16                   // Maximum Transmission Unit - protocol headers
-	from                         string                   // Start time for reading from Kafka
-	to                           string                   // End time for reading from Kafka
-	encryption                   bool                     // encryption on/off
-	key                          []byte                   // symmetric key in use
-	newkey                       []byte                   // a new symmetric key, when successfully sent, copy the value to key
-	publicKey                    *rsa.PublicKey           // public key for encrypting the symmetric key
-	publicKeyFile                string                   // file with the public key
-	udpAuth                      udpauth.Settings         // authenticated UDP sender settings
-	generateNewSymmetricKeyEvery int                      // seconds between key generation
-	eps                          float64                  // events per second, -1 means no limit
-	bootstrapServers             string                   // Kafka bootstrap servers
-	topic                        string                   // Kafka topic
-	groupID                      string                   // Kafka group ID
-	logFileName                  string                   // log file name, redirect logging to a file from the console
-	certFile                     string                   // Certificate to use to communicate with Kafka with TLS
-	keyFile                      string                   // Key file to use for TLS
-	caFile                       string                   // CA file to use for TLS
-	keyPasswordFile              string                   // File containing the password to decrypt the key file
-	logLevel                     string                   // log level: DEBUG, INFO, WARN, ERROR, FATAL
-	limit                        string                   // limit the exported messages: all, first (all means no limit)
-	resendFileName               string                   // output file name
-	logStatistics                int                      // log statistics interval in seconds, 0 means no logging
-	compressWhenLengthExceeds    int                      // compress messages when length exceeds this value, 0 means no compression
-	partition                    int                      // Kafka partition to read from. Can only read from one partition at a time when manually configured
-	partitionStartValue          int                      // value added to source partition number when sending message IDs downstream
-	partitionStopValue           int                      // number of downstream partitions to serve, starting from partitionStartValue (0 = no upper bound)
-	offsetFrom                   int64                    // offset to start reading from
-	offsetTo                     int64                    // offset to stop reading at
-	inputFilterRules             string                   // input filter rules (file path or inline)
-	inputFilterDefaultAction     string                   // default action when no rules match (allow or deny)
-	inputFilterTimeout           int                      // regex match timeout in milliseconds (default 100)
-	inputFilter                  *inputfilter.InputFilter // input filter instance
+	sourceIDEnabled           bool
+	sourceID                  string
+	sourceTopicTranslations   map[string]string
+	id                        string                   // unique id for this resend
+	nic                       string                   // network interface card
+	targetIP                  string                   // target IP address
+	targetPort                int                      // target port
+	payloadSize               uint16                   // Maximum Transmission Unit - protocol headers
+	from                      string                   // Start time for reading from Kafka
+	to                        string                   // End time for reading from Kafka
+	udpAuth                   udpauth.Settings         // authenticated UDP sender settings
+	eps                       float64                  // events per second, -1 means no limit
+	bootstrapServers          string                   // Kafka bootstrap servers
+	topic                     string                   // Kafka topic
+	groupID                   string                   // Kafka group ID
+	logFileName               string                   // log file name, redirect logging to a file from the console
+	certFile                  string                   // Certificate to use to communicate with Kafka with TLS
+	keyFile                   string                   // Key file to use for TLS
+	caFile                    string                   // CA file to use for TLS
+	keyPasswordFile           string                   // File containing the password to decrypt the key file
+	logLevel                  string                   // log level: DEBUG, INFO, WARN, ERROR, FATAL
+	limit                     string                   // limit the exported messages: all, first (all means no limit)
+	resendFileName            string                   // output file name
+	logStatistics             int                      // log statistics interval in seconds, 0 means no logging
+	compressWhenLengthExceeds int                      // compress messages when length exceeds this value, 0 means no compression
+	partition                 int                      // Kafka partition to read from. Can only read from one partition at a time when manually configured
+	partitionStartValue       int                      // value added to source partition number when sending message IDs downstream
+	partitionStopValue        int                      // number of downstream partitions to serve, starting from partitionStartValue (0 = no upper bound)
+	offsetFrom                int64                    // offset to start reading from
+	offsetTo                  int64                    // offset to stop reading at
+	inputFilterRules          string                   // input filter rules (file path or inline)
+	inputFilterDefaultAction  string                   // default action when no rules match (allow or deny)
+	inputFilterTimeout        int                      // regex match timeout in milliseconds (default 100)
+	inputFilter               *inputfilter.InputFilter // input filter instance
 }
 
-var nextKeyGeneration time.Time
 var keepRunning bool = true
 
 // Log counters
@@ -96,13 +88,7 @@ func defaultConfiguration() TransferConfiguration {
 	config.payloadSize = 1400            // default MTU (1500-protocol.HEADER_SIZE and some)
 	config.from = "1970-01-01T00:00:00Z" // default: read from the beginning of time
 	config.to = ""                       // default: read until the time this application started
-	config.encryption = false
-	config.key = nil
-	config.newkey = nil
-	config.publicKey = nil
-	config.publicKeyFile = ""
 	config.udpAuth = udpauth.NewSettings(udpauth.RoleSender)
-	config.generateNewSymmetricKeyEvery = 0 // default: do not generate new keys
 	config.eps = -1.0
 	config.compressWhenLengthExceeds = 0 // default: no compression
 	config.inputFilterDefaultAction = "allow"
@@ -191,11 +177,18 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+			if err != nil {
+				return result, fmt.Errorf("%s: %w", fileName, err)
+			}
+			continue
+		}
 		if handled, err := result.udpAuth.Set(key, value); handled {
 			if err != nil {
 				return result, fmt.Errorf("%s: %w", fileName, err)
 			}
-			Logger.Infof(configApplied(key, value), "%s: %s", key, value)
+			logValue := result.udpAuth.LogValue(key)
+			Logger.Infof(configApplied(key, logValue), "%s: %s", key, logValue)
 			continue
 		}
 		if handled, err := result.setSourceSetting(key, value); handled {
@@ -265,22 +258,6 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 		case "to":
 			result.to = value
 			Logger.Infof(configApplied("to", value), "to: %s", result.to)
-		case "encryption":
-			result.encryption = strings.ToLower(value) == "true"
-			Logger.Infof(configApplied("encryption", value), "encryption: %t", result.encryption)
-		case "publicKeyFile":
-			result.publicKeyFile = value
-			Logger.Infof(configApplied("publicKeyFile", value), "publicKeyFile: %s", result.publicKeyFile)
-		case "generateNewSymmetricKeyEvery":
-			result.generateNewSymmetricKeyEvery, err = strconv.Atoi(value)
-			if err != nil {
-				Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", value).With(errAttr(err)),
-					"Error parsing generateNewSymmetricKeyEvery: %v", err)
-			}
-			if result.generateNewSymmetricKeyEvery < 0 {
-				result.generateNewSymmetricKeyEvery = 0
-			}
-			Logger.Infof(configApplied("generateNewSymmetricKeyEvery", value), "generateNewSymmetricKeyEvery: %d", result.generateNewSymmetricKeyEvery)
 		case "payloadSize":
 			if value == "auto" {
 				result.payloadSize = 0
@@ -379,12 +356,16 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 
 func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	prefix := "AIRGAP_RESEND_"
+	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
+		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
+	}
 	applied, err := config.udpAuth.ApplyEnvironment(prefix, os.LookupEnv, os.Getenv(prefix+"EMPTY_ENV_OVERRIDES") == "true")
 	if err != nil {
 		Logger.Fatal(configInvalid("udpAuth", "environment").Merge(logging.Err(err)), err)
 	}
 	for _, name := range applied {
-		Logger.Info(configOverride("environment", name, os.Getenv(name)), "Overriding UDP authentication configuration with environment variable "+name)
+		value := config.udpAuth.LogEnvironmentValue(strings.TrimPrefix(name, prefix))
+		Logger.Info(configOverride("environment", name, value), "Overriding UDP authentication configuration with environment variable "+name)
 	}
 	for setting, suffix := range map[string]string{
 		"sourceId": "SOURCE_ID", "sourceIdEnabled": "SOURCE_ID_ENABLED",
@@ -497,27 +478,6 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			"Overriding to with environment vairable: "+prefix+"TO"+" with value: "+to)
 		config.to = to
 	}
-	if encryption, ok := envoverride.Lookup(prefix, "ENCRYPTION"); ok {
-		value := strings.ToLower(encryption) == "true"
-		Logger.Info(configOverride("environment", "encryption", encryption), "Overriding encryption with environment variable: "+prefix+"ENCRYPTION"+" with value: "+encryption)
-		config.encryption = value
-	}
-	if publicKeyFile, ok := envoverride.Lookup(prefix, "PUBLIC_KEY_FILE"); ok {
-		Logger.Info(configOverride("environment", "publicKeyFile", publicKeyFile), "Overriding publicKeyFile with environment variable: "+prefix+"PUBLIC_KEY_FILE"+" with value: "+publicKeyFile)
-		config.publicKeyFile = publicKeyFile
-	}
-	if generateNewSymmetricKeyEvery, ok := envoverride.Lookup(prefix, "GENERATE_NEW_SYMMETRIC_KEY_EVERY"); ok {
-		value, err := strconv.Atoi(generateNewSymmetricKeyEvery)
-		if err != nil {
-			Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", generateNewSymmetricKeyEvery).With(errAttr(err)),
-				"Error parsing GENERATE_NEW_SYMMETRIC_KEY_EVERY environment variable: %v", err)
-		}
-		if value < 0 {
-			value = 0
-		}
-		Logger.Info(configOverride("environment", "generateNewSymmetricKeyEvery", generateNewSymmetricKeyEvery), "Overriding generateNewSymmetricKeyEvery with environment variable: "+prefix+"GENERATE_NEW_SYMMETRIC_KEY_EVERY"+" with value: "+generateNewSymmetricKeyEvery)
-		config.generateNewSymmetricKeyEvery = value
-	}
 	if payloadSize, ok := envoverride.Lookup(prefix, "PAYLOAD_SIZE"); ok {
 		if payloadSize == "auto" {
 			config.payloadSize = 0
@@ -621,6 +581,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			}
 			key := kv[0]
 			value := kv[1]
+			if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+				if err != nil {
+					Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
+				}
+				continue
+			}
 			if handled, err := config.udpAuth.Set(key, value); handled {
 				if err != nil {
 					Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
@@ -697,20 +663,6 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				config.from = value
 			case "to":
 				config.to = value
-			case "encryption":
-				config.encryption = strings.ToLower(value) == "true"
-			case "publicKeyFile":
-				config.publicKeyFile = value
-			case "generateNewSymmetricKeyEvery":
-				v, err := strconv.Atoi(value)
-				if err != nil {
-					Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", value).With(logging.Str("airgap.config.source", "command-line"), errAttr(err)),
-						"Error parsing generateNewSymmetricKeyEvery command line argument: %v", err)
-				}
-				if v < 0 {
-					v = 0
-				}
-				config.generateNewSymmetricKeyEvery = v
 			case "payloadSize":
 				if value == "auto" {
 					config.payloadSize = 0
@@ -831,6 +783,17 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 	return config
 }
 
+// CheckParameters loads a file and applies the startup parameter checks without
+// starting the service. Run it in a subprocess: validation failures can exit.
+func CheckParameters(fileName string) error {
+	conf, err := readParameters(fileName, defaultConfiguration())
+	if err != nil {
+		return err
+	}
+	checkConfiguration(overrideConfiguration(conf))
+	return nil
+}
+
 // Check the configuration. On fail, will terminate the application
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigParse),
@@ -854,16 +817,9 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	}
 	if result.logFileName != "" {
 		// Check that the logFileName is a valid file name
-		file, err := os.OpenFile(result.logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
+		if err := logging.CheckLogFile(result.logFileName); err != nil {
 			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), errAttr(err)),
 				"Cannot open log file '%s' for writing: %v", result.logFileName, err)
-		}
-		defer file.Close()
-		// Check that we can write to that file
-		if _, err := file.WriteString(""); err != nil {
-			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), errAttr(err)),
-				"Cannot write to log file '%s': %v", result.logFileName, err)
 		}
 	}
 	if result.logLevel != "" {
@@ -916,43 +872,6 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	}
 	if err := validateUDPAuth(result); err != nil {
 		Logger.Fatal(configInvalid("udpAuth", strconv.FormatBool(result.udpAuth.Enabled)).Merge(logging.Err(err)), err)
-	}
-	if result.encryption {
-		if result.publicKeyFile == "" {
-			Logger.Fatalf(configInvalid("publicKeyFile", result.publicKeyFile).With(logging.Str("error.type", "missing.required")),
-				"encryption is enabled, but publicKeyFile is not set")
-		} else {
-			pubKey := readPublicKey(result.publicKeyFile)
-			if pubKey == nil {
-				Logger.Fatalf(logging.Event(logging.EventCryptoKeyLoad,
-					logging.Failure(),
-					logging.Str("file.path", result.publicKeyFile),
-				),
-					"Failed to load public key from file '%s'", result.publicKeyFile)
-			}
-			result.publicKey = pubKey
-			Logger.Infof(logging.Event(logging.EventCryptoKeyLoad,
-				logging.Str("file.path", result.publicKeyFile),
-			),
-				"Loaded public key from file '%s'", result.publicKeyFile)
-		}
-		if result.generateNewSymmetricKeyEvery < 0 {
-			Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", strconv.Itoa(result.generateNewSymmetricKeyEvery)),
-				"Error in config generateNewSymmetricKeyEvery. Illegal value: %d. Legal values are 0 or higher", result.generateNewSymmetricKeyEvery)
-		}
-		if result.generateNewSymmetricKeyEvery > 0 {
-			nextKeyGeneration = time.Now().Add(time.Duration(result.generateNewSymmetricKeyEvery) * time.Second)
-			Logger.Infof(configApplied("generateNewSymmetricKeyEvery", strconv.Itoa(result.generateNewSymmetricKeyEvery)),
-				"New symmetric keys will be generated every %d seconds", result.generateNewSymmetricKeyEvery)
-		} else {
-			Logger.Info(configApplied("generateNewSymmetricKeyEvery", strconv.Itoa(result.generateNewSymmetricKeyEvery)),
-				"The same symmetric key will be used for the entire session")
-		}
-		Logger.Info(logging.Event(logging.EventCryptoKeyLoad),
-			"Symmetric key generated")
-	} else {
-		Logger.Info(configApplied("encryption", strconv.FormatBool(result.encryption)),
-			"encryption is disabled")
 	}
 	if result.payloadSize < 500 || result.payloadSize > 65507 {
 		if result.payloadSize != 0 { // auto-detect payloadSize when payloadSize=0
@@ -1045,19 +964,11 @@ func logConfiguration(config TransferConfiguration) {
 		"  from: %s", config.from)
 	Logger.Infof(configApplied("to", config.to),
 		"  to: %s", config.to)
-	Logger.Infof(configApplied("encryption", strconv.FormatBool(config.encryption)),
-		"  encryption: %t", config.encryption)
 	Logger.Infof(configApplied("eps", strconv.FormatFloat(config.eps, 'f', -1, 64)),
 		"  eps: %f", config.eps)
 	for _, key := range udpauth.Properties(udpauth.RoleSender) {
-		value, _ := config.udpAuth.Value(key)
+		value := config.udpAuth.LogValue(key)
 		Logger.Infof(configApplied(key, value), "  %s: %s", key, value)
-	}
-	if config.encryption {
-		Logger.Infof(configApplied("publicKeyFile", config.publicKeyFile),
-			"  publicKeyFile: %s", config.publicKeyFile)
-		Logger.Infof(configApplied("generateNewSymmetricKeyEvery", strconv.Itoa(config.generateNewSymmetricKeyEvery)),
-			"  generateNewSymmetricKeyEvery: %d", config.generateNewSymmetricKeyEvery)
 	}
 	Logger.Infof(configApplied("payloadSize", strconv.Itoa(int(config.payloadSize))),
 		"  payloadSize: %d", config.payloadSize)
@@ -1086,5 +997,5 @@ func validateUDPAuth(c TransferConfiguration) error {
 	if err := c.udpAuth.Validate(); err != nil {
 		return err
 	}
-	return c.udpAuth.CheckTransport("udp", c.encryption || c.publicKeyFile != "")
+	return c.udpAuth.CheckTransport("udp")
 }

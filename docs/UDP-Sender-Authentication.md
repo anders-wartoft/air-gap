@@ -30,6 +30,11 @@ until they have been decided.
 - Use `udpAuthIdentityDir` on each component, `udpAuthRecipientCertDir` on
   upstream and resend, and `udpAuthSenderTrustDir` on downstream. Require each
   applicable directory path when authenticated UDP is enabled.
+- `udpAuthKeyPasswordFile` optionally names a file containing the passphrase
+  for encrypted PKCS#8 private keys in `udpAuthIdentityDir`. It applies to
+  upstream, resend, and downstream, and the same passphrase must decrypt every
+  key in that component's identity directory. Unencrypted keys remain supported.
+  Environment names are `AIRGAP_<COMPONENT>_UDP_AUTH_KEY_PASSWORD_FILE`.
 - Authenticate the upstream to downstream and encrypt to the intended
   recipient. A one-way link cannot prove to upstream that downstream is
   available or possesses the recipient private key.
@@ -98,9 +103,10 @@ until they have been decided.
   `notBefore` from its configured certificate directory. Detect new
   certificates and validity changes without restarting. If no valid sender
   certificate is usable, use an expired sender certificate when permitted by
-  the configured expiry limit and warn; pause when no permitted usable
-  certificate remains. Private keys are unencrypted and protected by OS
-  ownership, permissions, and filesystem access controls.
+  the   configured expiry limit and warn; pause when no permitted usable
+  certificate remains. Private keys are protected by OS ownership,
+  permissions, and filesystem access controls; encrypted PKCS#8 keys can use
+  `udpAuthKeyPasswordFile`.
 - If the newest otherwise suitable sender certificate has a missing,
   unreadable, malformed, or mismatched private key, warn and use the next
   suitable valid certificate for the same DN. If none is usable, apply the
@@ -147,16 +153,19 @@ until they have been decided.
   new traffic-key exchange and preannouncement immediately. Continue using the
   old key only while its certificates remain permitted; otherwise pause until
   the new key is ready.
-- On upstream, keep sender certificates and unencrypted private keys in one
+- On upstream, keep sender certificates and their matching private keys in one
   directory and explicitly trusted downstream public certificates in another.
+  Private keys may be encrypted PKCS#8 keys when
+  `udpAuthKeyPasswordFile` points to their passphrase file.
   Upstream selects a currently valid downstream certificate with the latest
   `notBefore`, or an allowed expired one if no valid certificate is available,
   and warns when using an expired certificate. For expired certificates, select
   the most recent `notAfter`, then the latest `notBefore`, then the
   lexicographically smallest SHA-256 leaf-certificate fingerprint, as for
   sender certificates. A downstream CA is not required for this explicit trust.
-  Downstream keeps the corresponding certificates and unencrypted private keys
-  locally; install a replacement there before upstream switches to it. Never
+  Downstream keeps the corresponding certificates and matching private keys
+  locally; encrypted PKCS#8 keys use its `udpAuthKeyPasswordFile`. Install a
+  replacement there before upstream switches to it. Never
   place downstream private keys on upstream.
 - Pair certificate and private-key files by basename, for example
   `sender-2027.crt` and `sender-2027.key`. A certificate file may contain the
@@ -166,16 +175,18 @@ until they have been decided.
   publish the private key first, then atomically publish the certificate;
   readers must not select temporary or half-written files.
 - Support an optional import directory: on SIGHUP, validate staged
-  certificates and matching unencrypted keys before atomically publishing valid
-  material. Direct atomic provisioning remains supported. Coordinate imports
+  certificates and matching keys before atomically publishing valid material.
+  Encrypted PKCS#8 keys are accepted when `udpAuthKeyPasswordFile` is
+  configured and are published without removing their encryption. Direct
+  atomic provisioning remains supported. Coordinate imports
   into a shared destination with a lock; identity-pair imports select the
   process's configured DN, and all processes reload the shared destination.
   Installations with separate destinations use separate import directories.
   Identify staged certificates and private keys by content, pair them by
   their public keys, and generate matching collision-safe destination
   basenames from the SHA-256 leaf-certificate fingerprint. Leave rejected
-  malformed, unsafe, mismatched, or encrypted
-  material in the import directory and report it via WARN/STATUS; do not
+  malformed, unsafe, or mismatched material in the import directory and report
+  it via WARN/STATUS; do not
   publish or silently delete it. Material for another DN remains available
   to its corresponding installation. `udpAuthImportEnabled` defaults to true;
   imports run only on SIGHUP, while periodic checks reload already published
@@ -234,12 +245,12 @@ until they have been decided.
   files with WARN/STATUS and continue when a usable certificate exists for the
   configured DN. This does not change the pinned-sender trust directory's
   fail-closed reload policy.
-- Use unencrypted private-key files on upstream, downstream, and resend; do not
-  configure a key passphrase or password file for this feature. Anyone who can
-  read a private key can use it directly, so protect keys and shared
-  directories with appropriate filesystem access controls. Accept unencrypted
-  PKCS#8 (`PRIVATE KEY`) and SEC1 (`EC PRIVATE KEY`) PEM files; reject encrypted
-  keys. Check permissions at startup, every reload, and shutdown; log WARN and
+- Anyone who can read a private key can use it directly, so protect keys,
+  password files, and shared directories with appropriate filesystem access
+  controls. Accept unencrypted PKCS#8 (`PRIVATE KEY`) and SEC1 (`EC PRIVATE
+  KEY`) PEM files, and encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`) files when
+  `udpAuthKeyPasswordFile` is configured. Other encrypted formats are rejected.
+  Check key permissions at startup, every reload, and shutdown; log WARN and
   send STATUS WARN when a private-key file is world-readable or world-writable.
   Mode-bit checks do not fully describe access granted by OS ACLs.
 - In CA mode, support locally provisioned sender-certificate revocation lists
@@ -623,9 +634,20 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
 ```
 
 These are example paths; protect the private keys with restrictive permissions
-and provision each only on its own host. Obtain
-corresponding certificates under the applicable issuance policy. This example
-does not provision trust or configure the as-yet unimplemented feature.
+and provision each only on its own host. Obtain corresponding certificates
+under the applicable issuance policy. This example does not provision trust.
+
+To encrypt a PKCS#8 key, add `-aes-256-cbc` and provide the passphrase through
+OpenSSL's password-file option, for example:
+
+```sh
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -aes-256-cbc -pass file:udp-auth-key.pwd -out upstream-encrypted.key
+```
+
+Configure the matching passphrase file with `udpAuthKeyPasswordFile`; use a
+file readable only by the service account. All encrypted identity keys in that
+component's directory must use this passphrase.
 
 ## Draft: staged rotation without an intentional interruption
 
@@ -967,9 +989,10 @@ Implementation choices not fixed above:
   so every record maps to an existing destination partition.
 - Each trial runs upstream with one undelayed sending thread (the first
   configured thread name), `eps=-1`, and `logLevel=INFO`; UDP trials also use
-  `encryption=false` and `compressWhenLengthExceeds=0`. Trial processes run
+  `compressWhenLengthExceeds=0`. Trial processes run
   without the side's `AIRGAP_UPSTREAM_*` or `AIRGAP_DOWNSTREAM_*` environment
-  overrides, so only the generated trial properties apply.
+  overrides, so only the generated trial properties apply. Legacy UDP
+  encryption settings are omitted.
 
 ### Calibration result schema
 

@@ -36,17 +36,18 @@ type Settings struct {
 	role     Role
 	explicit map[string]bool
 
-	Enabled          bool
-	SenderDN         string
-	RecipientDN      string
-	IdentityDir      string
-	RecipientCertDir string
-	SenderTrustMode  string
-	SenderTrustDir   string
-	AllowlistFile    string
-	CRLDir           string
-	CRLFailurePolicy string
-	ImportEnabled    bool
+	Enabled                 bool
+	SenderDN                string
+	RecipientDN             string
+	IdentityDir             string
+	IdentityKeyPasswordFile string
+	RecipientCertDir        string
+	SenderTrustMode         string
+	SenderTrustDir          string
+	AllowlistFile           string
+	CRLDir                  string
+	CRLFailurePolicy        string
+	ImportEnabled           bool
 
 	SenderMaxExpiredSeconds    int64
 	RecipientMaxExpiredSeconds int64
@@ -108,6 +109,7 @@ var settingDefs = []settingDef{
 	strDef("udpAuthSenderDN", roleSender, kindDN, func(s *Settings) *string { return &s.SenderDN }),
 	strDef("udpAuthRecipientDN", roleBoth, kindDN, func(s *Settings) *string { return &s.RecipientDN }),
 	strDef("udpAuthIdentityDir", roleBoth, kindPath, func(s *Settings) *string { return &s.IdentityDir }),
+	strDef("udpAuthKeyPasswordFile", roleBoth, kindOptionalPath, func(s *Settings) *string { return &s.IdentityKeyPasswordFile }),
 	strDef("udpAuthRecipientCertDir", roleSender, kindPath, func(s *Settings) *string { return &s.RecipientCertDir }),
 	{name: "udpAuthSenderTrustMode", roles: roleReceiver, kind: kindEnum, enum: []string{"ca", "pin"}, str: func(s *Settings) *string { return &s.SenderTrustMode }},
 	strDef("udpAuthSenderTrustDir", roleReceiver, kindPath, func(s *Settings) *string { return &s.SenderTrustDir }),
@@ -253,6 +255,25 @@ func (s Settings) Value(key string) (string, bool) {
 	}
 }
 
+// LogValue redacts the path to the UDP identity-key password file.
+func (s Settings) LogValue(key string) string {
+	if key == "udpAuthKeyPasswordFile" && s.IdentityKeyPasswordFile != "" {
+		return "[set]"
+	}
+	value, _ := s.Value(key)
+	return value
+}
+
+// LogEnvironmentValue returns a redacted value for an environment suffix.
+func (s Settings) LogEnvironmentValue(name string) string {
+	for _, key := range Properties(s.role) {
+		if EnvironmentName(key) == name {
+			return s.LogValue(key)
+		}
+	}
+	return ""
+}
+
 // Explicit reports whether any udpAuth setting was configured.
 func (s Settings) Explicit() bool { return len(s.explicit) > 0 }
 
@@ -354,14 +375,10 @@ func (s Settings) Validate() error {
 	return errors.Join(errs...)
 }
 
-// CheckTransport rejects authenticated UDP combined with legacy UDP
-// encryption, and any explicit udpAuth setting with TCP.
-func (s Settings) CheckTransport(transport string, legacyEncryption bool) error {
+// CheckTransport rejects explicit udpAuth settings with TCP.
+func (s Settings) CheckTransport(transport string) error {
 	if transport == "tcp" && s.Explicit() {
 		return errors.New("udpAuth settings are not supported with transport=tcp; remove them or use transport=udp")
-	}
-	if s.Enabled && legacyEncryption {
-		return errors.New("udpAuthEnabled=true cannot be combined with legacy UDP encryption (publicKeyFile/privateKeyFiles)")
 	}
 	return nil
 }
@@ -382,7 +399,8 @@ func (s Settings) SenderConfig(payloadSize int) (SenderConfig, error) {
 		return SenderConfig{}, err
 	}
 	return SenderConfig{
-		SenderDN: sdn, RecipientDN: rdn, IdentityDir: s.IdentityDir, RecipientCertDir: s.RecipientCertDir,
+		SenderDN: sdn, RecipientDN: rdn, IdentityDir: s.IdentityDir,
+		IdentityKeyPasswordFile: s.IdentityKeyPasswordFile, RecipientCertDir: s.RecipientCertDir,
 		SenderMaxExpired: s.SenderMaxExpiredSeconds, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
 		MaxKeyAge: seconds(s.MaxKeyAgeSeconds), Preannounce: seconds(s.PreannounceSeconds),
 		ExchangeInterval:   seconds(s.ExchangeIntervalSeconds),
@@ -410,7 +428,8 @@ func (s Settings) ReceiverConfig() (ReceiverConfig, error) {
 		return ReceiverConfig{}, err
 	}
 	return ReceiverConfig{
-		RecipientDN: rdn, IdentityDir: s.IdentityDir, TrustMode: mode, SenderTrustDir: s.SenderTrustDir,
+		RecipientDN: rdn, IdentityDir: s.IdentityDir, IdentityKeyPasswordFile: s.IdentityKeyPasswordFile,
+		TrustMode: mode, SenderTrustDir: s.SenderTrustDir,
 		AllowlistFile: s.AllowlistFile, CRLDir: s.CRLDir, CRLFailurePolicy: policy,
 		SenderMaxExpired: s.SenderMaxExpiredSeconds, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
 		MaxKeyAge: seconds(s.MaxKeyAgeSeconds), ExpiryGrace: seconds(s.ExpiryGraceSeconds),
@@ -450,7 +469,9 @@ func (s Settings) Import(now time.Time) (map[string]ImportReport, error) {
 	if err != nil {
 		return reports, err
 	}
-	run(s.IdentityDir, func() (ImportReport, error) { return ImportIdentity(s.IdentityDir, dn, now) })
+	run(s.IdentityDir, func() (ImportReport, error) {
+		return importIdentity(s.IdentityDir, dn, now, s.IdentityKeyPasswordFile)
+	})
 	switch {
 	case s.role == RoleSender:
 		recipient, err := ParseDN(s.RecipientDN)

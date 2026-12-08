@@ -1,7 +1,7 @@
 # Pinned TCP rotation protocol v1
 
-Status: approved implementation contract; separate from legacy UDP symmetric
-key exchange. Optional expiry and performance budgets are not covered.
+Status: approved implementation contract; separate from authenticated UDP.
+Optional expiry and performance budgets are not covered.
 
 ## Configuration and compatibility
 
@@ -38,8 +38,9 @@ message ID `PIN_TLS_V1` identifies this subtype; payload is strict version-1
 JSON. No compression or fragmentation; maximum payload 8,192 bytes and peer
 name 128 bytes. Unknown/duplicate fields, trailing JSON, invalid lengths,
 unsupported versions/kinds, and multipart control frames reject explicitly.
-Legacy `KEY_UPDATE#` is unchanged. Pinned control packets are rejected on UDP,
-plaintext TCP, and CA TLS without invoking symmetric-key exchange.
+Authenticated UDP uses an independent wire protocol. Pinned control packets
+are rejected on UDP, plaintext TCP, and CA TLS without invoking authenticated
+UDP exchange processing.
 
 Exchange: `begin` -> `challenge` -> `request` -> `accepted|rejected`.
 Every message binds rotation ID, old and new fingerprints. Challenge also

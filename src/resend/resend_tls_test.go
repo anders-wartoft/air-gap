@@ -71,7 +71,6 @@ func baseResendConfig() TransferConfiguration {
 	config.resendFileName = ""
 	config.partitionStartValue = 0
 	config.partitionStopValue = 0
-	config.encryption = false
 	config.compressWhenLengthExceeds = 0
 	config.eps = -1
 	return config

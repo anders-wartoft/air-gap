@@ -9,6 +9,7 @@ Wants=network-online.target
 Type=simple
 User=airgap
 Group=airgap
+UMask=0027
 
 # Working directory for relative paths in config
 WorkingDirectory=/etc/airgap

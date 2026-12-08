@@ -2,7 +2,7 @@
 
 ## Overview
 
-Air-gap supports both UDP and TCP as transport protocols for sending messages between upstream and downstream. Both protocols support encryption, compression, fragmentation, and automatic retry logic. End-to-end recovery also requires gap detection and resend.
+Air-gap supports UDP and TCP for sending messages between upstream and downstream. Both protocols support compression, fragmentation, and automatic retry logic. Authenticated UDP provides encrypted UDP transport; TCP security is configured with TLS. End-to-end recovery also requires gap detection and resend.
 
 ## Transport Types
 
@@ -87,7 +87,6 @@ source=kafka
 bootstrapServers=kafka:9092
 topic=source-topic
 groupID=upstream-group
-publicKeyFile=certs/server.pem
 ```
 
 **downstream.properties with TCP:**
@@ -100,8 +99,11 @@ targetPort=1234
 transport=tcp
 bootstrapServers=kafka:9092
 topic=destination-topic
-privateKeyFiles=certs/private*.pem
 ```
+
+UDP encryption and sender authentication use authenticated UDP rather than
+the removed legacy payload-encryption settings. See
+[UDP sender authentication](UDP-Sender-Authentication.md).
 
 ## Reliability Features
 

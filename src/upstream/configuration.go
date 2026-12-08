@@ -2,7 +2,6 @@ package upstream
 
 import (
 	"bufio"
-	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -36,14 +35,8 @@ type TransferConfiguration struct {
 	groupID                             string                   // Kafka group ID
 	payloadSize                         uint16                   // Maximum Length of payload before fragmentations starts
 	from                                string                   // Start time for reading from Kafka
-	encryption                          bool                     // encryption on/off
-	key                                 []byte                   // symmetric key in use
-	newkey                              []byte                   // a new symmetric key, when successfully sent, copy the value to key
-	publicKey                           *rsa.PublicKey           // public key for encrypting the symmetric key
-	publicKeyFile                       string                   // file with the public key
 	udpAuth                             udpauth.Settings         // authenticated UDP sender settings
 	source                              string                   // source of the messages, kafka or random
-	generateNewSymmetricKeyEvery        int                      // seconds between key generation
 	logFileName                         string                   // log file name, redirect logging to a file from the console
 	sendingThreads                      []map[string]int         // array of objects with thread names and offsets
 	certFile                            string                   // Certificate to use to communicate with Kafka with TLS
@@ -115,7 +108,6 @@ func DefaultConfiguration() TransferConfiguration {
 	config.sourceID = "default"
 	config.source = "random"
 	config.logLevel = "INFO"
-	config.encryption = false
 	config.id = "default_upstream"
 	config.transport = "udp"
 	config.logFileName = ""
@@ -273,11 +265,18 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+			if err != nil {
+				return result, fmt.Errorf("%s: %w", fileName, err)
+			}
+			continue
+		}
 		if handled, err := result.udpAuth.Set(key, value); handled {
 			if err != nil {
 				return result, fmt.Errorf("%s: %w", fileName, err)
 			}
-			Logger.Infof(configApplied(key, value), "%s: %s", key, value)
+			logValue := result.udpAuth.LogValue(key)
+			Logger.Infof(configApplied(key, logValue), "%s: %s", key, logValue)
 			continue
 		}
 		if handled, err := result.setSourceSetting(key, value); handled {
@@ -369,9 +368,6 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 		case "from":
 			result.from = value
 			Logger.Infof(configApplied("from", value), "from: %s", value)
-		case "publicKeyFile":
-			result.publicKeyFile = value
-			Logger.Infof(configApplied("publicKeyFile", value), "publicKeyFile: %s", value)
 		case "source":
 			if value == "kafka" || value == "random" {
 				result.source = value
@@ -382,32 +378,6 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 		case "logLevel":
 			result.logLevel = strings.ToUpper(value)
 			Logger.Infof(configApplied("logLevel", result.logLevel), "logLevel: %s", result.logLevel)
-		case "encryption":
-			tmp, err := strconv.ParseBool(value)
-			if err != nil {
-				return result, fmt.Errorf("Error in config encryption. Illegal value: %s. Legal values are true or false", value)
-			} else {
-				result.encryption = tmp
-			}
-			var encryptionStr string
-			if result.encryption {
-				encryptionStr = "true"
-			} else {
-				encryptionStr = "false"
-			}
-			Logger.Infof(configApplied("encryption", encryptionStr), "encryption: %s", encryptionStr)
-		case "generateNewSymmetricKeyEvery": // second
-			tmp, err := strconv.Atoi(value)
-			if err != nil {
-				return result, fmt.Errorf("Error in config generateNewSymmetricKeyEvery. Illegal value: %s. Legal values are a four byte integer", value)
-			} else {
-				if tmp < 2 {
-					return result, fmt.Errorf("Error in config generateNewSymmetricKeyEvery. Illegal value: %s. Legal values are integer >= 2", value)
-				} else {
-					result.generateNewSymmetricKeyEvery = tmp
-					Logger.Infof(configApplied("generateNewSymmetricKeyEvery", tmp), "generateNewSymmetricKeyEvery: %d", tmp)
-				}
-			}
 		case "sendingThreads":
 			// Remove the old value for result.sendingThreads
 			result.sendingThreads = nil
@@ -697,12 +667,16 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.source", "environment"),
 	), "Checking configuration from environment variables...")
 	prefix := "AIRGAP_UPSTREAM_"
+	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
+		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
+	}
 	applied, err := config.udpAuth.ApplyEnvironment(prefix, os.LookupEnv, os.Getenv(prefix+"EMPTY_ENV_OVERRIDES") == "true")
 	if err != nil {
 		Logger.Fatal(configInvalid("udpAuth", "environment").Merge(logging.Err(err)), err)
 	}
 	for _, name := range applied {
-		Logger.Info(configOverride(name, name, os.Getenv(name)), "Overriding UDP authentication configuration with environment variable "+name)
+		value := config.udpAuth.LogEnvironmentValue(strings.TrimPrefix(name, prefix))
+		Logger.Info(configOverride(name, name, value), "Overriding UDP authentication configuration with environment variable "+name)
 	}
 	for _, setting := range tcpack.Environment {
 		if value, ok := envoverride.Lookup(prefix, setting.Name); ok {
@@ -809,20 +783,6 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	if from, ok := envoverride.Lookup(prefix, "FROM"); ok {
 		Logger.Info(configOverride("from", prefix+"FROM", from), "Overriding from with environment variable: "+prefix+"FROM"+" with value: "+from)
 		config.from = from
-	}
-	if encryption, ok := envoverride.Lookup(prefix, "ENCRYPTION"); ok {
-		Logger.Info(configOverride("encryption", prefix+"ENCRYPTION", encryption), "Overriding encryption with environment variable: "+prefix+"ENCRYPTION"+" with value: "+encryption)
-		config.encryption = encryption == "true"
-	}
-	if publicKeyFile, ok := envoverride.Lookup(prefix, "PUBLIC_KEY_FILE"); ok {
-		Logger.Info(configOverride("publicKeyFile", prefix+"PUBLIC_KEY_FILE", publicKeyFile), "Overriding publicKeyFile with environment variable: "+prefix+"PUBLIC_KEY_FILE"+" with value: "+publicKeyFile)
-		config.publicKeyFile = publicKeyFile
-	}
-	if generateNewSymmetricKeyEvery, ok := envoverride.Lookup(prefix, "GENERATE_NEW_SYMMETRIC_KEY_EVERY"); ok {
-		if generateNewSymmetricKeyEveryInt, err := strconv.Atoi(generateNewSymmetricKeyEvery); err == nil {
-			Logger.Info(configOverride("generateNewSymmetricKeyEvery", prefix+"GENERATE_NEW_SYMMETRIC_KEY_EVERY", generateNewSymmetricKeyEvery), "Overriding generateNewSymmetricKeyEvery with environment variable: "+prefix+"GENERATE_NEW_SYMMETRIC_KEY_EVERY"+" with value: "+generateNewSymmetricKeyEvery)
-			config.generateNewSymmetricKeyEvery = generateNewSymmetricKeyEveryInt
-		}
 	}
 	if logLevel, ok := envoverride.Lookup(prefix, "LOG_LEVEL"); ok {
 		Logger.Info(configOverride("logLevel", prefix+"LOG_LEVEL", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
@@ -1095,6 +1055,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 		}
 		key := kv[0]
 		value := kv[1]
+		if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+			if err != nil {
+				Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
+			}
+			continue
+		}
 		if handled, err := config.udpAuth.Set(key, value); handled {
 			if err != nil {
 				Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
@@ -1160,16 +1126,6 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			config.topicTranslations = value
 		case "from":
 			config.from = value
-		case "encryption":
-			config.encryption = strings.ToLower(value) == "true"
-		case "publicKeyFile":
-			config.publicKeyFile = value
-		case "generateNewSymmetricKeyEvery":
-			v, err := strconv.Atoi(value)
-			if err != nil || v < 0 {
-				Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", value), "Error parsing --generateNewSymmetricKeyEvery: %s", value)
-			}
-			config.generateNewSymmetricKeyEvery = v
 		case "logLevel":
 			config.logLevel = strings.ToUpper(value)
 		case "logFileName":
@@ -1382,7 +1338,18 @@ func validateUDPAuth(c TransferConfiguration) error {
 	if err := c.udpAuth.Validate(); err != nil {
 		return err
 	}
-	return c.udpAuth.CheckTransport(c.transport, c.encryption || c.publicKeyFile != "")
+	return c.udpAuth.CheckTransport(c.transport)
+}
+
+// CheckParameters loads a file and applies the startup parameter checks without
+// starting the service. Run it in a subprocess: validation failures can exit.
+func CheckParameters(fileName string) error {
+	conf, err := ReadParameters(fileName, DefaultConfiguration())
+	if err != nil {
+		return err
+	}
+	checkConfiguration(overrideConfiguration(conf))
+	return nil
 }
 
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
@@ -1404,14 +1371,8 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	}
 	if result.logFileName != "" {
 		// Check that the logFileName is a valid file name
-		file, err := os.OpenFile(result.logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
+		if err := logging.CheckLogFile(result.logFileName); err != nil {
 			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), logging.ErrorType(err)), "Cannot open log file '%s' for writing: %v", result.logFileName, err)
-		}
-		defer file.Close()
-		// Check that we can write to that file
-		if _, err := file.WriteString(""); err != nil {
-			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), logging.ErrorType(err)), "Cannot write to log file '%s': %v", result.logFileName, err)
 		}
 	}
 	if result.source != "kafka" && result.source != "random" {
@@ -1453,18 +1414,6 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 			Logger.Fatal(configInvalid("groupID", nil), "Missing required configuration: groupID")
 		}
 	}
-	if result.publicKeyFile != "" {
-		// Check that the name is a valid file name and that we can open and read from that file
-		file, err := os.OpenFile(result.publicKeyFile, os.O_RDONLY, 0644)
-		if err != nil {
-			Logger.Fatalf(configInvalid("publicKeyFile", result.publicKeyFile).With(logging.Str("file.path", result.publicKeyFile), logging.ErrorType(err)), "Cannot open public key file '%s' for reading: %v", result.publicKeyFile, err)
-		}
-		defer file.Close()
-		// Check that we can read from that file
-		if _, err := file.Stat(); err != nil {
-			Logger.Fatalf(configInvalid("publicKeyFile", result.publicKeyFile).With(logging.Str("file.path", result.publicKeyFile), logging.ErrorType(err)), "Cannot read from public key file '%s': %v", result.publicKeyFile, err)
-		}
-	}
 	if result.source != "kafka" && result.source != "random" {
 		Logger.Fatalf(configInvalid("source", result.source), "Unknown source %s. Legal values are 'kafka' or 'random'.", result.source)
 	}
@@ -1476,15 +1425,6 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 		} else {
 			Logger.Infof(configApplied("logLevel", tmp), "logLevel: %s", tmp)
 		}
-	}
-	if result.encryption {
-		Logger.Infof(configApplied("encryption", result.encryption), "encryption: %t", result.encryption)
-		if result.publicKeyFile == "" {
-			Logger.Fatalf(configInvalid("publicKeyFile", nil), "Missing required configuration: publicKeyFile")
-		}
-	}
-	if result.encryption && result.generateNewSymmetricKeyEvery < 2 {
-		Logger.Fatalf(configInvalid("generateNewSymmetricKeyEvery", result.generateNewSymmetricKeyEvery), "Error in config generateNewSymmetricKeyEvery. Illegal value: %d. Legal values are integer >= 2", result.generateNewSymmetricKeyEvery)
 	}
 	if len(result.sendingThreads) == 0 {
 		Logger.Fatalf(configInvalid("sendingThreads", result.sendingThreads), "Error in config sendingThreads. Illegal value: %v. Legal values are an array of objects", result.sendingThreads)
@@ -1725,13 +1665,9 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configApplied("payloadSize", config.payloadSize), "  payloadSize: %d", config.payloadSize)
 	Logger.Infof(configApplied("topicTranslations", config.topicTranslations), "  topicTranslations: %s", config.topicTranslations)
 	Logger.Infof(configApplied("from", config.from), "  from: %s", config.from)
-	Logger.Infof(configApplied("encryption", config.encryption), "  encryption: %t", config.encryption)
 	for _, key := range udpauth.Properties(udpauth.RoleSender) {
-		value, _ := config.udpAuth.Value(key)
+		value := config.udpAuth.LogValue(key)
 		Logger.Infof(configApplied(key, value), "  %s: %s", key, value)
-	}
-	if config.publicKeyFile != "" {
-		Logger.Infof(configApplied("publicKeyFile", config.publicKeyFile), "  publicKeyFile: %s", config.publicKeyFile)
 	}
 	Logger.Infof(configApplied("source", config.source), "  source: %s", config.source)
 	Logger.Infof(configApplied("eps", config.eps), "  eps: %f", config.eps)
@@ -1741,7 +1677,6 @@ func logConfiguration(config TransferConfiguration) {
 			config.udpPacingDatagramsPerSecond, config.udpPacingBytesPerSecond, config.udpPacingBurstDatagrams)
 	}
 
-	Logger.Infof(configApplied("generateNewSymmetricKeyEvery", config.generateNewSymmetricKeyEvery), "  generateNewSymmetricKeyEvery: %d seconds", config.generateNewSymmetricKeyEvery)
 	if len(config.sendingThreads) > 0 {
 		for i, thread := range config.sendingThreads {
 			for name, offset := range thread {

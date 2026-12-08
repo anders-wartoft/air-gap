@@ -32,7 +32,6 @@ func TestTCPRetryAndTransportStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			config = DefaultConfiguration()
 			config.transport = "tcp"
-			config.encryption = false
 			config.payloadSize = 1500
 			config.tcpRetryTimes = tc.retryTimes
 			config.tcpRetryInterval = 1
@@ -74,7 +73,6 @@ func FuzzKafkaHandler(f *testing.F) {
 	f.Fuzz(func(t *testing.T, time_in int64, id string, time_in2 int64, received []byte, compressWhenLengthExceeds int) {
 		config.payloadSize = 65507
 		config.compressWhenLengthExceeds = compressWhenLengthExceeds
-		config.encryption = false
 		config.filter = nil
 		time_unix := time.UnixMicro(time_in)
 		time_unix2 := time.UnixMicro(time_in2)

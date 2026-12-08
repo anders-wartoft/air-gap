@@ -172,6 +172,11 @@ set -o allexport
 source "$MANIFEST"
 set +o allexport
 
+if [[ -n "${TC_RETIRED_REASON-}" ]]; then
+    echo "TC-${TC_ID} is retired: ${TC_RETIRED_REASON}" >&2
+    exit 2
+fi
+
 # Standalone cases own their isolated stack and verdict, without Kafka/LG.
 if [[ -n "${TC_RUNNER-}" ]]; then
     if [[ "$ROLE" != all ]] || ((${#EXTRA_PROFILES[@]})); then

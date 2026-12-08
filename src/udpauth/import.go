@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"sitia.nu/airgap/src/kafka"
 )
 
 // ImportRecordName is the durable import record kept in each destination.
@@ -169,7 +171,7 @@ type stagedKey struct {
 }
 
 // scanStaging identifies staged certificates and keys by content.
-func scanStaging(staging string, rep *ImportReport) ([]stagedChain, []stagedKey, error) {
+func scanStaging(staging string, rep *ImportReport, passwordFile string) ([]stagedChain, []stagedKey, error) {
 	entries, err := os.ReadDir(staging)
 	if err != nil {
 		return nil, nil, err
@@ -208,16 +210,29 @@ func scanStaging(staging string, rep *ImportReport) ([]stagedChain, []stagedKey,
 			case strings.HasSuffix(block.Type, "PRIVATE KEY"):
 				one := pem.EncodeToMemory(block)
 				key, err := parsePrivateKey(one)
+				encrypted := errors.Is(err, errEncryptedKey)
+				if encrypted {
+					decrypted, decryptErr := kafka.DecryptPrivateKeyPEM(one, passwordFile)
+					if decryptErr != nil {
+						rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: %v", path, decryptErr))
+						continue
+					}
+					key, err = parsePrivateKey(decrypted)
+				}
 				if err != nil {
 					rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: %v", path, err))
 					continue
 				}
-				der, err := x509.MarshalPKCS8PrivateKey(key)
-				if err != nil {
-					rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: %v", path, err))
-					continue
+				publishedKey := one
+				if !encrypted {
+					der, err := x509.MarshalPKCS8PrivateKey(key)
+					if err != nil {
+						rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: %v", path, err))
+						continue
+					}
+					publishedKey = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 				}
-				keys = append(keys, stagedKey{path: path, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})})
+				keys = append(keys, stagedKey{path: path, key: key, pem: publishedKey})
 			}
 		}
 		if !found {
@@ -242,16 +257,20 @@ func certChainPEM(chain []*x509.Certificate) []byte {
 // ImportIdentity imports staged certificate/key pairs for dn from
 // <dest>/import into dest.
 func ImportIdentity(dest string, dn DN, now time.Time) (ImportReport, error) {
-	return runImport(dest, func(leafDN DN) bool { return leafDN.Equal(dn) }, true)
+	return importIdentity(dest, dn, now, "")
+}
+
+func importIdentity(dest string, dn DN, now time.Time, passwordFile string) (ImportReport, error) {
+	return runImport(dest, func(leafDN DN) bool { return leafDN.Equal(dn) }, true, passwordFile)
 }
 
 // ImportPublic imports staged public certificates accepted by allow from
 // <dest>/import into dest. Private keys are never published.
 func ImportPublic(dest string, allow func(DN) bool, now time.Time) (ImportReport, error) {
-	return runImport(dest, allow, false)
+	return runImport(dest, allow, false, "")
 }
 
-func runImport(dest string, allow func(DN) bool, withKey bool) (ImportReport, error) {
+func runImport(dest string, allow func(DN) bool, withKey bool, passwordFile string) (ImportReport, error) {
 	var rep ImportReport
 	staging := filepath.Join(dest, ImportDirName)
 	if _, err := os.Stat(staging); os.IsNotExist(err) {
@@ -273,7 +292,7 @@ func runImport(dest string, allow func(DN) bool, withKey bool) (ImportReport, er
 	if err != nil {
 		return rep, err
 	}
-	chains, keys, err := scanStaging(staging, &rep)
+	chains, keys, err := scanStaging(staging, &rep, passwordFile)
 	if err != nil {
 		return rep, err
 	}
@@ -302,7 +321,7 @@ func runImport(dest string, allow func(DN) bool, withKey bool) (ImportReport, er
 				}
 			}
 			if key == nil {
-				rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: no matching unencrypted private key staged", sc.path))
+				rep.Rejected = append(rep.Rejected, fmt.Sprintf("%s: no matching usable private key staged", sc.path))
 				continue
 			}
 		}
@@ -322,9 +341,9 @@ func runImport(dest string, allow func(DN) bool, withKey bool) (ImportReport, er
 			}
 		}
 		if withKey {
-			if existing, err := os.ReadFile(keyPath); err == nil {
+			if _, err := os.ReadFile(keyPath); err == nil {
 				keyExists = true
-				if k, err := parsePrivateKey(existing); err != nil || !keyMatches(k, leaf) {
+				if k, err := loadIdentityPrivateKey(keyPath, passwordFile); err != nil || !keyMatches(k, leaf) {
 					conflict = keyPath + " exists with a different key"
 				}
 			}

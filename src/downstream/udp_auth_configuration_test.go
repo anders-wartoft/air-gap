@@ -2,6 +2,7 @@ package downstream
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,41 @@ const validDownstreamUDPAuth = "udpAuthEnabled=true\n" +
 	"udpAuthIdentityDir=/etc/airgap/udp-auth/identity\n" +
 	"udpAuthSenderTrustMode=ca\n" +
 	"udpAuthSenderTrustDir=/etc/airgap/udp-auth/ca\n"
+
+func TestRemovedUDPEncryptionConfiguration(t *testing.T) {
+	if mode, value, ok := strings.Cut(os.Getenv("AIRGAP_TEST_REMOVED_UDP"), ":"); ok {
+		c := defaultConfiguration()
+		switch mode {
+		case "file":
+			if _, err := readConfigurationFile(writeDownstreamProperties(t, "encryption="+value+"\n"), c, false); err != nil {
+				t.Fatal(err)
+			}
+		case "env":
+			overrideConfiguration(c)
+		case "cli":
+			parseCommandLineOverrides([]string{"--encryption=" + value}, c)
+		}
+		return
+	}
+	for _, mode := range []string{"file", "env", "cli"} {
+		for _, value := range []string{"true", "false"} {
+			t.Run(mode+"/"+value, func(t *testing.T) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestRemovedUDPEncryptionConfiguration$")
+				cmd.Env = append(os.Environ(), "AIRGAP_TEST_REMOVED_UDP="+mode+":"+value)
+				if mode == "env" {
+					cmd.Env = append(cmd.Env, "AIRGAP_DOWNSTREAM_ENCRYPTION="+value)
+				}
+				out, err := cmd.CombinedOutput()
+				if value == "true" && (err == nil || !strings.Contains(string(out), "removed legacy")) {
+					t.Fatalf("active legacy setting must fail with migration guidance: %v\n%s", err, out)
+				}
+				if value == "false" && err != nil {
+					t.Fatalf("inert legacy setting must remain compatible: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
 
 func TestUDPAuthRejectsInvalidTrustMode(t *testing.T) {
 	for _, strict := range []bool{false, true} {
@@ -62,19 +98,16 @@ func TestUDPAuthValidation(t *testing.T) {
 	if err := validateUDPAuth(defaultConfiguration()); err != nil {
 		t.Fatalf("default configuration must validate: %v", err)
 	}
-	load := func(extra string) TransferConfiguration {
-		c, err := readConfigurationFile(writeDownstreamProperties(t, validDownstreamUDPAuth+extra), defaultConfiguration(), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
 	for name, tc := range map[string]struct{ extra, want string }{
 		"legacy encryption": {"privateKeyFiles=/etc/airgap/keys/*.pem\n", "legacy"},
 		"tcp transport":     {"transport=tcp\n", "transport=tcp"},
 		"pin with CRL":      {"udpAuthSenderTrustMode=pin\nudpAuthSenderAllowlistFile=/a\nudpAuthCRLDir=/crl\n", "udpAuthCRLDir"},
 	} {
-		if err := validateUDPAuth(load(tc.extra)); err == nil || !strings.Contains(err.Error(), tc.want) {
+		c, err := readConfigurationFile(writeDownstreamProperties(t, validDownstreamUDPAuth+tc.extra), defaultConfiguration(), true)
+		if err == nil {
+			err = validateUDPAuth(c)
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: want error containing %q, got %v", name, tc.want, err)
 		}
 	}

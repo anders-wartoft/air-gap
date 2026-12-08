@@ -107,7 +107,6 @@ source=kafka
 bootstrapServers=kafka:9092
 topic=source
 groupID=tc43
-encryption=false
 payloadSize=1400
 kafkaRetryInterval=500
 EOF2

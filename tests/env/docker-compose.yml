@@ -482,8 +482,8 @@ services:
       # retries/buffers rather than losing events. See entrypoint.sh.
       STARTUP_DELAY: ${DOWNSTREAM_STARTUP_DELAY:-0}
     command: ["downstream"]
-    # TC-6 observes the local socket before allowing upstream's initial key send.
-    # No packet, connection or ICMP response crosses the simulated diode.
+    # TC-6's legacy encryption phase is retired. The listener check remains
+    # available to other fixtures that need startup ordering.
     healthcheck:
       disable: ${DOWNSTREAM_UDP_HEALTHCHECK_DISABLED:-true}
       test: ["CMD-SHELL", "ss -H -uln 'sport = :1234' | grep -q ."]

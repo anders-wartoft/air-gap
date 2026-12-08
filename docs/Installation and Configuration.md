@@ -29,11 +29,76 @@ This builds upstream, downstream, and the deduplication Java application.
 - Copy and edit example configs in `config/` and `config/testcases/`.
 - See below for details.
 
-5\. **Generate keys for encryption (optional):**
+5\. **Configure authenticated UDP (optional):**
 
-- See README.md section "Keys" for key generation commands.
+- For UDP encryption and sender authentication, use
+  [`udpAuthEnabled`](UDP-Sender-Authentication.md) and provision the required
+  identity, recipient, and trust material.
 
 ## Configuration
+
+### Interactive configuration
+
+Build the current wizard with `go build -o airgap-configure ./src/cmd/airgap-configure`,
+then run `./airgap-configure DIRECTORY` (optionally with `--minimal`).
+Rebuild/redeploy the wizard when upgrading; an older executable still shows
+the old questions.
+
+Each question explains its purpose, shows an example, and lists permitted
+choices or numeric limits where applicable. Invalid answers are re-prompted.
+Timestamps require RFC 3339 with a timezone, such as `2026-01-02T03:04:05Z`;
+Kafka addresses use `host:port`, not a URL. Hash examples include `sha256`,
+`SHA384`, `SHA512`, `SHA3-256`, `SHA3-384`, and `SHA3-512`; `none` disables hashing.
+Use `otel` log output to retain structured integrity fields for verification.
+After saving, the wizard runs upstream, resend, downstream and create's actual
+startup parameter checks against both generated file formats, without starting
+services. It reports every failed file, keeps the saved files, and exits nonzero
+if any check fails. Inherited `AIRGAP_*` environment variables are ignored so that
+the checks validate the saved values. Dedup receives the wizard's validation
+only; it has no standalone startup parameter checker.
+
+These are local parameter checks, not connectivity tests or a complete
+certificate/deployment check. They may open/create configured log and output
+files and can fail when host-specific paths are absent on the configuration
+machine. Check certificates, permissions and connectivity on each component
+host. To repeat a component's parameter checks there, use
+`airgap-configure --check-config upstream upstream-1.properties` (or its `.env`
+file; also supports `resend`, `downstream` and `create`).
+
+Enter accepts the bracketed default, `-` clears an optional value, and Esc
+returns to the previous question. Resend inherits upstream's network-interface,
+destination-address, source-topic list and Kafka connection answers as defaults; create inherits
+downstream's Kafka connection answers. Existing different answers are preserved.
+Downstream's bind address defaults to upstream's destination address. Override
+it if that destination is a NAT/virtual address rather than a local downstream
+address, or use `0.0.0.0` to listen on all IPv4 interfaces.
+The obsolete UDP encryption and partition-range questions are no longer asked.
+Existing partition-range settings are retained for compatibility, not silently
+reset.
+
+#### Kafka TLS certificate provisioning
+
+For mutual TLS, ask your CA to issue a currently valid PEM client certificate
+with `basicConstraints=CA:FALSE`, `keyUsage=digitalSignature`, and
+`extendedKeyUsage=clientAuth`. Its subject DN must follow the Kafka
+administrator's principal/ACL policy. Put intermediate certificates after the
+leaf certificate in `certFile`, and configure the matching private key in
+`keyFile`. Prefer an encrypted key, with its passphrase stored in the local
+file named by `keyPasswordFile`; never enter the passphrase into the wizard.
+Kafka must trust the client certificate's issuing CA.
+
+Set `caFile` to the CA bundle that verifies the Kafka brokers. Their server
+certificates need `serverAuth` and SANs matching their advertised DNS names or
+IP addresses. The current Kafka client implementation requires `certFile`,
+`keyFile` and `caFile` together; a CA-only TLS configuration is not supported.
+Leave all three empty only when intentionally using plaintext Kafka. Paths are
+local to each component host; prefer absolute paths such as
+`/etc/stream/certs/client.crt`, not `etc/stream/certs/client.crt`.
+
+UDP authentication certificates follow a different policy: non-CA P-256,
+`keyUsage=keyAgreement`, and no restricted EKU (or `anyExtendedKeyUsage`).
+A Kafka `clientAuth`-only certificate cannot be reused as a UDP identity.
+See [UDP sender authentication](UDP-Sender-Authentication.md).
 
 ### Transport Selection
 
@@ -59,8 +124,6 @@ source=kafka
 bootstrapServers=192.168.153.138:9092
 topic=transfer
 groupID=test
-publicKeyFile=certs/server2.pem
-generateNewSymmetricKeyEvery=500
 mtu=auto
 ```
 
@@ -121,11 +184,14 @@ targetPort=1234
 transport=tcp          # Use TCP instead of UDP (optional, defaults to UDP)
 bootstrapServers=192.168.153.138:9092
 topic=log
-privateKeyFiles=certs/private*.pem
 target=kafka
 mtu=auto
 clientId=downstream
 ```
+
+UDP encryption and sender authentication are configured through authenticated
+UDP, not legacy UDP key-file settings. See
+[Encryption.md](Encryption.md) for compatibility behavior.
 
 For TCP with environment variable:
 
@@ -144,8 +210,8 @@ CLEAN_TOPIC=dedup
 GAP_TOPIC=gaps
 BOOTSTRAP_SERVERS=192.168.153.148:9092
 STATE_DIR_CONFIG=/tmp/dedup_state_16_1/
-WINDOW_SIZE=10000
-MAX_WINDOWS=10000
+WINDOW_SIZE=5000000
+MAX_WINDOWS=5200
 GAP_EMIT_INTERVAL_SEC=60
 PERSIST_INTERVAL_MS=10000
 APPLICATION_ID=dedup-gap-app

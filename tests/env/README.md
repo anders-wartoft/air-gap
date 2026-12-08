@@ -216,7 +216,8 @@ also emitted through pipes such as `tee`; set `NO_COLOR=1` for plain output.
 disables color even when forced. The retained overview is always plain text.
 
 With `--log-dir`, `overview.log` in that directory is updated immediately with
-the selected worker count, testcase `RUNNING` entries, and the same per-testcase
+the selected worker count, testcase `RUNNING`/`SKIP` headings with short captions
+from each manifest's `TC_TITLE`, and the same per-testcase
 path results as they finish, including runtimes, skip reasons and failed-case
 log names. The final chain summary and batch totals are also appended. It is
 plain text and overwritten when a new batch starts, just like the per-case logs.

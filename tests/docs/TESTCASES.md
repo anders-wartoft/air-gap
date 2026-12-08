@@ -466,7 +466,7 @@ Verify that logs can flow unencrypted across the air-gap.
 
 * Kafka upstream topic `transfer`.
 * `upstream-airgap-3.properties` sets `source=kafka`, `logLevel=DEBUG` and
-  `generateNewSymmetricKeyEvery=50` but `encryption=false` by omission. The
+  uses the default UDP transport without legacy encryption settings. The
   committed file now has `logFileName=` commented out so the Docker
   container doesn't fatal on a missing `./tmp/` dir on startup.
 * `tests/env/testcases/03.env` points the downstream at
@@ -776,8 +776,6 @@ one at a time:
 1. Add `AIRGAP_UPSTREAM_TOPIC=transfer` → fails with "Missing: groupID".
 1. Add `AIRGAP_UPSTREAM_GROUP_ID=test` → now the configuration validates and
    upstream boots.
-1. Optional: `AIRGAP_UPSTREAM_GENERATE_NEW_SYMMETRIC_KEY_EVERY=100` to
-   observe the override logging.
 1. Optional: `AIRGAP_UPSTREAM_TARGET_PORT=1234`.
 1. To switch Kafka to TLS (reusing the dual listener from this env):
 
@@ -816,82 +814,18 @@ variables with no properties file.
 
 ---
 
-## TC-6 — Encryption across the diode
+## TC-6 — Legacy UDP encryption (retired)
 
-Verify that the UDP payload between upstream and downstream can be hidden
-via the symmetric-key encryption scheme.
+This testcase is retired because the unauthenticated UDP encryption mechanism
+it exercised has been removed. The batch runner skips TC-6 with an explicit
+retirement reason; do not use its old configurations as deployment examples.
+For current UDP encryption and sender authentication, run
+[TC-60](#tc-60--authenticated-udp-sender-authentication) and configure
+`udpAuthEnabled` as described in
+[UDP sender authentication](../../docs/UDP-Sender-Authentication.md).
 
-* Covers: REQ-7a
-* Implemented in: 0.1.2-SNAPSHOT
-* Runner: `./run-testcase.sh 6`
-
-**Setup.**
-
-Five terminals plus two Kafka clusters. In the Docker environment:
-
-* Terminal 1: Kafka console producer against the upstream.
-* Terminal 2: air-gap upstream (`upstream-airgap-6.properties` sets
-  `encryption=true`, `publicKeyFile=certs/server2.pem`).
-* Terminal 3: `tcpdump -Ai any port 1234` (as root).
-* Terminal 4: air-gap downstream (`downstream-airgap-6.properties`,
-  `privateKeyFiles=certs/private*.pem`).
-* Terminal 5: Kafka console consumer against the downstream.
-
-**Chain run (Docker — automated).**
-
-Encryption rides on top of TC-4's TLS pipeline — same CA asymmetry
-applies (upstream cluster → `testenv-ca.crt`, downstream cluster →
-`kafka-ca.crt`). LG producer writes plaintext to `kafka-upstream[transfer]`,
-upstream-airgap-6 reads over TLS and sends **encrypted UDP** to
-downstream-airgap-6 (symmetric key exchanged via the downstream's public
-key), downstream
-decrypts, writes to `kafka-downstream[transfer]` over TLS, LG sink reads
-plaintext for the counter verdict.
-
-Manifest knobs in `tests/env/testcases/06.env`:
-
-* `UPSTREAM_A_CONFIG=/airgap/config/testcases/upstream-airgap-6-docker.properties`
-  — identical to the bare-metal `upstream-airgap-6.properties` plus
-  `caFile=certs/kafka/ssl/testenv-ca.crt` and `payloadSize=1400` (auto is
-  unreliable inside containers).
-* `DOWNSTREAM_CONFIG=/airgap/config/testcases/downstream-airgap-6-docker.properties`
-  — `targetIP=0.0.0.0`, `mtu=1500`, `caFile=certs/tmp/kafka-ca.crt`.
-* `UPSTREAM_A_BOOTSTRAP` / `DOWNSTREAM_BOOTSTRAP` override to the SSL
-  9094/8094 ports.
-* `LG_PRODUCER_CONFIG=/airgap/config/testcases/upstream-lg-6.properties`
-  (now topic=transfer and sitia.nu brokers — a stale 192.168.* broker and
-  topic=upstream had leaked into the committed file in the past).
-* `LG_SINK_CONFIG=/airgap/config/testcases/downstream-lg-6-docker.properties`.
-* `DOWNSTREAM_UDP_HEALTHCHECK_DISABLED=false`,
-  `UPSTREAM_A_DOWNSTREAM_CONDITION=service_healthy`,
-  `UPSTREAM_A_DOWNSTREAM_REQUIRED=true` — Compose checks the
-  bound UDP socket on port 1234 inside downstream's container before
-  starting upstream, so the initial encryption-key exchange cannot race
-  downstream's listener startup. The check sends no packets and uses no
-  connection, acknowledgement or ICMP from downstream to upstream. It is
-  test-harness orchestration only; production's one-way diode behavior is
-  unchanged. Other testcases retain their existing startup ordering.
-  If the socket never becomes ready, Compose fails startup after 60 failed
-  checks (one-second interval, three-second timeout per check), and the
-  runner prints the captured startup error.
-  For split-host `up-only` runs the dependency remains optional; start
-  downstream separately first, as in the interactive procedure below.
-* `LG_STARTUP_DELAY=15` retains the Kafka consumer-group grace period;
-  this delay does not control the initial key exchange.
-* `EXPECTED_DUPLICATES=0`, `TC_DRAIN_SECONDS=20` (extra slack for final
-  events to drain). This case verifies encrypted delivery, not key rotation.
-
-Expected chain verdict:
-
-```text
-✅ testcase 6 PASS
-─── testcase 6 verdict ───
-  sent      : 1000
-  received  : 1000 unique
-  duplicates: 0
-  missing   : 0
-  result    : PASS (1000/1000 received, 0 missing, 0 duplicate)
-```
+The Kafka TLS portions of the old test remain covered by TC-4. TCP/TLS and
+Kafka TLS configuration are unchanged.
 
 The chain run can't visually verify "payload is not plaintext on the
 wire" — that's what the bare-metal tcpdump step below is for. A `PASS`
@@ -1158,15 +1092,20 @@ custom upstream template if needed.
 A logrotate rule for downstream-owned logs can use:
 
 ```text
-sharedscripts
-postrotate
-    /usr/bin/systemctl reload stream-downstream@tcp.service stream-downstream@udp.service
-endscript
+/var/log/airgap/*.log {
+    create 0640 airgap airgap
+    sharedscripts
+    postrotate
+        /usr/bin/systemctl reload stream-downstream@tcp.service stream-downstream@udp.service
+    endscript
+}
 ```
 
 Include only instances expected to be running and use their actual unit
 names; use `airgap-downstream@...` for the packaged templates. The command
 does not start inactive services and does not suppress reload failures.
+Keep the log directory mode at `0750`; set the `create` owner and group to the
+identity used by the service.
 
 To verify on a systemd host, record each instance's `MainPID`, rotate its
 configured log file, then issue `systemctl reload`. Confirm that the PID
@@ -2463,8 +2402,8 @@ and `--to`.
 
 ## TC-15 — Payload compression
 
-Verify that payload between upstream and downstream can be compressed when
-longer than a configurable threshold, including over an encrypted channel.
+Verify that payloads are compressed when they exceed a configurable threshold.
+This testcase checks compression only; it does not test encryption.
 
 * Covers: REQ-30
 * Implemented in: 0.1.5-SNAPSHOT
@@ -2472,155 +2411,54 @@ longer than a configurable threshold, including over an encrypted channel.
 
 **Setup.**
 
-Dedup is not needed; the test focuses on wire format.
-
-* `upstream-airgap-15.properties` sets `compressWhenLengthExceeds=100`.
-* `upstream-airgap-15b.properties` additionally sets `encryption=true`.
+Dedup is not needed; the test focuses on wire format. The upstream fixture sets
+`compressWhenLengthExceeds=100`.
 
 **Chain run (Docker — real tcpdump capture, automated).**
 
-Unlike the dedup-focused chain tests, TC-15 is fundamentally about the
-WIRE FORMAT, not event counters — so the chain variant does a REAL
-`tcpdump` capture on the `downstream` container and asserts on its
-content, the same way the manual procedure does by eye.
+The chain variant captures UDP traffic on the downstream container and checks
+both what is visible on the wire and the decompressed content in Kafka. It runs
+two phases:
 
-Config files (all under [config/testcases/](../../config/testcases)):
+| Phase | Message length | Expected wire content | Expected Kafka content |
+| --- | --- | --- | --- |
+| A | short (<100 B) | plaintext visible (below threshold, not compressed) | plaintext |
+| B | long (>100 B) | plaintext absent (gzip-compressed) | plaintext (decompressed) |
 
-* [upstream-airgap-15-docker.properties](../../config/testcases/upstream-airgap-15-docker.properties)
-  — `compressWhenLengthExceeds=100`, no encryption.
-* [upstream-airgap-15b-docker.properties](../../config/testcases/upstream-airgap-15b-docker.properties)
-  — same, plus `encryption=true` + `publicKeyFile=certs/server2.pem`
-  (mirrors TC-6's encryption pattern).
-* [downstream-airgap-15-docker.properties](../../config/testcases/downstream-airgap-15-docker.properties)
-  — binds `0.0.0.0:1234`, no topic translation, `privateKeyFiles=certs/private*.pem`
-  so it can decrypt the symmetric-key exchange in the encrypted sub-phase.
-* `upstream-lg-15.properties` / `upstream-lg-15b.properties` are reused
-  as-is (short vs. long message content) — they only talk to Kafka, so
-  no Docker-specific networking fields need overriding.
+The former encrypted Phase C was retired with legacy UDP encryption. This is
+not a plaintext substitute for an encryption test. Authenticated UDP encryption
+is covered by [TC-60](#tc-60--authenticated-udp-sender-authentication).
 
-[tests/env/Dockerfile](../env/Dockerfile) now installs `tcpdump` (added
-alongside the existing `iproute`/`iputils`/`procps-ng` diagnostics) so
-[tc15-compression-test.sh](../env/tc15-compression-test.sh) can
-`docker exec` into the `downstream` container and capture its own wire
-traffic directly — no extra sniffer container or `network_mode` tricks
-needed, since the capture happens on the exact interface that already
-terminates the UDP socket.
+`tc15-compression-test.sh` is the `POST_DRAIN_SCRIPT` body. The manifest's
+`LG_PRODUCER_CONFIG` is only a quick auto-exit anchor; the hook runs fresh
+short- and long-message producers and checks each capture plus the contents of
+`kafka-downstream[transfer]`. The wire test requires `tcpdump` in the downstream
+container. The matching `-docker` fixtures are under
+[config/testcases/](../../config/testcases); no encryption keys or settings are
+used by TC-15.
 
-`tc15-compression-test.sh` is the `POST_DRAIN_SCRIPT` body. The
-manifest's `LG_PRODUCER_CONFIG` (a short-message burst) is only a quick
-auto-exit ANCHOR so `run-testcase.sh` has something to wait on — it is
-**not** what gets captured or asserted on. The real test runs entirely
-inside the hook, as three self-contained sub-phases, each: start a
-`tcpdump` capture on `downstream`, run a *fresh* one-shot `lg-producer`
-burst with known content, stop the capture, then check both (a) what
-is/isn't visible on the wire and (b) what `kafka-downstream[transfer]`
-ends up holding:
-
-| Phase | Message length | Encryption | Expected wire content | Expected Kafka content |
-| --- | --- | --- | --- | --- |
-| A | short (<100 B) | no | **plaintext visible** (under threshold, not compressed) | plaintext |
-| B | long (>100 B) | no | plaintext **absent** (gzip-compressed) | plaintext (decompressed) |
-| C | long (>100 B) | yes | plaintext **absent** (ciphertext) | plaintext (decrypted + decompressed) |
-
-Phase A and B use the SAME long-running `upstream-a` (no restart needed
-— only the LG producer's message content changes). Phase C swaps
-`upstream-a` to the encrypted config via `docker compose up -d
---force-recreate --no-deps upstream-a` (same technique as TC-10's
-phase-2 swap, done manually here since this test needs it mid-script
-rather than as the one post-producer swap `UPSTREAM_A_PHASE2_CONFIG`
-supports), then waits `TC15_ENCRYPTION_SETTLE_SECONDS` (8s) for the
-symmetric-key exchange to complete before capturing.
-
-The wire-content check greps the capture for a substring that's unique
-to ONLY one of the two LG message templates (`upstream-lg-15.properties`
-contains "should not be longer"; `upstream-lg-15b.properties` contains
-"To get the message longer" — picked so phase B/C's long-message grep
-can't accidentally match on a leftover short-message string from an
-earlier phase). The Kafka-content check reads
-`kafka-downstream[transfer]` from the beginning each time (the topic
-accumulates across phases, which is fine — each check just needs to
-find ITS OWN phase's marker somewhere in the full history).
-
-Manifest knobs in [testcases/15.env](../env/testcases/15.env):
-
-* `TC_PROFILES=""` — no dedup, no dual upstream.
-* `UPSTREAM_A_CONFIG`, `DOWNSTREAM_CONFIG` → the `-docker` variants
-  (unencrypted to start; phase C swaps mid-script).
-* `LG_PRODUCER_CONFIG` → the anchor burst (reused bare-metal file).
-* `TC_DRAIN_SECONDS=2` — short, since there's no dedup REBALANCING race
-  to wait out here.
-* `POST_DRAIN_SCRIPT=tc15-compression-test.sh`, plus
-  `TC15_SHORT_LG_CONFIG`, `TC15_LONG_LG_CONFIG`,
-  `TC15_ENCRYPTED_UPSTREAM_CONFIG`, `TC15_CAPTURE_SECONDS=3`,
-  `TC15_ENCRYPTION_SETTLE_SECONDS=8`.
-
-**A quirk worth knowing:** because no `LG_SINK_CONFIG` is set (Kafka
-content is checked directly with `kafka-console-consumer` instead),
-`run-testcase.sh`'s generic sink-log parser falls back to treating the
-LG **producer's own** "Number of unique received numbers" line (its
-internal self-duplicate-check, not a real receive count) as the sink
-summary. That prints a `testcase 15 verdict: PASS (100/100 received, 0
-missing, 0 duplicate)` block that looks like a real counter check but
-is actually vacuous (the anchor burst compared against itself). The
-REAL pass/fail signal is the `tc15-compression-test.sh` output and its
-exit code — look for the `tc15: ─── PASS ───` / `FAIL` line, not the
-generic verdict block above it.
-
-Expected chain output (abbreviated):
-
-```text
-─── post-drain hook: tc15-compression-test.sh ───
-
-tc15: ═══ Phase A: short messages (<100 bytes), no encryption — expect PLAINTEXT on the wire ═══
-tc15: phaseA wire state: PRESENT (expected PRESENT — short payloads stay under compressWhenLengthExceeds=100, so they're sent as plain text)
-tc15: phaseA: kafka-downstream[transfer] contains the expected plaintext ✓
-
-tc15: ═══ Phase B: long messages (>100 bytes), no encryption — expect NO plaintext on the wire (compressed) ═══
-tc15: phaseB wire state: ABSENT (expected ABSENT — payloads over compressWhenLengthExceeds=100 are gzip-compressed before sending)
-tc15: phaseB: kafka-downstream[transfer] contains the expected plaintext ✓
-
-tc15: ═══ Phase C: long messages (>100 bytes), WITH encryption — expect NO plaintext on the wire (ciphertext) ═══
-tc15: swapping upstream-a to /airgap/config/testcases/upstream-airgap-15b-docker.properties
-tc15: settling 8s for the symmetric-key exchange to complete
-tc15: phaseC wire state: ABSENT (expected ABSENT — ciphertext, plus still compressed underneath)
-tc15: phaseC: kafka-downstream[transfer] contains the expected plaintext ✓
-
-tc15: ─── PASS: compression respects the length threshold, and downstream round-trips plaintext correctly with and without encryption ───
-
-✅ testcase 15 PASS
-```
+A quirk worth knowing: because no `LG_SINK_CONFIG` is set (Kafka content is
+checked directly with `kafka-console-consumer` instead), `run-testcase.sh`'s
+generic sink-log parser falls back to treating the LG producer's own
+"Number of unique received numbers" line as the sink summary. The real pass/fail
+signal is the post-drain hook's output and exit code, not that generic verdict.
 
 **Procedure (bare-metal / interactive).**
 
-1. Start LogGenerator-cmd on the downstream `transfer`
-   (`downstream-lg-15.properties`): `Subscribed to topic transfer`.
-1. Start air-gap downstream (`downstream-airgap-15.properties`).
-1. Start air-gap upstream (`upstream-airgap-15.properties`).
-1. Start tcpdump: `tcpdump -Ai any port 1234`.
-1. Start a Kafka console consumer on the downstream `transfer`.
-1. **Short logs (<100 bytes):** generate with `upstream-lg-15.properties`.
-   tcpdump shows plain text on the wire; console-consumer shows the
-   messages.
-1. **Long logs (>100 bytes):** generate with `upstream-lg-15b.properties`.
-   tcpdump output must **not** show the plain text (compressed on the
-   wire). The console-consumer still shows the plain-text messages
-   (decompressed by downstream before publishing).
-1. **Encrypted + compressed:** stop upstream and start it again with
-   `upstream-airgap-15b.properties`.
-1. Repeat the long-log generation. tcpdump shows ciphertext; console-consumer
-   still decodes to plain text:
-
-   ```text
-   This is the test message and it should be longer than 100 bytes.
-   To get the message longer than 100 bytes, we add more text. TEST_1
-   ...
-   ```
+1. Start a consumer on downstream `transfer` and start the UDP downstream.
+2. Start the upstream with `compressWhenLengthExceeds=100` and capture UDP
+   traffic with `tcpdump -Ai any port 1234`.
+3. Send short messages and verify they remain visible on the wire.
+4. Send long messages and verify their plaintext is absent from the capture,
+   while the downstream Kafka consumer receives the original message.
+5. For encrypted UDP behavior, run TC-60 instead; the retired legacy-encryption
+   phase is not performed.
 
 **What it proves.**
 
-Compression is applied to payloads above the configured length regardless of
-whether the channel is encrypted. The receiver decompresses before writing to
-Kafka.
+Compression is applied to payloads above the configured length. The receiver
+decompresses before writing to Kafka. TC-15 does not claim that compression
+provides encryption or sender authentication.
 
 ---
 
@@ -2768,8 +2606,8 @@ gaps; the point here is TLS connectivity, not gap detection.
 Config files (all under [config/testcases/](../../config/testcases)):
 
 * [upstream-airgap-17-docker.properties](../../config/testcases/upstream-airgap-17-docker.properties)
-  — TLS to `kafka-upstream.sitia.nu:9094,:8094`, no UDP encryption
-  (`encryption=false` — that's TC-6's concern, not this one).
+  — TLS to `kafka-upstream.sitia.nu:9094,:8094`; this testcase does not
+  configure authenticated UDP.
 * [downstream-airgap-17-docker.properties](../../config/testcases/downstream-airgap-17-docker.properties)
   — TLS to `kafka-downstream.sitia.nu:9094,:8094`, no topic translation.
 * [dedup-17-docker.env](../../config/testcases/dedup-17-docker.env)
@@ -4138,7 +3976,7 @@ Threshold comparisons are strict: equality at a stated floor is not warned.
 | Upstream | non-empty `deliverFilter` | Intentionally skips some events; complementary senders must cover them |
 | Upstream | `transport=tcp` and `tcpRetryTimes>0` | Stops retrying after downstream outage; messages may be lost |
 | Upstream | active Kafka input without `caFile` | Kafka connection is plaintext |
-| Upstream | UDP without `encryption`, or TCP without `tcpTLSEnabled` | Transport payloads are plaintext |
+| Upstream | UDP with `udpAuthEnabled=false`, or TCP without `tcpTLSEnabled` | Transport payloads are plaintext |
 | Downstream | `target=cmd` or `null` | Console-only output or discarded events, not Kafka delivery |
 | Downstream | active Kafka output without `caFile` | Kafka connection is plaintext |
 | Downstream | `transport=tcp` without `tcpTLSCertFile` | TCP listener is plaintext |
@@ -4148,8 +3986,6 @@ Threshold comparisons are strict: equality at a stated floor is not warned.
 | Downstream | UDP `readBufferMultiplier<16` | Reduced receive-buffer headroom |
 | Downstream | `maximumDecompressSize<1048576` | Larger legitimate decompressed events are rejected |
 | Create/resend | active Kafka connection without `caFile` | Kafka connection is plaintext |
-| Resend | `encryption=false` | UDP resend payloads are plaintext |
-| Resend | encryption enabled with `generateNewSymmetricKeyEvery=0` | One symmetric key is used for the entire job |
 | Java dedup | `WINDOW_SIZE<1000` | Windows roll quickly; old arrivals may bypass deduplication |
 | Java dedup | `MAX_WINDOWS<500` | Short retained history; delayed resends may bypass deduplication |
 | Java dedup | effective `state.dir` under `/tmp` or `/var/tmp` | Temporary local state may be removed, requiring restoration |
@@ -4175,8 +4011,9 @@ Intentional input-content filters and redundant delivery filters require
 deployment-wide coverage review; warn about configured delivery sampling
 without claiming it is necessarily a mistake.
 
-UDP downstream has no "encryption required" switch; do not infer the
-sender's encryption policy from private-key filenames. `SO_RXQ_OVFL` is
+Authenticated UDP is opt-in with `udpAuthEnabled` and must be configured
+consistently on sender and receiver; do not infer the security mode from
+key-file names. `SO_RXQ_OVFL` is
 not inherently unsafe and must not trigger a warning. A configured CA is
 not proof of certificate validity or strong TLS policy. Certificate expiry,
 permissions, and deployment workload sizing need separate operational checks.
@@ -4475,8 +4312,8 @@ Restart tests must use the original persistent files, not rebuilt fixtures.
 | TC-27.09-P01 | Encode a pinned request, acceptance, and rejection with the existing formatter; independently decode header, ID, lengths, checksum, and versioned subtype. Deliver TCP bytes in arbitrary read boundaries and several coalesced frames. | Existing outer framing is preserved; each complete message is decoded exactly once. TCP read boundaries do not define messages. Responses use the same framing on the same TLS connection. |
 | TC-27.09-P02 | Exercise supported single/multipart exchanges, or explicit rejection of multipart exchanges if the approved profile forbids them. Mix transfer frames with rotation frames. Try missing, duplicated, reordered, and cross-connection fragments from A/B, including identical claimed message IDs. | Only complete, valid, connection/identity-isolated exchanges reach authorization. No A/B fragment mixing, partial activation, or unbounded assembly. Transfer traffic remains independently routable. |
 | TC-27.09-P03 | Send unknown versions/subtypes, truncated fields, inconsistent lengths, invalid encodings, duplicate/ambiguous fields, wrong message IDs, bad checksums, and trailing data. Recompute the frame checksum after tampering with signed fields. | Parsing fails explicitly and within bounds; checksum correctness cannot bypass signature verification. No legacy-handler fallback or trust mutation. |
-| TC-27.16-P01 | Run the existing UDP RSA-OAEP `KEY_UPDATE#` exchange and encrypted payload delivery using previously supported messages. Also exercise legacy TCP behavior where supported. Compare baseline framing and decoded symmetric key. | Legacy format, dispatch, and delivery behavior remain unchanged. No pinned policy, peer identity, or acknowledgment requirement is introduced into the legacy path. |
-| TC-27.16-P02 | Send pinned request/acceptance/rejection subtypes over UDP, plaintext TCP, and CA-mode TLS. Send a subtype-like payload under legacy `KEY_UPDATE#` and a legacy payload under the pinned discriminator. | Unsupported transports/subtype mismatches reject explicitly; neither pinned trust nor the symmetric key changes. No downgrade, format guessing, or dispatch to the other exchange handler. Ordinary CA/UDP traffic still works. |
+| TC-27.16-P01 | Retired: the legacy unauthenticated UDP key-exchange and payload-encryption path was removed. Use TC-60 for authenticated UDP encryption. | No legacy UDP encryption compatibility is claimed. |
+| TC-27.16-P02 | Send pinned request/acceptance/rejection subtypes over UDP, plaintext TCP, and CA-mode TLS. Send malformed or subtype-like UDP payloads. | Pinned rotation is accepted only on its supported TLS transport; UDP payloads cannot alter pinned trust or authenticated-UDP keys. Ordinary CA/TCP behavior still works. |
 | TC-27.16-P03 | Ask for initial pairing or automatic server-key rotation using the pinned subtype. Run unaffected Kafka/UDP/CA regression tests. | Requests cannot bootstrap trust or rotate server keys automatically. Unsupported scope is explicit; existing interfaces and documentation remain compatible. |
 
 #### Old-key authorization and new-key possession
@@ -4728,7 +4565,7 @@ and policy changes require restart.
 | `TestPinnedTLSRotationLostAcknowledgmentAndRevocation` | Actual downstream restart with original files after acceptance is deliberately not consumed; fresh-challenge retry succeeds; deletion/reload and restart preserve removal. |
 | `TestPinnedTLSRotationProofAndChallengeRejection` | Actual service rejects malformed proof, cross-peer claim, and replay on another connection without authorizing replacement. |
 | `TestPinnedTLSClientRotationRestartRecovery` | Actual upstream restart after rejection retains its persisted old identity; after policy enable/retry it switches, clears pending state, and restarts using the new identity. |
-| `TestPinnedTLSRotationPlaintextAndUDPReject` | Actual plaintext TCP, CA-mode TLS, and UDP receiver reject pinned controls rather than dispatching legacy symmetric exchange. |
+| `TestPinnedTLSRotationPlaintextAndUDPReject` | Actual plaintext TCP, CA-mode TLS, and UDP receiver reject pinned controls rather than dispatching authenticated-UDP exchange processing. |
 | `TestPinnedTLSFunctionalCapacity2000DistinctPins` | 1,000 distinct client identities with two distinct pins each; all 2,000 complete real TLS/application round trips, unknown control rejects. No performance budget or concurrent-rotation capacity is inferred. |
 
 Run from repository root:
@@ -5776,8 +5613,9 @@ checked with `--events-file` instead of querying Kibana.
    contains all event details and ends with `Overall result: ✅`.
 6. Verify two independent run/segment chains when their events are
    interleaved.
-7. Verify that `airgap.log.chain.restart=true` opens an explicitly declared
-   continuity boundary.
+7. Verify that a chain restart is accepted only at the first record of a new
+   segment and that its previous-chain value matches the segment's computed
+   genesis.
 8. Return, in one query, an unsupported version, a malformed hit, a tampered
    hash, an event with a deleted chain value, and a valid event after those
    failures.
@@ -6017,7 +5855,8 @@ credentials at the printed artifact path. `-pause` preserves both.
 
 ### Purpose
 
-Reproduce the downstream reload failure caused by `# privateKeyFiles=` and
+Reproduce the downstream reload failure caused by a commented configuration
+line and
 verify consistent comment handling in real upstream and downstream processes.
 Use pinned mutual TLS to exercise strict configuration rereading, not just
 log-file reopening.
@@ -6038,7 +5877,7 @@ published ports, Kafka, or deployment credentials.
 
 ### Procedure and assertions
 
-1. Start both roles with full-line comments (including `# privateKeyFiles=`),
+1. Start both roles with full-line comments (including a commented `targetIP`),
    indented comments, and inline comments after spaces and tabs. Require real
    random payload delivery and the exact instance ID `tcp#1` in startup logs.
 2. Send SIGHUP to each role. Require completion and successful pinned-TLS reload
@@ -6377,7 +6216,7 @@ when either endpoint is upgraded first.
    offsets 0–5. Binary values include non-text bytes.
 3. Start downstream, wait up to 60 seconds for its listener log, then start
    upstream. Use `source=kafka`, `target=kafka`, `payloadSize=1400`,
-   `encryption=false`, and compression disabled. Translate the source topic
+   and compression disabled. Translate the source topic
    to the destination; startup/status events go to a separate internal topic.
    The larger records exercise multipart reassembly.
 4. Within 40 seconds, require exactly six destination records whose keys
@@ -7100,8 +6939,10 @@ TC52_DURATION=30 TC52_WARMUP=3 ./run-testcase.sh 59
 Saving with only TC-59 selected still calibrates UDP for reuse by other
 testcases. TC-59 itself does not use UDP pacing.
 After a successful batch, its TCP table is repeated after `chain OK`, alongside
-TC-54's unpaced/fixed/calibrated UDP table if that testcase also ran and passed.
-The repeated tables are appended to `overview.log` as well.
+TC-54's unpaced/fixed/calibrated UDP table and TC-60's fixed and calibrated
+authenticated UDP benchmark rows when those testcases also ran and passed.
+If TC-60 passes without TC-54, its results are printed as a separate two-row table.
+The repeated results are appended to `overview.log` as well.
 
 For an ACK-mode-only comparison, match confirmed poll/buffer overrides to
 `TC52_KAFKA_POLL_SIZE` / `TC52_BATCH_SIZE`. Otherwise the table compares tuned
@@ -7110,8 +6951,8 @@ replicated durability or production capacity.
 
 ## TC-60 — Authenticated UDP sender authentication
 
-* Runner: `./run-testcase.sh 60`; one Kafka broker, no exposed host ports,
-  UDP calibration or `-pause`. Upstream, downstream, resend and
+* Runner: `./run-testcase.sh 60`; one Kafka broker for authentication checks,
+  no exposed host ports or `-pause`. Upstream, downstream, resend and
   `airgap-cert-subject` run as real processes over loopback UDP inside the test
   container; see [UDP sender authentication](../../docs/UDP-Sender-Authentication.md).
 * Certificates are P-256 with `keyUsage=digitalSignature,keyAgreement` and
@@ -7139,6 +6980,32 @@ Run against binaries built without authenticated UDP, all three tests fail.
 This replaces the earlier standalone `test-udp-auth-fail-closed.sh` placeholder.
 TC-60 does not cover certificate rotation, expiry, imports, CRLs or packet loss;
 the `src/udpauth` unit tests cover those.
+
+The test also runs two `airgap-load stress` profiles through real authenticated
+UDP upstream/downstream pairs, each with a 20-second warmup and **60 measured
+seconds**:
+
+* **Fixed:** 12,000 datagrams/s, 14,000,000 bytes/s, burst 32, poll size 4,
+  downstream batch size 32 and 10 workers.
+* **Calibrated:** the batch's UDP pacing, worker count and effective Kafka
+  poll/batch settings. Standalone runs perform the shared UDP calibration
+  first if no pacing recommendation was supplied.
+
+Both use the authenticated mode's built-in HPKE/AES-GCM encryption (not legacy
+UDP encryption), fresh source/destination topics and consumer groups, and a
+20 ms downstream process pause during measurement. This is a separate
+process-level stall from TC-54's Docker container pause. Both require complete
+delivery and zero socket drops, then emit separately labelled EPS, p99 latency,
+missing-record and socket-drop rows for the final and overview tables.
+
+The shared calibration still measures plaintext UDP; the calibrated profile
+tests its recommendation with authentication/encryption enabled, rather than
+performing a separate authenticated rate search. A recommendation that loses
+records fails the test instead of silently falling back to fixed settings.
+Neither longer measurements nor zero loss guarantee production latency.
+`TC60_BENCH_DURATION` can override the measured interval for fixture validation.
+Settings and per-second samples are logged, and each profile's JSON summary is
+retained in the printed `tc60-results.*` directory.
 
 ## TC-61 — airgap-configure output runs the components
 

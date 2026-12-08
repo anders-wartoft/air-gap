@@ -12,9 +12,22 @@ import (
 )
 
 const usage = `usage: airgap-configure [--minimal] [DIRECTORY]   (default ./tmp)
-  --minimal  write only settings whose value differs from the default`
+  --minimal  write only settings whose value differs from the default
+  airgap-configure --check-config COMPONENT FILE
+             validate one saved upstream/resend/downstream/create configuration`
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "--check-config" {
+		if len(args) != 3 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		if err := checkConfigurationFile(args[1], args[2]); err != nil {
+			fmt.Fprintf(stderr, "airgap-configure: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	dir := "./tmp"
 	var opts configure.Options
 	var dirs []string
@@ -44,8 +57,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "airgap-configure: %v\n", err)
 		return 1
 	}
-	if _, err := configure.RunInteractive(dir, opts, stdin, stdout); err != nil {
+	paths, err := configure.RunInteractive(dir, opts, stdin, stdout)
+	if err != nil {
 		fmt.Fprintf(stderr, "airgap-configure: %v; no files were written\n", err)
+		return 1
+	}
+	if err := checkSavedConfigurations(paths, stdout); err != nil {
+		fmt.Fprintf(stderr, "airgap-configure: configuration files were saved, but parameter validation failed: %v\n", err)
 		return 1
 	}
 	return 0

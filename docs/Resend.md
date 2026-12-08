@@ -18,7 +18,7 @@ This application reads all data from the GAP_TOPIC topic and creates a JSON rese
 
 #### How gaps are stored internally
 
-The deduplication app (PartitionDedupApp) tracks received offsets in fixed-size *windows* (default size: `WINDOW_SIZE=1000`). Each window covers a contiguous range of offsets, e.g. `[0–999]`, `[1000–1999]`. Missing offsets within a window are stored as offsets *relative to the window's start* (`window_min`), so a relative gap of `5` in the window `[1000–1999]` means absolute Kafka offset `1005`.
+The deduplication app (PartitionDedupApp) tracks received offsets in fixed-size *windows* (default size: `WINDOW_SIZE=5000000`, with `MAX_WINDOWS=5200`). Each window covers a contiguous range of offsets; for illustration, with a smaller window size of 1000 these would be `[0–999]`, `[1000–1999]`. Missing offsets within a window are stored as offsets *relative to the window's start* (`window_min`), so a relative gap of `5` in the window `[1000–1999]` means absolute Kafka offset `1005`.
 
 Each window is emitted as a separate record to the GAP_TOPIC keyed by `topic:partition:window_min` (dedup 0.1.10 and earlier used `topic_partition:window_min` with a JSON value; `create` still reads those records, see [Deduplication](Deduplication.md#legacy-json-gap-records-dedup-0110-and-earlier)). A partition with many messages will therefore have multiple gap records in the topic.
 
@@ -113,10 +113,7 @@ The `resend` application takes similar parameters as the `create` application:
 - targetPort={Port number to send the logs to (UDP)}
 - payloadSize={Max amount of payload to include in each UDP packet}
 - from={If present, specify a timestamp for the first log to read. Format: 1970-01-01T00:00:00Z (RFC3339)}
-- to={If present, specify a timestamp for the last log to read.}
-- encryption={true/false, default is false}
-- publicKeyFile={file with the public key of the receiver (downstream)}
-- generateNewSymmetricKeyEvery={seconds between symmetric key generation}
+- to={RFC3339 timestamp for the last log to read; empty means now, captured once at the start of this resend run, not the from timestamp.}
 - eps={events per second limiter. Leave out or set to -1 for no limit}
 - logLevel={DEBUG, INFO, WARN, ERROR or FATAL}
 - logFileName={Log to file instead of console}
@@ -129,8 +126,8 @@ The `resend` application takes similar parameters as the `create` application:
 - limit={limit the created file to just the first missing (`first`) or include all gaps (`all`)}
 - compressWhenLengthExceeds={compress messages when length in bytes exceeds this value, 0 means no compression}
 - partition={partition to read from}
-- partitionStartValue={partition shift used by upstream when writing to downstream; resend maps downstream->upstream for reads and upstream->downstream for sent IDs}
-- partitionStopValue={number of downstream partitions handled by this resend instance, starting at partitionStartValue; 0 means no upper bound}
+- partitionStartValue={legacy partition shift; retained for compatibility but no longer asked by airgap-configure}
+- partitionStopValue={legacy partition-range filter; 0 handles all partitions in the resend bundle. Retained for compatibility but no longer asked by airgap-configure}
 - offsetFrom={offset to start reading from}
 - offsetTo={offset to stop reading at}
 - inputFilterRules={path to allow/deny rule file or inline comma-separated rules, e.g. `deny:secret`. Matched events are sent with empty payload so the gap-detector sees every sequence ID. See [InputFilter.md](InputFilter.md)}

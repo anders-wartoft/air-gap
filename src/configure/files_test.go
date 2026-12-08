@@ -27,6 +27,48 @@ func TestLoadEmptyDirectoryStartsAtGenerationOne(t *testing.T) {
 	}
 }
 
+func TestLoadDropsInertLegacyUDPSettings(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "upstream-1.properties", "encryption=false\npublicKeyFile=\ngenerateNewSymmetricKeyEvery=0\n# airgap-configure: publicKeyFile=/unused.pem\n")
+	writeFile(t, dir, "resend-1.env", "AIRGAP_RESEND_ENCRYPTION=false\nAIRGAP_RESEND_PUBLIC_KEY_FILE=\n# airgap-configure: AIRGAP_RESEND_ENCRYPTION=true\n")
+	writeFile(t, dir, "downstream-1.properties", "privateKeyFiles=\nkeyExchangeMinIntervalSecs=0\n")
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := Write(dir, loaded.Next, loaded.Values, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, removed := range []string{"encryption=", "publicKeyFile=", "privateKeyFiles=", "generateNewSymmetricKeyEvery=", "keyExchangeMinIntervalSecs=", "AIRGAP_RESEND_ENCRYPTION", "AIRGAP_RESEND_PUBLIC_KEY_FILE"} {
+			if strings.Contains(string(data), removed) {
+				t.Errorf("%s still writes removed setting %s", path, removed)
+			}
+		}
+	}
+}
+
+func TestLoadRejectsActiveLegacyUDPSettings(t *testing.T) {
+	for name, content := range map[string]string{
+		"upstream-1.properties":   "encryption=true\n",
+		"resend-1.properties":     "publicKeyFile=/old.pem\n",
+		"downstream-1.properties": "privateKeyFiles=/old/*.pem\n",
+		"upstream-1.env":          "AIRGAP_UPSTREAM_ENCRYPTION=true\n",
+		"resend-1.env":            "AIRGAP_RESEND_PUBLIC_KEY_FILE=/old.pem\n",
+		"downstream-1.env":        "AIRGAP_DOWNSTREAM_PRIVATE_KEY_GLOB=/old/*.pem\n",
+	} {
+		dir := t.TempDir()
+		writeFile(t, dir, name, content)
+		if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "removed legacy") {
+			t.Errorf("%s must fail instead of silently downgrading: %v", name, err)
+		}
+	}
+}
 func TestLoadUsesHighestGenerationPerComponent(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "upstream-3.properties", "id=old\n")

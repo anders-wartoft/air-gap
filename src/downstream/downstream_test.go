@@ -100,6 +100,36 @@ func TestSourceIdentityRequiresTopicProvisioner(t *testing.T) {
 	}
 }
 
+func TestRejectsRemovedUDPEncryptionFrames(t *testing.T) {
+	savedConfig, savedWriter := config, kafkaWriter
+	t.Cleanup(func() { config, kafkaWriter = savedConfig, savedWriter })
+	config = defaultConfiguration()
+	writer := &recordingWriter{}
+	kafkaWriter = writer
+	for _, kind := range []uint8{protocol.TYPE_MESSAGE, protocol.TYPE_MESSAGE | protocol.TYPE_COMPRESSED_GZIP, protocol.TYPE_KEY_EXCHANGE} {
+		packets, err := protocol.FormatMessageChecked(kind, "transfer_0_1", []byte("legacy ciphertext"), 1500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, packet := range packets {
+			handleUdpMessage(packet)
+		}
+	}
+	if len(writer.events) != 0 {
+		t.Fatalf("removed encrypted traffic was delivered: %#v", writer.events)
+	}
+	packets, err := protocol.FormatMessageChecked(protocol.TYPE_CLEARTEXT, "transfer_0_2", []byte("plaintext"), 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, packet := range packets {
+		handleUdpMessage(packet)
+	}
+	if len(writer.events) != 1 || string(writer.events[0].payload) != "plaintext" {
+		t.Fatalf("plaintext delivery no longer works: %#v", writer.events)
+	}
+}
+
 // OBS: Before running the fuzzer, disable the checksum test in parser.go ParseMessage
 func FuzzUdpMessageHandler(f *testing.F) {
 	f.Fuzz(func(t *testing.T, packet []byte) {

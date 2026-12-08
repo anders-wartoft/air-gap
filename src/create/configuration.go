@@ -27,7 +27,6 @@ type TransferConfiguration struct {
 }
 
 var config TransferConfiguration
-var nextKeyGeneration time.Time
 var keepRunning bool = true
 
 // Log counters
@@ -293,21 +292,25 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 }
 
 // Check the configuration. On fail, will terminate the application
+// CheckParameters loads a file and applies the startup parameter checks without
+// starting the service. Run it in a subprocess: validation failures can exit.
+func CheckParameters(fileName string) error {
+	conf, err := readParameters(fileName, defaultConfiguration())
+	if err != nil {
+		return err
+	}
+	checkConfiguration(overrideConfiguration(conf))
+	return nil
+}
+
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigParse), "Validating the configuration...")
 
 	if result.logFileName != "" {
 		// Check that the logFileName is a valid file name
-		file, err := os.OpenFile(result.logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
+		if err := logging.CheckLogFile(result.logFileName); err != nil {
 			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), errAttr(err)),
 				"Cannot open log file '%s' for writing: %v", result.logFileName, err)
-		}
-		defer file.Close()
-		// Check that we can write to that file
-		if _, err := file.WriteString(""); err != nil {
-			Logger.Fatalf(configInvalid("logFileName", result.logFileName).With(logging.Str("file.path", result.logFileName), errAttr(err)),
-				"Cannot write to log file '%s': %v", result.logFileName, err)
 		}
 	}
 	if result.logLevel != "" {

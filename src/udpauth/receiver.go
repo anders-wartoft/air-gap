@@ -10,7 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,15 +19,16 @@ import (
 
 // ReceiverConfig configures downstream authenticated UDP.
 type ReceiverConfig struct {
-	RecipientDN         DN
-	IdentityDir         string
-	TrustMode           TrustMode
-	SenderTrustDir      string
-	AllowlistFile       string
-	CRLDir              string
-	CRLFailurePolicy    CRLPolicy
-	SenderMaxExpired    int64
-	RecipientMaxExpired int64
+	RecipientDN             DN
+	IdentityDir             string
+	IdentityKeyPasswordFile string
+	TrustMode               TrustMode
+	SenderTrustDir          string
+	AllowlistFile           string
+	CRLDir                  string
+	CRLFailurePolicy        CRLPolicy
+	SenderMaxExpired        int64
+	RecipientMaxExpired     int64
 
 	MaxKeyAge       time.Duration
 	ExpiryGrace     time.Duration
@@ -300,17 +301,7 @@ func (r *Receiver) reloadRecipientsLocked(warn func([]string)) error {
 	next := map[[32]byte]*recipientPair{}
 	for _, c := range cands {
 		keyPath := strings.TrimSuffix(c.path, ".crt") + ".key"
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				if old, ok := r.recipients[c.fp]; ok {
-					next[c.fp] = old
-				}
-			}
-			warn([]string{fmt.Sprintf("recipient certificate %s has no usable key: %v", c.path, err)})
-			continue
-		}
-		key, err := parsePrivateKey(data)
+		key, err := loadIdentityPrivateKey(keyPath, r.cfg.IdentityKeyPasswordFile)
 		if err == nil && !keyMatches(key, c.chain[0]) {
 			err = errors.New("private key does not match certificate")
 		}

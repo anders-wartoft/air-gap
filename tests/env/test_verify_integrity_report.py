@@ -74,6 +74,94 @@ class ChainMetadataTests(unittest.TestCase):
             self.assertFalse(changed.ok)
 
 
+class ChainRestartTests(unittest.TestCase):
+    service_name = "airgap-test"
+    instance_id = "test-instance"
+    process_start = 1_700_000_000_000_000_000
+
+    def make_record(
+        self,
+        seq: int,
+        previous: bytes,
+        computed: bytes,
+        restart: bool,
+        process_start: int | None = None,
+    ) -> verifier.EventResult:
+        attributes = {
+            verifier.VERSION_ATTRIBUTE: "v1",
+            "airgap.log.hash.alg": "SHA256",
+            "airgap.log.seq": seq,
+            "airgap.log.run.id": "run",
+            "airgap.log.segment.id": "segment",
+        }
+        if restart:
+            attributes["airgap.log.chain.restart"] = True
+        if process_start is not None:
+            attributes["airgap.log.process.start_unix_nano"] = process_start
+        result = verifier.EventResult(
+            index=seq + 1,
+            attributes=attributes,
+            resource={
+                "service.name": self.service_name,
+                "service.instance.id": self.instance_id,
+            },
+        )
+        result.chain = verifier.ChainRecord(
+            group=("run", "segment"),
+            seq=seq,
+            version="v1",
+            algorithm="SHA256",
+            previous=previous,
+            computed=computed,
+            recorded=computed,
+            restart=restart,
+            result=result,
+        )
+        return result
+
+    def test_restart_is_valid_at_new_segment_genesis(self) -> None:
+        result = self.make_record(
+            4, b"", b"computed", True, self.process_start
+        )
+        expected = verifier.chain_genesis(
+            result, "v1", "SHA256", self.process_start
+        )
+        result.chain.previous = expected
+
+        verifier.verify_chain_continuity([result])
+
+        self.assertTrue(result.ok, result.lines)
+        self.assertTrue(any("genesis verified" in line for line in result.lines))
+
+    def test_restart_marker_inside_segment_fails_continuity(self) -> None:
+        first = self.make_record(4, b"outside", b"first", False)
+        restart = self.make_record(5, b"first", b"second", True, self.process_start)
+
+        verifier.verify_chain_continuity([first, restart])
+
+        self.assertFalse(restart.ok)
+        self.assertTrue(
+            any("only valid on the first record" in line for line in restart.lines)
+        )
+
+    def test_signed_window_rejects_restart_marker_inside_segment(self) -> None:
+        first = self.make_record(4, b"outside", b"first", False)
+        restart = self.make_record(5, b"first", b"second", True, self.process_start)
+        with mock.patch.object(verifier, "verify_hit", side_effect=[first, restart]):
+            with self.assertRaisesRegex(
+                verifier.VerificationFailure, "signed window failed hash or chain checks"
+            ):
+                verifier.validate_signed_window([{}, {}], {})
+
+    def test_restart_without_matching_genesis_fails_continuity(self) -> None:
+        result = self.make_record(4, b"forged", b"computed", True, self.process_start)
+
+        verifier.verify_chain_continuity([result])
+
+        self.assertFalse(result.ok)
+        self.assertTrue(any("expected segment genesis" in line for line in result.lines))
+
+
 class MissingRotationEvidenceTests(unittest.TestCase):
     """Rotation events may age out of Elasticsearch before an investigation.
 

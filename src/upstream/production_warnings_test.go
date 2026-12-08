@@ -56,9 +56,9 @@ func TestProductionWarnings(t *testing.T) {
 			c.certFile, c.keyFile, c.caFile = "", "", ""
 		}, map[string]string{"caFile": ""}},
 		{"plaintext TCP", func(c *TransferConfiguration) { c.tcpTLSEnabled = false }, map[string]string{"tcpTLSEnabled": "false"}},
-		{"plaintext UDP", func(c *TransferConfiguration) { c.transport = "udp" }, map[string]string{"encryption": "false"}},
+		{"plaintext UDP", func(c *TransferConfiguration) { c.transport = "udp" }, map[string]string{"udpAuthEnabled": "false"}},
 		{"encrypted UDP ignores TCP knobs", func(c *TransferConfiguration) {
-			c.transport, c.encryption, c.tcpRetryTimes, c.tcpTLSEnabled = "udp", true, 1, false
+			c.transport, c.udpAuth.Enabled, c.tcpRetryTimes, c.tcpTLSEnabled = "udp", true, 1, false
 		}, nil},
 		{"random ignores Kafka TLS", func(c *TransferConfiguration) {
 			c.source, c.caFile = "random", ""

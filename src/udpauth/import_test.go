@@ -129,6 +129,42 @@ func TestImportRejectsEncryptedAndMismatched(t *testing.T) {
 	}
 }
 
+func TestImportEncryptedIdentityWithPasswordFile(t *testing.T) {
+	dest, staging := newImportDest(t)
+	cert, key := newCert(t, certOpts{name: senderName()})
+	writeCert(t, staging, "identity", cert)
+	writeFile(t, filepath.Join(staging, "identity.key"), encryptedPKCS8PEM(t, key, []byte("passphrase")))
+	passwordFile := filepath.Join(dest, "identity.pwd")
+	writeFile(t, passwordFile, []byte("passphrase\n"))
+
+	settings := NewSettings(RoleSender)
+	settings.Enabled = true
+	settings.SenderDN = testSenderDN
+	settings.RecipientDN = testRecipientDN
+	settings.IdentityDir = dest
+	settings.IdentityKeyPasswordFile = passwordFile
+	settings.RecipientCertDir = filepath.Join(t.TempDir(), "recipient")
+	reports, err := settings.Import(time.Now())
+	rep := reports[dest]
+	if err != nil || len(rep.Imported) != 1 {
+		t.Fatalf("encrypted identity was not imported: %+v %v", rep, err)
+	}
+	keyPath := filepath.Join(dest, fpHex(cert)+".key")
+	data, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "ENCRYPTED PRIVATE KEY" {
+		t.Fatalf("import did not preserve key encryption: %q", data)
+	}
+	if identities, warnings, err := loadIdentities(dest, mustDN(t, testSenderDN), passwordFile); err != nil ||
+		len(identities) != 1 || len(warnings) != 0 {
+		t.Fatalf("imported identity is not usable: identities=%d warnings=%v err=%v",
+			len(identities), warnings, err)
+	}
+}
+
 func TestImportConflictIsNotOverwritten(t *testing.T) {
 	dest, staging := newImportDest(t)
 	cert, key := newCert(t, certOpts{name: senderName()})

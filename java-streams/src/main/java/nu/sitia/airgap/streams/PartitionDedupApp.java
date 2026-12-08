@@ -106,8 +106,8 @@ public class PartitionDedupApp {
     }
 
     // Configurable window size and max windows for GapDetector
-    public static final long WINDOW_SIZE = Long.parseLong(System.getenv().getOrDefault("WINDOW_SIZE", "1000"));
-    public static final int MAX_WINDOWS = Integer.parseInt(System.getenv().getOrDefault("MAX_WINDOWS", "5"));
+    public static final long WINDOW_SIZE = Long.parseLong(System.getenv().getOrDefault("WINDOW_SIZE", "5000000"));
+    public static final int MAX_WINDOWS = Integer.parseInt(System.getenv().getOrDefault("MAX_WINDOWS", "5200"));
 
     // Track partitions currently assigned to this instance for the raw topic
     private static final java.util.Set<Integer> assignedRawPartitions = java.util.Collections

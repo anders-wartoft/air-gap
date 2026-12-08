@@ -39,8 +39,8 @@ ack_batch="${AIRGAP_TEST_ACK_BATCH_SIZE:-$batch}"
 for value in "$poll" "$batch" "$ack_mode" "$ack_window" "$ack_poll" "$ack_batch"; do
     [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "UDP calibration: invalid Kafka setting $value" >&2; exit 2; }
 done
-polls="$poll"; [[ "$ack_poll" == "$poll" ]] || polls="$poll, $ack_poll"
-batches="$batch"; [[ "$ack_batch" == "$batch" ]] || batches="$batch, $ack_batch"
+polls="$(printf '%s\n' "$poll" "$ack_poll" | sort -nu | paste -sd, -)"
+batches="$(printf '%s\n' "$batch" "$ack_batch" | sort -nu | paste -sd, -)"
 
 mkdir -p "$1"
 results="$(cd "$1" && pwd)"
@@ -96,7 +96,6 @@ bootstrapServers=source-kafka:9092
 topic=stress
 groupID=tc52-calibration
 sendingThreads=[{"now":0}]
-encryption=false
 payloadSize=1400
 compressWhenLengthExceeds=0
 logLevel=INFO

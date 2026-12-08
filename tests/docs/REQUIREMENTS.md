@@ -93,13 +93,14 @@ If a cell is blank it means the spreadsheet left that cell blank.
 > Air-gap must support encrypted traffic.
 
 * Implemented in: 0.1.2-SNAPSHOT
-* Covered by: TC-4, TC-6
+* Covered by: TC-4, TC-60
 
 ### REQ-7a — Encrypted upstream↔downstream
 
 * Implemented in: 0.1.2-SNAPSHOT
-* Covered by: TC-6
-* Notes: Testcase 6 covers encryption across the diode.
+* Covered by: TC-60
+* Notes: TC-6's legacy unauthenticated UDP encryption test is retired; TC-60
+  covers current authenticated, encrypted UDP.
 
 ### REQ-7b — Encrypted Kafka ↔ upstream/downstream
 
@@ -861,18 +862,19 @@ It must not contain a private key. Logs are audit output, never a source
 of automatic authorization.
 
 The approved protocol direction reuses the existing application message
-framing and `TYPE_KEY_EXCHANGE`. Legacy `KEY_UPDATE#` symmetric-key exchange
-remains unchanged. Pinned rotation uses a distinctly identified, versioned
-payload subtype, with request, acceptance, and rejection messages on the
-same mutually authenticated pinned-TLS TCP connection. Requests identify
-old and new fingerprints; the new-key signature binds the complete request.
+framing and `TYPE_KEY_EXCHANGE`. Authenticated UDP uses an independent wire
+protocol. Pinned rotation uses a distinctly identified, versioned payload
+subtype, with request, acceptance, and rejection messages on the same
+mutually authenticated pinned-TLS TCP connection. Requests identify old and
+new fingerprints; the new-key signature binds the complete request.
 The authenticated old key determines the local peer identity, not a
 remotely claimed identity field. The existing short frame checksum is not
 an authentication mechanism.
 
 Pinned-rotation messages must be rejected on UDP, plaintext TCP, and CA-mode
-connections, without entering the legacy symmetric-key handler or changing
-trust. Server-key automatic rotation is not supported. The concrete approved implementation contract is documented in
+connections, without invoking authenticated-UDP exchange processing or
+changing trust. Server-key automatic rotation is not supported. The concrete
+approved implementation contract is documented in
 [PinnedRotation.md](../../docs/PinnedRotation.md): versioned bounded JSON,
 connection-bound challenges, deterministic signed requests, durable records,
 and fail-closed reconciliation of ambiguous incomplete intents. Upstream

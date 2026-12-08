@@ -3,7 +3,8 @@
   <Appenders>
     <RollingFile name="FileAppender"
                  fileName="/var/log/airgap/dedup/dedup.log"
-                 filePattern="/var/log/airgap/dedup/dedup-%d{yyyy-MM-dd}.log.gz">
+                 filePattern="/var/log/airgap/dedup/dedup-%d{yyyy-MM-dd}.log.gz"
+                 filePermissions="rw-r-----">
       <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss} %-5p %c{1}:%L - %m%n"/>
       <Policies>
         <TimeBasedTriggeringPolicy interval="1" modulate="true"/>

@@ -155,6 +155,30 @@ func TestCatalogCoversEveryComponentSetting(t *testing.T) {
 	}
 }
 
+func TestInheritedDefaultsReferToEarlierSettings(t *testing.T) {
+	componentOrder := map[string]int{}
+	for i, c := range Components() {
+		componentOrder[c.Name] = i
+	}
+	for _, c := range Components() {
+		for _, setting := range c.Settings {
+			if setting.SuggestFrom == nil {
+				continue
+			}
+			source := Find(setting.SuggestFrom.Component)
+			if source == nil || source.Setting(setting.SuggestFrom.Key) == nil {
+				t.Errorf("%s.%s inherits from unknown setting %s.%s",
+					c.Name, setting.Key, setting.SuggestFrom.Component, setting.SuggestFrom.Key)
+				continue
+			}
+			if componentOrder[source.Name] >= componentOrder[c.Name] {
+				t.Errorf("%s.%s inherits from a setting asked later (%s.%s)",
+					c.Name, setting.Key, source.Name, setting.SuggestFrom.Key)
+			}
+		}
+	}
+}
+
 func TestCatalogEnvironmentNamesMatchComponents(t *testing.T) {
 	for _, src := range parserSources {
 		c := Find(src.component)
@@ -279,6 +303,45 @@ func TestCatalogSettingsAreSelfConsistent(t *testing.T) {
 				t.Errorf("%s.%s sample %q invalid: %v", c.Name, s.Key, s.Sample, err)
 			}
 		}
+	}
+}
+
+func TestDedupDefaultsRetainThirtyDaysAtTenThousandEPS(t *testing.T) {
+	values := Find("dedup").Defaults()
+	size, _ := strconv.ParseInt(values["WINDOW_SIZE"], 10, 64)
+	count, _ := strconv.ParseInt(values["MAX_WINDOWS"], 10, 64)
+	const required = int64(10000 * 30 * 24 * 60 * 60)
+	if (count-1)*size < required {
+		t.Fatalf("complete retained windows cover %d offsets, need at least %d", (count-1)*size, required)
+	}
+}
+
+func TestGuidedSettingValidation(t *testing.T) {
+	for _, tc := range []struct {
+		component, key, good, bad string
+	}{
+		{"upstream", "bootstrapServers", "broker:9093,[2001:db8::1]:9093", "https://broker:9093"},
+		{"upstream", "from", "2026-01-02T03:04:05+01:00", "tomorrow"},
+		{"resend", "from", "2026-01-02T03:04:05Z", ""},
+		{"resend", "to", "", "2026-02-30T00:00:00Z"},
+		{"upstream", "sendingThreads", `[{"now":0}]`, `null`},
+		{"resend", "topicTranslations", `{"logs":"wire"}`, `["logs"]`},
+		{"upstream", "memoryHighWatermarkPercent", "80", "101"},
+		{"upstream", "eps", "10000", "NaN"},
+		{"resend", "eps", "-1", "-2"},
+		{"upstream", "log-signing-eku", "1.3.6.1.4.1.99999.1", "clientAuth"},
+		{"dedup", "WINDOW_SIZE", "5000000", "2147483648"},
+		{"dedup", "MAX_WINDOWS", "5200", "2147483648"},
+	} {
+		t.Run(tc.component+"."+tc.key, func(t *testing.T) {
+			s := Find(tc.component).Setting(tc.key)
+			if err := s.Check(tc.good); err != nil {
+				t.Errorf("valid input rejected: %v", err)
+			}
+			if err := s.Check(tc.bad); err == nil {
+				t.Errorf("invalid input %q accepted", tc.bad)
+			}
+		})
 	}
 }
 

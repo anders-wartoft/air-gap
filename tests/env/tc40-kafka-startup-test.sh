@@ -81,7 +81,6 @@ targetPort=1234
 transport=tcp
 source=random
 eps=5
-encryption=false
 payloadSize=1400
 topic=transfer
 EOF

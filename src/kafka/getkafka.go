@@ -57,6 +57,46 @@ func keyPasswordFileReadError(err error) error {
 	}
 }
 
+// DecryptPrivateKeyPEM decrypts a PEM private key using the passphrase in
+// passwordFile. Unencrypted keys are returned unchanged.
+func DecryptPrivateKeyPEM(keyPEM []byte, passwordFile string) ([]byte, error) {
+	block, _ := pem.Decode(keyPEM)
+	if block == nil {
+		return nil, errors.New("failed to decode PEM block from key file")
+	}
+	legacyEncrypted := strings.Contains(block.Headers["Proc-Type"], "ENCRYPTED")
+	pkcs8Encrypted := block.Type == "ENCRYPTED PRIVATE KEY"
+	if !legacyEncrypted && !pkcs8Encrypted {
+		return keyPEM, nil
+	}
+	if passwordFile == "" {
+		return nil, errors.New("key file is encrypted but no keyPasswordFile is configured")
+	}
+	passphrase, err := os.ReadFile(passwordFile)
+	if err != nil {
+		return nil, keyPasswordFileReadError(err)
+	}
+	password := []byte(strings.TrimSpace(string(passphrase)))
+
+	var decryptedDER []byte
+	switch {
+	case block.Type == "RSA PRIVATE KEY" && legacyEncrypted:
+		decryptedDER, err = decryptLegacyPEM(block, password)
+	case pkcs8Encrypted:
+		decryptedDER, err = decryptPKCS8EncryptedKey(block, password)
+	default:
+		return nil, fmt.Errorf("unsupported encrypted key format: %s", block.Type)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt key file: %w", err)
+	}
+	keyType := "PRIVATE KEY"
+	if block.Type == "RSA PRIVATE KEY" {
+		keyType = block.Type
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: keyType, Bytes: decryptedDER}), nil
+}
+
 // LoadTLSCertificate loads a TLS certificate and private key, decrypting the key if a
 // password file is provided. This is exported so that non-Kafka TLS clients (e.g. TCP
 // transport) can reuse the same key-decryption logic.

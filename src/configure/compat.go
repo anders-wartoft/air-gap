@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Issue is a compatibility problem. Errors must be corrected before writing.
@@ -87,6 +88,33 @@ func Check(v Values) []Issue {
 	}
 
 	up, down := v["upstream"], v["downstream"]
+	if from, err := time.Parse(time.RFC3339, v["resend"]["from"]); err == nil {
+		if to, err := time.Parse(time.RFC3339, v["resend"]["to"]); err == nil && to.Before(from) {
+			add(false, "resend.to must not be earlier than resend.from", Ref{"resend", "to"})
+		}
+	}
+	if refActive(v, Ref{"upstream", "topicPattern"}) && up["topicPattern"] != "" && (up["topic"] != "" || !strings.EqualFold(up["sourceIdEnabled"], "true")) {
+		add(false, "upstream.topicPattern requires sourceIdEnabled=true and an empty topic setting",
+			Ref{"upstream", "topicPattern"}, Ref{"upstream", "topic"}, Ref{"upstream", "sourceIdEnabled"})
+	}
+	for _, name := range []string{"upstream", "resend", "downstream", "create"} {
+		values := v[name]
+		if (name == "upstream" && values["source"] != "kafka") || (name == "downstream" && values["target"] != "kafka") {
+			continue
+		}
+		if values["certFile"] == "" && values["keyFile"] == "" && values["caFile"] == "" {
+			continue
+		}
+		var missing []Ref
+		for _, key := range []string{"certFile", "keyFile", "caFile"} {
+			if values[key] == "" {
+				missing = append(missing, Ref{name, key})
+			}
+		}
+		if len(missing) > 0 {
+			add(false, name+" Kafka TLS requires certFile, keyFile and caFile together", missing...)
+		}
+	}
 	if a, errA := strconv.Atoi(up["maxNrMessages"]); errA == nil {
 		if b, errB := strconv.Atoi(down["maxNrMessages"]); errB == nil && b < a {
 			add(false, fmt.Sprintf("downstream.maxNrMessages (%d) must be at least upstream.maxNrMessages (%d)", b, a),

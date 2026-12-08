@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,41 @@ const validUpstreamUDPAuth = "udpAuthEnabled=true\n" +
 	"udpAuthRecipientDN=CN=downstream-1,OU=Diode,O=Example\n" +
 	"udpAuthIdentityDir=/etc/airgap/udp-auth/identity\n" +
 	"udpAuthRecipientCertDir=/etc/airgap/udp-auth/recipient\n"
+
+func TestRemovedUDPEncryptionConfiguration(t *testing.T) {
+	if mode, value, ok := strings.Cut(os.Getenv("AIRGAP_TEST_REMOVED_UDP"), ":"); ok {
+		c := DefaultConfiguration()
+		switch mode {
+		case "file":
+			if _, err := ReadParameters(writeUpstreamProperties(t, "encryption="+value+"\n"), c); err != nil {
+				t.Fatal(err)
+			}
+		case "env":
+			overrideConfiguration(c)
+		case "cli":
+			parseCommandLineOverrides([]string{"--encryption=" + value}, c)
+		}
+		return
+	}
+	for _, mode := range []string{"file", "env", "cli"} {
+		for _, value := range []string{"true", "false"} {
+			t.Run(mode+"/"+value, func(t *testing.T) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestRemovedUDPEncryptionConfiguration$")
+				cmd.Env = append(os.Environ(), "AIRGAP_TEST_REMOVED_UDP="+mode+":"+value)
+				if mode == "env" {
+					cmd.Env = append(cmd.Env, "AIRGAP_UPSTREAM_ENCRYPTION="+value)
+				}
+				out, err := cmd.CombinedOutput()
+				if value == "true" && (err == nil || !strings.Contains(string(out), "removed legacy")) {
+					t.Fatalf("active legacy setting must fail with migration guidance: %v\n%s", err, out)
+				}
+				if value == "false" && err != nil {
+					t.Fatalf("inert legacy setting must remain compatible: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
 
 func TestUpstreamUDPAuthRejectsReceiverOnlySetting(t *testing.T) {
 	path := writeUpstreamProperties(t, "udpAuthSenderTrustMode=ca\n")

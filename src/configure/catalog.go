@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/logging"
@@ -37,11 +40,14 @@ type Setting struct {
 	// Suggest replaces Default as the prompt default when no generated
 	// configuration exists yet.
 	Suggest string
-	Help    string
-	Kind    Kind
-	Min     int64
-	Max     int64
-	Choices []string
+	// SuggestFrom reuses a prior component's current value as the prompt
+	// default when this setting still has its own default.
+	SuggestFrom *Ref
+	Help        string
+	Kind        Kind
+	Min         int64
+	Max         int64
+	Choices     []string
 	// Sample is a valid non-default value, used to test the catalog.
 	Sample string
 	// OmitEmpty settings are written as preserved comments when empty,
@@ -68,6 +74,9 @@ func (s *Setting) IsActive(v map[string]string) bool {
 
 // Check validates a value as the component would.
 func (s *Setting) Check(value string) error {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("%s must be a single line without NUL characters", s.Key)
+	}
 	if s.validate != nil {
 		if err := s.validate(value); err != nil {
 			return fmt.Errorf("%s: %w", s.Key, err)
@@ -105,7 +114,7 @@ func (s *Setting) Check(value string) error {
 		}
 		return fmt.Errorf("%s must be one of %s, got %q", s.Key, strings.Join(s.Choices, ", "), value)
 	case KindFloat:
-		if _, err := strconv.ParseFloat(value, 64); err != nil {
+		if n, err := strconv.ParseFloat(value, 64); err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 			return fmt.Errorf("%s must be a number, got %q", s.Key, value)
 		}
 	case KindJSON:
@@ -114,6 +123,28 @@ func (s *Setting) Check(value string) error {
 		}
 	}
 	return nil
+}
+
+func (s *Setting) promptHelp() string {
+	help := s.Help
+	switch s.Kind {
+	case KindBool:
+		help += "\nValid values: true or false."
+	case KindEnum:
+		help += "\nValid values: " + strings.Join(s.Choices, ", ") + "."
+	case KindInt:
+		if s.validate == nil {
+			help += fmt.Sprintf("\nValid values: integer from %d to %d", s.Min, s.Max)
+			if s.auto {
+				help += ", or auto"
+			}
+			help += "."
+		}
+	}
+	if s.Sample != "" {
+		help += "\nExample: " + s.Sample
+	}
+	return help
 }
 
 // equal compares two values of s the way the component interprets them.
@@ -200,6 +231,12 @@ func kind(k Kind) option      { return func(s *Setting) { s.Kind = k } }
 func env(name string) option  { return func(s *Setting) { s.Env = name } }
 func sample(v string) option  { return func(s *Setting) { s.Sample = v } }
 func suggest(v string) option { return func(s *Setting) { s.Suggest = v } }
+func suggestFrom(component, key string) option {
+	if component == "" {
+		return func(*Setting) {}
+	}
+	return func(s *Setting) { s.SuggestFrom = &Ref{Component: component, Key: key} }
+}
 func active(f func(map[string]string) bool) option {
 	return func(s *Setting) { s.Active = f }
 }
@@ -303,6 +340,19 @@ func validSendingThreads(v string) error {
 	if err := json.Unmarshal([]byte(v), &threads); err != nil {
 		return fmt.Errorf("must be a JSON array of objects such as [{\"now\":0}]: %v", err)
 	}
+	if len(threads) == 0 {
+		return fmt.Errorf("must contain at least one reader, such as [{\"now\":0}]")
+	}
+	for _, thread := range threads {
+		if len(thread) != 1 {
+			return fmt.Errorf("each reader must have one name and one delay in seconds")
+		}
+		for name := range thread {
+			if strings.TrimSpace(name) == "" {
+				return fmt.Errorf("reader names must not be empty")
+			}
+		}
+	}
 	return nil
 }
 
@@ -313,6 +363,82 @@ func validTranslations(v string) error {
 	var m map[string]string
 	if err := json.Unmarshal([]byte(v), &m); err != nil {
 		return fmt.Errorf("must be a JSON object of topic names, such as {\"in\":\"out\"}: %v", err)
+	}
+	if m == nil {
+		return fmt.Errorf("must be a JSON object, not null")
+	}
+	return nil
+}
+
+func validTimestamp(v string) error {
+	if v == "" {
+		return nil
+	}
+	if _, err := time.Parse(time.RFC3339, v); err != nil {
+		return fmt.Errorf("must be an RFC 3339 timestamp with a timezone, such as 2026-01-02T03:04:05Z: %w", err)
+	}
+	return nil
+}
+
+func validResendFrom(v string) error {
+	if v == "" {
+		return fmt.Errorf("a start timestamp is required; use 1970-01-01T00:00:00Z to include all history")
+	}
+	return validTimestamp(v)
+}
+
+func validEPS(v string) error {
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < -1 {
+		return fmt.Errorf("must be a finite number of at least -1; for example 10000, or -1 for no throttling")
+	}
+	return nil
+}
+
+var hostNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func validHost(v string) error {
+	if v == "" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(v); err == nil {
+		return nil
+	}
+	if len(v) > 253 || !hostNamePattern.MatchString(v) {
+		return fmt.Errorf("must be an IP address or hostname without a URL scheme, path or port")
+	}
+	return nil
+}
+
+func validBootstrapServers(v string) error {
+	if v == "" {
+		return nil
+	}
+	for _, address := range strings.Split(v, ",") {
+		host, port, err := net.SplitHostPort(strings.TrimSpace(address))
+		n, portErr := strconv.Atoi(port)
+		if err != nil || host == "" || validHost(host) != nil || portErr != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("must be comma-separated host:port entries, such as kafka:9092 or [2001:db8::1]:9093 (ports 1..65535)")
+		}
+	}
+	return nil
+}
+
+func validOID(v string) error {
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ".")
+	arcs := make([]int64, len(parts))
+	for i, part := range parts {
+		n, err := strconv.ParseInt(part, 10, 32)
+		if err != nil || n < 0 {
+			return fmt.Errorf("must be a numeric dotted OID, such as 1.3.6.1.4.1.99999.1")
+		}
+		arcs[i] = n
+	}
+	if len(arcs) < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39) {
+		return fmt.Errorf("must be a valid numeric dotted OID, such as 1.3.6.1.4.1.99999.1")
 	}
 	return nil
 }
@@ -394,25 +520,26 @@ var logLevels = []string{"DEBUG", "INFO", "WARN", "ERROR", "FATAL"}
 func loggingSettings() []Setting {
 	return []Setting{
 		setting(logging.OptionFormat, "text", "Log output format: text or otel (OpenTelemetry JSON).", choices("text", "otel"), fold, check(validLogFormat)),
-		setting(logging.OptionHash, "none", "Per-record log integrity hash algorithm, or none.", check(validHash), sample("sha256")),
-		setting(logging.OptionHashChain, "0", "Anchor interval of the log hash chain; 0 disables chaining.", rng(0, math.MaxInt32), check(validHashChain)),
-		setting(logging.OptionSigningCertificate, "", "Log-signing certificate file; empty disables log signing."),
-		setting(logging.OptionSigningKey, "", "Private key file for the log-signing certificate.", secret),
+		setting(logging.OptionHash, "none", "Add a digest to each log record so its contents can be checked later. Valid algorithms: none, "+strings.Join(logging.SupportedHashAlgorithms(), ", ")+". Names are case-insensitive. Use otel logFormat to retain the structured integrity fields for verification; a hash alone does not authenticate its author.", check(validHash), sample("sha256")),
+		setting(logging.OptionHashChain, "0", "Chain successive log records and emit an anchor every N records. 0 disables chaining; for example 100 anchors every 100 records. Enable a hash algorithm first. Signed anchors provide stronger evidence than an unsigned chain.", rng(0, math.MaxInt32), check(validHashChain), sample("100")),
+		setting(logging.OptionSigningCertificate, "", "PEM certificate identifying the log signer; empty disables signing. Provision its matching private key below and retain the verification certificate outside this host. This is separate from Kafka TLS and UDP authentication certificates.", sample("/etc/airgap/log-signing/signer.crt")),
+		setting(logging.OptionSigningKey, "", "PEM private key matching log-signing-cert. Keep it readable only by the service account; never enter key contents here.", secret, sample("/etc/airgap/log-signing/signer.key")),
 		setting(logging.OptionSignerID, "", "Identifier of the machine or service that signs logs.", sample("signer-1")),
-		setting(logging.OptionSigningEKU, "", "Extended key usage OID required in the log-signing certificate, if any.", sample("1.3.6.1.4.1.99999.1")),
+		setting(logging.OptionSigningEKU, "", "Optional numeric extended-key-usage OID required in the log-signing certificate. Ask your CA for your organization's log-signing policy OID; empty imposes no extra EKU requirement. Do not enter a textual name such as clientAuth.", check(validOID), sample("1.3.6.1.4.1.99999.1")),
 	}
 }
 
 func udpAuthHelp(key string) string {
 	help := map[string]string{
-		"udpAuthEnabled":                          "Authenticate UDP traffic with signed sender keys.",
-		"udpAuthSenderDN":                         "RFC 4514 DN of this sender's UDP authentication certificate.",
-		"udpAuthRecipientDN":                      "RFC 4514 DN of the downstream recipient certificate.",
-		"udpAuthIdentityDir":                      "Directory with this side's certificates and private keys; the valid certificate is selected automatically.",
-		"udpAuthRecipientCertDir":                 "Directory with the recipient (downstream) certificates.",
-		"udpAuthSenderTrustMode":                  "How downstream trusts senders: ca (issued by a trusted CA) or pin (exact certificates).",
-		"udpAuthSenderTrustDir":                   "Directory with trusted sender CA or pinned certificates.",
-		"udpAuthSenderAllowlistFile":              "File listing the sender DNs allowed to deliver data.",
+		"udpAuthEnabled":                          "Authenticate senders and encrypt UDP event datagrams with AES-256-GCM. Enable on upstream, resend and downstream together, and provision identities and trust below. This replaces the removed legacy UDP encryption; false sends plaintext UDP.",
+		"udpAuthSenderDN":                         "Exact RFC 4514 subject DN of this sender's certificate, such as CN=upstream-1,O=Example. It identifies the sender, not a Kafka broker. Downstream must allow this DN. Run airgap-cert-subject /path/to/sender.crt to print the exact DN from the certificate file.",
+		"udpAuthRecipientDN":                      "Exact RFC 4514 subject DN of downstream's recipient certificate, such as CN=downstream-1,O=Example. Must match the certificate provisioned on both sides. Run airgap-cert-subject /path/to/downstream.crt to print the exact DN from the certificate file.",
+		"udpAuthIdentityDir":                      "Local directory containing this side's identity certificates and matching encrypted private keys. Ask the CA for non-CA P-256 leaf certificates (CA:FALSE), keyUsage=keyAgreement, and either no extendedKeyUsage or anyExtendedKeyUsage. A Kafka clientAuth-only certificate is not suitable. Several certificates with overlapping notBefore/notAfter validity periods allow automatic rotation.",
+		"udpAuthKeyPasswordFile":                  "Local text file containing the passphrase for encrypted private keys in udpAuthIdentityDir. Enter its path, not the password. Restrict access to the service account and provision it before startup.",
+		"udpAuthRecipientCertDir":                 "Directory containing downstream's public recipient certificates, never its private key. Copy valid and upcoming recipient certificates here before rotation; the sender selects a usable certificate automatically.",
+		"udpAuthSenderTrustMode":                  "How downstream verifies senders: ca validates against trusted CA certificates, while pin trusts the exact sender certificates you provision. The sender-DN allowlist still controls which identities may deliver records.",
+		"udpAuthSenderTrustDir":                   "Local directory containing trusted sender CA certificates in ca mode, or exact public sender certificates in pin mode. Do not copy sender private keys to downstream.",
+		"udpAuthSenderAllowlistFile":              "Local text file listing the exact RFC 4514 subject DNs of senders permitted to deliver data. Use one allowed DN per line; provision upstream and resend identities as needed. Run airgap-cert-subject /path/to/sender.crt for each sender certificate and copy each output DN onto its own line. Enter the allowlist file's path here, not a DN.",
 		"udpAuthCRLDir":                           "Directory with CRLs for CA trust mode; empty disables CRL checks.",
 		"udpAuthCRLFailurePolicy":                 "What to do when CRLs cannot be checked: warn or fail.",
 		"udpAuthImportEnabled":                    "Import new certificates from the directories while running.",
@@ -454,6 +581,7 @@ func udpAuthSettings(role udpauth.Role, base func(map[string]string) bool) []Set
 		_, emptyErr := probe.Set(key, "")
 		s := Setting{
 			Key: key, Default: def, Help: udpAuthHelp(key), OmitEmpty: emptyErr != nil,
+			Secret: key == "udpAuthKeyPasswordFile",
 			validate: func(v string) error {
 				s := udpauth.NewSettings(role)
 				_, err := s.Set(key, v)
@@ -504,15 +632,20 @@ func tcpAckSettings() []Setting {
 	}
 }
 
-func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest string) []Setting {
+const kafkaCertHelp = "Air-gap can encrypt communication with Kafka using TLS. This PEM client certificate lets Kafka authenticate air-gap. Ask your CA for a currently valid non-CA leaf (basicConstraints=CA:FALSE), keyUsage=digitalSignature, extendedKeyUsage=clientAuth, and a subject DN matching the Kafka principal/ACL policy. Include intermediate certificates after the leaf; Kafka must trust the issuing CA. This implementation requires certFile, keyFile and caFile together for Kafka TLS; leave all three empty for plaintext. This is not a UDP authentication certificate."
+const kafkaKeyHelp = "Local PEM private-key file matching the Kafka client certificate. Prefer an encrypted key and provide its passphrase-file path below. The service account needs read access; keep the key off the opposite side of the diode. Enter a path, not key contents."
+const kafkaCAHelp = "Local PEM bundle of trusted CA certificates used to verify Kafka broker certificates. Broker certificates must be valid for their advertised DNS names or IP addresses (SAN) and serverAuth. Configure this together with certFile and keyFile; this implementation does not support a CA-only Kafka TLS configuration. Leave all three empty for plaintext Kafka."
+const kafkaPasswordHelp = "Local text file containing the passphrase for the encrypted Kafka private key. Enter the filename, never the password itself; for example /etc/stream/certs/client.key.pwd. Restrict it to the service account. Leave empty only when no encrypted client key is used."
+
+func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest, inheritFrom string) []Setting {
 	return []Setting{
-		setting("bootstrapServers", "", "Kafka bootstrap servers, host:port[,host:port].", active(activeIf), sample("kafka:9092")),
-		setting("topic", "", "Kafka topic, or comma-separated topics.", suggest(topicSuggest), sample("transfer")),
-		setting("groupID", "", "Kafka consumer group ID.", active(activeIf)),
-		setting("certFile", "", "Kafka client TLS certificate file.", active(activeIf)),
-		setting("keyFile", "", "Kafka client TLS private key file.", active(activeIf), secret),
-		setting("caFile", "", "Kafka CA certificate file.", active(activeIf)),
-		setting("keyPasswordFile", "", "File with the passphrase for an encrypted Kafka key.", active(activeIf), secret),
+		setting("bootstrapServers", "", "Kafka bootstrap addresses as host:port[,host:port], without http:// or kafka://. Use the source cluster for upstream/resend. Each advertised broker address must be reachable; typically 9092 is plaintext and 9093 is TLS, but ask the Kafka administrator.", active(activeIf), suggestFrom(inheritFrom, "bootstrapServers"), check(validBootstrapServers), sample("kafka:9092")),
+		setting("topic", "", "Source Kafka topic or comma-separated topic list. Existing records are allowed. Leave empty only when selecting topics with topicPattern; empty does not mean that the Kafka topic must contain no data.", suggest(topicSuggest), suggestFrom(inheritFrom, "topic"), sample("transfer")),
+		setting("groupID", "", "Kafka consumer group name used to track reader offsets. Coordinate groups with existing deployments to avoid unexpectedly resuming from another reader's committed offsets.", active(activeIf), sample("airgap-source")),
+		setting("certFile", "", kafkaCertHelp, active(activeIf), suggestFrom(inheritFrom, "certFile"), sample("/etc/stream/certs/client.crt")),
+		setting("keyFile", "", kafkaKeyHelp, active(activeIf), suggestFrom(inheritFrom, "keyFile"), secret, sample("/etc/stream/certs/client.key")),
+		setting("caFile", "", kafkaCAHelp, active(activeIf), suggestFrom(inheritFrom, "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),
+		setting("keyPasswordFile", "", kafkaPasswordHelp, active(activeIf), suggestFrom(inheritFrom, "keyPasswordFile"), secret, sample("/etc/stream/certs/client.key.pwd")),
 	}
 }
 
@@ -553,33 +686,29 @@ func upstreamComponent() *Component {
 	tls := all(tcpOnly, is("tcpTLSEnabled", "true"))
 	pinned := all(tls, is("tcpTLSAuthMode", "pinned"))
 	notPinned := all(tls, isNot("tcpTLSAuthMode", "pinned"))
-	encrypted := is("encryption", "true")
 	s := []Setting{
 		setting("id", "default_upstream", "Instance name used in logs and status messages.", sample("upstream-1")),
 		setting("source", "random", "Event source: kafka, or random for test traffic.", choices("random", "kafka"), suggest("kafka")),
 		setting("transport", "udp", "Transport to downstream: udp (through a diode) or tcp.", choices("udp", "tcp"), fold),
-		setting("nic", "", "Network interface used to send.", sample("eth1")),
-		setting("targetIP", "", "Downstream address to send to.", sample("192.0.2.10")),
+		setting("nic", "", "Local network interface connected to the downstream transport, such as eth1 on Linux or en0 on macOS. This is an interface name, not an IP address; it is used for interface/MTU selection.", sample("eth1")),
+		setting("targetIP", "", "Downstream destination IP address or hostname reachable over the chosen transport. Use the receiving machine's address, not the local sender address. Do not include a scheme or port.", check(validHost), sample("192.0.2.10")),
 		setting("targetPort", "0", "Downstream port to send to.", rng(0, 65535), suggest("1234"), sample("1234")),
 		setting("payloadSize", "auto", "Maximum payload per datagram: auto, or bytes.", rng(0, 65535), autoValue, sample("1400")),
 	}
-	s = append(s, kafkaClientSettings(kafkaOnly, "transfer")...)
+	s = append(s, kafkaClientSettings(kafkaOnly, "transfer", "")...)
 	s = append(s,
-		setting("topicPattern", "", "Regular expression selecting source topics; requires sourceIdEnabled and an empty topic.", check(validRegexp), active(kafkaOnly), sample("^app-.*")),
+		setting("topicPattern", "", "Optional Go regular expression selecting multiple source topics, such as ^app-.*. Requires sourceIdEnabled=true and an empty topic setting (enter - there). For a single existing topic such as transfer, leave this empty.", check(validRegexp), active(kafkaOnly), sample("^app-.*")),
 		setting("topicTranslations", "", `JSON map renaming topics on the wire, such as {"in":"out"}.`, jsonValue, check(validTranslations)),
 		setting("sourceIdEnabled", "false", "Route records into per-source raw topics downstream.", boolean),
 		setting("sourceId", "default", "Kafka-safe source identifier used for per-source routing.", active(is("sourceIdEnabled", "true")), sample("site1")),
-		setting("from", "", "Start reading Kafka from this RFC 3339 time; empty uses the committed offsets.", active(kafkaOnly), sample("2024-01-01T00:00:00Z")),
+		setting("from", "", "Start reading Kafka from this RFC 3339 timestamp, including timezone Z or +01:00. Leave empty and press Enter for normal operation:\n- With saved progress for that Kafka consumer group: resumes where it previously stopped.\n- Without saved progress: starts from the oldest records still available in Kafka, including existing data in your topic (for example, transfer).\nEmpty does not mean start from now.", check(validTimestamp), active(kafkaOnly), sample("2026-01-01T00:00:00Z")),
 		setting("sendingThreads", `[{"now":0}]`, `JSON array of reader threads and their delays in seconds, such as [{"now":0}].`, jsonValue, check(validSendingThreads), active(kafkaOnly), sample(`[{"now":0},{"delayed":60}]`)),
 		setting("deliverFilter", "", "Deliver only part of the stream, for parallel upstreams.", active(kafkaOnly), sample("1,2")),
-		setting("partitionStartValue", "0", "First Kafka partition number handled by this upstream.", atLeast(0), active(kafkaOnly)),
+		setting("partitionStartValue", "0", "Deprecated: first Kafka partition number handled by this upstream.", atLeast(0), deprecated, active(kafkaOnly)),
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/upstream.log")),
 		setting("logStatistics", "0", "Seconds between statistics log records; 0 disables them.", rng(0, math.MaxInt32-1)),
-		setting("encryption", "false", "Encrypt payloads with a symmetric key exchanged using downstream's public key.", boolean),
-		setting("publicKeyFile", "", "Downstream public key used for encryption.", active(encrypted)),
-		setting("generateNewSymmetricKeyEvery", "", "Seconds between new symmetric keys (at least 2).", atLeast(2), omitEmpty, active(encrypted), sample("500")),
-		setting("eps", "-1", "Maximum events per second; -1 disables throttling.", float),
+		setting("eps", "-1", "Maximum events per second; -1 disables throttling. This is an event-rate limit, separate from UDP datagram/byte pacing. Use calibration to choose a sustainable rate.", float, check(validEPS)),
 		setting("compressWhenLengthExceeds", "0", "Compress payloads longer than this many bytes; 0 disables compression.", atLeast(0)),
 		setting("inputFilterRules", "", "Input filter rules file or expression.", sample("/etc/airgap/filter.rules")),
 		setting("inputFilterDefaultAction", "", "Action for records matching no filter rule: allow or deny.", choices("allow", "deny"), fold, emptyOK, sample("deny")),
@@ -591,11 +720,11 @@ func upstreamComponent() *Component {
 		setting("kafkaDelayedReadBuffer", "true", "Buffer delayed reader threads.", boolean, active(kafkaOnly)),
 		setting("kafkaRetryInterval", "5000", "Milliseconds between Kafka connection retries.", atLeast(0), active(kafkaOnly)),
 		setting("memoryLimitBytes", "0", "Memory limit in bytes; 0 detects the limit automatically.", atLeast(0)),
-		setting("memoryHighWatermarkPercent", "80", "Pause Kafka admission at this percent of the memory limit.", atLeast(0)),
-		setting("memoryLowWatermarkPercent", "70", "Resume Kafka admission at this percent of the memory limit.", atLeast(0)),
+		setting("memoryHighWatermarkPercent", "80", "Pause Kafka admission at this percent of the memory limit. Keep it above the low watermark to avoid rapid pause/resume cycles.", rng(0, 100)),
+		setting("memoryLowWatermarkPercent", "70", "Resume Kafka admission below this percent of the memory limit. Keep headroom above the Go soft limit so garbage collection can allow admission to resume.", rng(0, 100)),
 		setting("memoryCheckIntervalMs", "100", "Milliseconds between memory checks.", atLeast(0)),
 		setting("memoryStallStatusIntervalSeconds", "60", "Seconds between status records while admission is paused.", atLeast(0)),
-		setting("goMemoryLimitPercent", "60", "Go runtime soft memory limit as a percent of the memory limit.", atLeast(0)),
+		setting("goMemoryLimitPercent", "60", "Go runtime soft memory limit as a percent of the process/container limit. Keep below the low watermark; 0 preserves the inherited Go memory limit.", rng(0, 100)),
 		setting("memoryHighWatermarkLog", "WARN:Upstream {upstreamId} entering high memory watermark. Pausing Kafka record admission at {memoryCurrentBytes} of {memoryUsedLimitBytes} bytes ({memoryUsedPercent} percent, from {memorySource}).",
 			"LEVEL:message logged at the high memory watermark, or NONE.", sample("NONE")),
 		setting("memoryLowWatermarkLog", "NONE", "LEVEL:message logged at the low memory watermark, or NONE.", sample("INFO:Upstream {upstreamId} resumed")),
@@ -647,37 +776,33 @@ func (c *Component) withAliasEnv(name, key string) *Component {
 }
 
 func resendComponent() *Component {
-	encrypted := is("encryption", "true")
 	always := func(map[string]string) bool { return true }
 	s := []Setting{
 		setting("id", "Resend", "Instance name used in logs.", sample("resend-1")),
-		setting("nic", "", "Network interface used to send.", sample("eth1")),
-		setting("targetIP", "", "Downstream address to send to.", sample("192.0.2.10")),
+		setting("nic", "", "Local interface used by resend. Normally this is the same diode-facing interface as upstream, so its answer is offered as the default.", suggestFrom("upstream", "nic"), sample("eth1")),
+		setting("targetIP", "", "Downstream destination IP address or hostname for resent events. Normally use the same receiver as upstream; its answer is offered as the default.", suggestFrom("upstream", "targetIP"), check(validHost), sample("192.0.2.10")),
 		setting("targetPort", "0", "Downstream UDP port to send to.", rng(0, 65535), suggest("1234"), sample("1234")),
 	}
-	s = append(s, kafkaClientSettings(always, "transfer")...)
+	s = append(s, kafkaClientSettings(always, "", "upstream")...)
 	s = append(s,
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/resend.log")),
 		setting("limit", "all", "Resend all gaps, or only the first.", choices("all", "first"), fold),
 		setting("resendFileName", "", "Gap file produced by create, listing what to resend.", env("RESULT_FILE_NAME"), sample("/var/lib/airgap/resend.json")),
 		setting("logStatistics", "0", "Seconds between statistics log records; 0 disables them.", atLeast(0)),
-		setting("from", "1970-01-01T00:00:00Z", "Resend records from this RFC 3339 time.", sample("2024-01-01T00:00:00Z")),
-		setting("to", "", "Resend records up to this RFC 3339 time; empty means the start time.", sample("2024-02-01T00:00:00Z")),
-		setting("encryption", "false", "Encrypt payloads with downstream's public key.", boolean, fold),
-		setting("publicKeyFile", "", "Downstream public key used for encryption.", active(encrypted)),
-		setting("generateNewSymmetricKeyEvery", "0", "Seconds between new symmetric keys; 0 keeps one key.", atLeast(0), active(encrypted)),
+		setting("from", "1970-01-01T00:00:00Z", "Include resend records from this RFC 3339 timestamp. The default includes all available history; records must still match gaps from the resend file. Specify a timezone, such as Z for UTC.", check(validResendFrom), sample("2026-01-01T00:00:00Z")),
+		setting("to", "", "Include resend records up to this RFC 3339 timestamp. Empty means now, captured once at the start of this resend run, not the from timestamp and not a continually moving cutoff. Enter - to clear a previously configured cutoff.", check(validTimestamp), sample("2026-02-01T00:00:00Z")),
 		setting("payloadSize", "1400", "Maximum payload per datagram: auto, 0, or 500..65459 bytes.", kind(KindInt), autoValue, check(validResendPayload), sample("1200")),
-		setting("eps", "-1", "Maximum events per second; -1 disables throttling.", float),
+		setting("eps", "-1", "Maximum resend events per second; -1 disables throttling. Limit recovery traffic if upstream is simultaneously using the diode to avoid overwhelming downstream.", float, check(validEPS)),
 		setting("compressWhenLengthExceeds", "0", "Compress payloads longer than this many bytes; 0 disables compression.", atLeast(0)),
-		setting("partitionStartValue", "0", "First Kafka partition number handled.", atLeast(0)),
-		setting("partitionStopValue", "0", "Last Kafka partition number handled.", atLeast(0)),
+		setting("partitionStartValue", "0", "Deprecated: first Kafka partition number handled.", atLeast(0), deprecated),
+		setting("partitionStopValue", "0", "Deprecated: partition-range filter; 0 handles all partitions in the resend file.", atLeast(0), deprecated),
 		setting("inputFilterRules", "", "Input filter rules file or expression.", sample("/etc/airgap/filter.rules")),
 		setting("inputFilterDefaultAction", "allow", "Action for records matching no filter rule: allow or deny.", choices("allow", "deny"), fold),
 		setting("inputFilterTimeout", "100", "Regular-expression timeout per record in milliseconds.", atLeast(1)),
 		setting("sourceIdEnabled", "false", "Use upstream's per-source routing; must match upstream.", boolean),
 		setting("sourceId", "", "Upstream's sourceId; must match upstream.", omitEmpty, suggest("default"), active(is("sourceIdEnabled", "true")), sample("site1")),
-		setting("topicTranslations", "", `Upstream's topicTranslations JSON, needed in source mode.`, jsonValue, omitEmpty, sample(`{"logs":"wire"}`)),
+		setting("topicTranslations", "", `JSON object with the same source-to-wire topic renaming as upstream, for example {"logs":"wire"}. Leave empty when topics are not renamed; source-mode resend must reconstruct the same event identities.`, jsonValue, check(validTranslations), omitEmpty, sample(`{"logs":"wire"}`)),
 	)
 	s = append(s, udpAuthSettings(udpauth.RoleSender, always)...)
 	return prefixed(&Component{Name: "resend", EnvPrefix: "AIRGAP_RESEND_", Properties: true, Settings: withLogging(s)})
@@ -691,21 +816,20 @@ func downstreamComponent() *Component {
 		setting("transport", "udp", "Transport from upstream: udp or tcp.", choices("udp", "tcp")),
 		setting("target", "kafka", "Delivery target: kafka, cmd (stdout), or null (discard).", choices("kafka", "cmd", "null")),
 		setting("nic", "", "Network interface to listen on.", sample("eth1")),
-		setting("targetIP", "", "Address to listen on.", sample("0.0.0.0")),
+		setting("targetIP", "", "Local IP address to bind on downstream. Upstream's destination address is offered as the default because it normally names this receiving interface. The address must belong to downstream; override it if upstream uses a NAT or virtual destination address, or use 0.0.0.0 to listen on all IPv4 interfaces.", suggestFrom("upstream", "targetIP"), check(validHost), sample("0.0.0.0")),
 		setting("targetPort", "0", "Port to listen on; must match upstream.", rng(0, 65535), suggest("1234"), sample("1234")),
 		setting("mtu", "auto", "MTU of the receiving interface: auto, or bytes.", rng(0, 65535), autoValue, active(udpOnly), sample("1500")),
-		setting("bootstrapServers", "", "Kafka bootstrap servers, host:port[,host:port].", sample("kafka:9092")),
+		setting("bootstrapServers", "", "Destination Kafka cluster receiving delivered records. Enter host:port[,host:port] without a URL scheme; use addresses reachable from downstream, not the upstream source cluster.", check(validBootstrapServers), sample("kafka:9092")),
 		setting("clientId", "", "Kafka client ID.", sample("downstream-1")),
-		setting("certFile", "", "Kafka client TLS certificate file."),
-		setting("keyFile", "", "Kafka client TLS private key file.", secret),
-		setting("caFile", "", "Kafka CA certificate file."),
-		setting("keyPasswordFile", "", "File with the passphrase for an encrypted Kafka key.", secret),
+		setting("certFile", "", kafkaCertHelp, sample("/etc/stream/certs/client.crt")),
+		setting("keyFile", "", kafkaKeyHelp, secret, sample("/etc/stream/certs/client.key")),
+		setting("caFile", "", kafkaCAHelp, sample("/etc/stream/certs/ca-certificate.crt")),
+		setting("keyPasswordFile", "", kafkaPasswordHelp, secret, sample("/etc/stream/certs/client.key.pwd")),
 		setting("internalTopic", "", "Kafka topic for downstream's own log records; empty disables it.", sample("airgap-status")),
 		setting("topicTranslations", "", `JSON map renaming topics before writing to Kafka, such as {"wire":"out"}.`, jsonValue, check(validTranslations)),
 		setting("sourceIdEnabled", "false", "Write records into per-source raw topics; must match upstream.", boolean),
 		setting("rawTopicPrefix", "raw", "Prefix of per-source raw topics.", sample("rawdata")),
 		setting("rawDefaultPartitions", "1", "Partitions of automatically created raw topics.", rng(1, math.MaxInt32)),
-		setting("privateKeyFiles", "", "Glob of private keys used to decrypt encrypted traffic.", env("PRIVATE_KEY_GLOB"), active(udpOnly), secret, sample("/etc/airgap/keys/*.pem")),
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/downstream.log")),
 		setting("logStatistics", "0", "Seconds between statistics log records (0..60); 0 disables them.", rng(0, 60)),
@@ -723,10 +847,9 @@ func downstreamComponent() *Component {
 		setting("maxNrMessages", strconv.Itoa(int(protocol.DefaultMaxNrMessages)), "Maximum fragments per message; at least upstream's value.", rng(1, 65535)),
 		setting("maxTCPConnections", "256", "Maximum simultaneous TCP connections.", atLeast(1), active(tcpOnly)),
 		setting("tcpShutdownTimeoutMs", "30000", "Milliseconds to drain TCP delivery at shutdown.", rng(1, math.MaxInt64/1_000_000), active(tcpOnly)),
-		setting("keyExchangeMinIntervalSecs", "1", "Minimum seconds between accepted encryption key exchanges.", atLeast(0), active(udpOnly)),
 		setting("enableRxqOvfl", "false", "Report kernel receive-queue drops (SO_RXQ_OVFL).", boolean, fold, active(udpOnly)),
 		setting("tcpTLSAuthMode", "ca", "TLS peer authentication: ca or pinned.", choices("ca", "pinned"), active(tcpOnly)),
-		setting("tcpTLSCertFile", "", "TLS server certificate file; empty uses plain TCP.", active(tcpOnly)),
+		setting("tcpTLSCertFile", "", "PEM server certificate for the TCP link from upstream. Ask the CA for a currently valid non-CA certificate with digitalSignature and serverAuth, plus SANs covering the DNS name/IP used by upstream. Include intermediates after the leaf and use the matching key below. Empty uses unencrypted TCP.", active(tcpOnly), sample("/etc/airgap/tls/downstream.crt")),
 		setting("tcpTLSKeyFile", "", "TLS server private key file.", active(tcpOnly), secret),
 		setting("tcpTLSKeyPasswordFile", "", "File with the passphrase for an encrypted TLS key.", active(tcpOnly), secret),
 		setting("tcpTLSCAFile", "", "CA certificate for verifying upstream client certificates.", active(notPinned), env("TCP_TLS_CA_FILE")),
@@ -749,13 +872,13 @@ func createComponent() *Component {
 	s := []Setting{
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/create.log")),
-		setting("bootstrapServers", "", "Kafka bootstrap servers, host:port[,host:port].", sample("kafka:9092")),
+		setting("bootstrapServers", "", "Kafka cluster containing dedup's gap-report topic. Usually this is downstream's Kafka cluster, so its answer is the default. Enter host:port[,host:port] without a URL scheme.", suggestFrom("downstream", "bootstrapServers"), check(validBootstrapServers), sample("kafka:9092")),
 		setting("topic", "", "Gap topic written by dedup.", suggest("gaps"), sample("gaps")),
-		setting("groupID", "", "Kafka consumer group ID."),
-		setting("certFile", "", "Kafka client TLS certificate file."),
-		setting("keyFile", "", "Kafka client TLS private key file.", secret),
-		setting("caFile", "", "Kafka CA certificate file."),
-		setting("keyPasswordFile", "", "File with the passphrase for an encrypted Kafka key.", secret),
+		setting("groupID", "", "Kafka consumer group used by create while collecting gap reports; choose a name reserved for this recovery workflow.", sample("airgap-create")),
+		setting("certFile", "", kafkaCertHelp, suggestFrom("downstream", "certFile"), sample("/etc/stream/certs/client.crt")),
+		setting("keyFile", "", kafkaKeyHelp, suggestFrom("downstream", "keyFile"), secret, sample("/etc/stream/certs/client.key")),
+		setting("caFile", "", kafkaCAHelp, suggestFrom("downstream", "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),
+		setting("keyPasswordFile", "", kafkaPasswordHelp, suggestFrom("downstream", "keyPasswordFile"), secret, sample("/etc/stream/certs/client.key.pwd")),
 		setting("limit", "all", "Report all gaps, or only the first.", choices("all", "first"), fold),
 		setting("resendFileName", "", "Gap file written for resend.", sample("/var/lib/airgap/resend.json")),
 	}
@@ -765,29 +888,29 @@ func createComponent() *Component {
 func dedupComponent() *Component {
 	sourceMode := is("SOURCE_ID_ENABLED", "true")
 	s := []Setting{
-		setting("BOOTSTRAP_SERVERS", "kafka-downstream.sitia.nu:9092", "Downstream Kafka bootstrap servers.", sample("kafka:9092")),
+		setting("BOOTSTRAP_SERVERS", "kafka-downstream.sitia.nu:9092", "Downstream Kafka cluster holding raw input topics, deduplicated output and gap reports. Enter host:port[,host:port]; configure Kafka Streams TLS separately through its Kafka configuration passthrough when needed.", check(validBootstrapServers), sample("kafka:9092")),
 		setting("RAW_TOPICS", "transfer", "Comma-separated raw topics to deduplicate, or a single prefix* in source mode.", check(validRawTopics), sample("logs,metrics")),
 		setting("RAW_TOPIC_PREFIX", "raw", "Prefix of per-source raw topics; must match downstream.", active(sourceMode), sample("rawdata")),
 		setting("SOURCE_ID_ENABLED", "false", "Read per-source raw topics; must match downstream.", boolean, fold),
 		setting("CLEAN_TOPIC", "dedup", "Output topic for deduplicated records.", sample("clean")),
 		setting("GAP_TOPIC", "gaps", "Topic for gap reports read by create.", sample("holes")),
-		setting("WINDOW_SIZE", "1000", "Offsets per deduplication window.", atLeast(1)),
-		setting("MAX_WINDOWS", "5", "Windows retained per partition.", atLeast(1)),
-		setting("STATE_DIR_CONFIG", "/tmp/var/lib/kafka-streams/state", "Kafka Streams state directory.", sample("/var/lib/dedup/state")),
-		setting("APPLICATION_ID", "dedup-gap-app", "Kafka Streams application ID.", sample("dedup-1")),
+		setting("WINDOW_SIZE", "5000000", "Number of source offsets covered by each deduplication window, not a time interval. Together with MAX_WINDOWS, the defaults retain at least 30 days at 10,000 events/second per source partition, including window-alignment headroom. Larger windows can increase serialized gap-report size; check Kafka message-size limits.", rng(1, math.MaxInt32)),
+		setting("MAX_WINDOWS", "5200", "Maximum windows retained per source partition. Older windows and their gap reports are purged, so missing events outside this range are no longer available for normal resend. With WINDOW_SIZE=5000000, 5200 windows cover 26 billion offsets (at least 30 days at 10,000 EPS). Plan memory, local state and Kafka storage for every partition; faster input shortens the time covered.", rng(1, math.MaxInt32)),
+		setting("STATE_DIR_CONFIG", "/tmp/var/lib/kafka-streams/state", "Local Kafka Streams state directory. Use durable storage writable by the service account in production; /tmp may be cleared on reboot. Size disk and Kafka changelogs for the retained windows across all partitions.", sample("/var/lib/dedup/state")),
+		setting("APPLICATION_ID", "dedup-gap-app", "Kafka Streams application/group ID and internal-topic namespace. All instances sharing one deduplication application must use the same value; changing it creates a separate state namespace and can reprocess data.", sample("dedup-1")),
 		setting("INSTANCE_ID", "", "Instance name; empty uses the host name.", sample("dedup-a")),
 		setting("COMMIT_INTERVAL_MS", "5000", "Kafka Streams commit interval in milliseconds.", atLeast(1)),
 		setting("GAP_EMIT_INTERVAL_SEC", "60", "Seconds between gap reports.", atLeast(1)),
-		setting("PERSIST_INTERVAL_MS", "5000", "Milliseconds between state persistence.", atLeast(1)),
-		setting("FAIL_FAST", "false", "Exit when Kafka cannot be reached.", boolean, fold),
-		setting("FAIL_FAST_STARTUP_TIMEOUT_MS", "30000", "Startup Kafka check timeout in milliseconds.", atLeast(1), active(is("FAIL_FAST", "true"))),
+		setting("PERSIST_INTERVAL_MS", "5000", "Legacy compatibility setting exposed in JMX; it no longer schedules snapshots. Kafka Streams commits input offsets, output and deduplication state together using COMMIT_INTERVAL_MS.", atLeast(1)),
+		setting("FAIL_FAST", "false", "Exit on terminal Kafka Streams errors when true. False enables recovery/retry; temporary Kafka unavailability is diagnosed rather than treated as immediate data loss.", boolean, fold),
+		setting("FAIL_FAST_STARTUP_TIMEOUT_MS", "30000", "Diagnostic interval while waiting for Kafka Streams to reach RUNNING. Recovery continues after this interval; it is not a hard startup deadline.", atLeast(1), active(is("FAIL_FAST", "true"))),
 		setting("FAIL_FAST_CHECK_INTERVAL_MS", "10000", "Milliseconds between Kafka checks.", atLeast(1), active(is("FAIL_FAST", "true"))),
 		setting("FAIL_FAST_CHECK_TIMEOUT_MS", "5000", "Kafka check timeout in milliseconds.", atLeast(1), active(is("FAIL_FAST", "true"))),
-		setting("RETRY_BACKOFF_MS", "5000", "Initial retry backoff in milliseconds.", atLeast(0)),
-		setting("RETRY_BACKOFF_MAX_MS", "60000", "Maximum retry backoff in milliseconds.", atLeast(0)),
-		setting("RETRY_BACKOFF_JITTER_PCT", "20", "Retry backoff jitter in percent.", rng(0, 100)),
-		setting("MISSING_REPORT_INTERVAL_SEC", "60", "Seconds between missing-topic reports.", atLeast(1)),
-		setting("NUM_STANDBY_REPLICAS", "1", "Kafka Streams standby replicas.", atLeast(0)),
+		setting("RETRY_BACKOFF_MS", "5000", "Base wait before dedup retries startup or restarts a stopped Kafka Streams instance, in milliseconds (5000 = 5 seconds). With FAIL_FAST=false, repeated startup exceptions use exponential backoff: by default 5, 10, 20, 40, then 60 seconds before jitter. Some retry paths, such as waiting for missing source topics, use only the base delay. Keep 5000 normally; a shorter wait increases retry load and logging during outages. 0 removes the base wait and can cause rapid retry loops.", atLeast(0), sample("10000")),
+		setting("RETRY_BACKOFF_MAX_MS", "60000", "Maximum exponential retry delay before jitter, in milliseconds (60000 = 1 minute). Must be at least RETRY_BACKOFF_MS. After repeated startup failures with FAIL_FAST=false, the delay doubles until this limit is reached instead of growing indefinitely. Jitter is applied afterwards, so the actual wait can exceed this value: 60000 with 20 percent jitter gives 48 to 72 seconds. This is not a Kafka request timeout or an event-processing delay.", atLeast(0), sample("120000")),
+		setting("RETRY_BACKOFF_JITTER_PCT", "20", "Random variation added to retry delays so multiple dedup instances do not all reconnect simultaneously after an outage. A value of 20 varies each wait by up to 20 percent below or above its base: a 5-second delay becomes approximately 4 to 6 seconds. 0 disables jitter. Keep 20 normally, especially when running several dedup instances.", rng(0, 100), sample("10")),
+		setting("MISSING_REPORT_INTERVAL_SEC", "60", "Seconds between each input partition's [MISSING-REPORT] log entries. These report missing records and processing statistics, including received/emitted records, duplicates, filled gaps and EPS; they do not report missing Kafka topics. 60 means about one report per partition per minute; 300 reduces log volume to about one every five minutes. This controls monitoring logs only, not gap retention, automatic resending, or gap publication to Kafka (GAP_EMIT_INTERVAL_SEC).", atLeast(1), sample("300")),
+		setting("NUM_STANDBY_REPLICAS", "1", "Requested number of extra warm copies of Kafka Streams dedup/gap state on other running dedup instances with the same APPLICATION_ID. 1 requests one standby per active task and needs at least two instances to place both copies. Warm state can shorten failover, but uses additional disk, memory and Kafka traffic. Use 0 for a single-instance deployment; after failure it restores state from Kafka changelogs instead of taking over a warm copy. This is not the Kafka topic replication factor and does not create extra dedup instances.", atLeast(0), sample("0")),
 	}
 	return prefixed(&Component{Name: "dedup", Settings: s})
 }
@@ -814,7 +937,7 @@ var shared = []Shared{
 	{Name: "targetPort", Help: "Port downstream listens on and upstream and resend send to.", Refs: []Ref{{"upstream", "targetPort"}, {"downstream", "targetPort"}, {"resend", "targetPort"}}},
 	{Name: "sourceIdEnabled", Help: "Per-source topic routing, used by upstream, resend, downstream and dedup.", Refs: []Ref{{"upstream", "sourceIdEnabled"}, {"downstream", "sourceIdEnabled"}, {"resend", "sourceIdEnabled"}, {"dedup", "SOURCE_ID_ENABLED"}}},
 	{Name: "sourceId", Help: "Source identifier shared by upstream and resend.", Refs: []Ref{{"upstream", "sourceId"}, {"resend", "sourceId"}}},
-	{Name: "udpAuthEnabled", Help: "Authenticated UDP, used by upstream, resend and downstream.", Refs: []Ref{{"upstream", "udpAuthEnabled"}, {"downstream", "udpAuthEnabled"}, {"resend", "udpAuthEnabled"}}},
+	{Name: "udpAuthEnabled", Help: "UDP authentication and AES-256-GCM encryption, enabled consistently for upstream, resend and downstream.", Refs: []Ref{{"upstream", "udpAuthEnabled"}, {"downstream", "udpAuthEnabled"}, {"resend", "udpAuthEnabled"}}},
 	{Name: "udpAuthRecipientDN", Help: "RFC 4514 DN of downstream's UDP authentication certificate.", Refs: []Ref{{"upstream", "udpAuthRecipientDN"}, {"resend", "udpAuthRecipientDN"}, {"downstream", "udpAuthRecipientDN"}}},
 	{Name: "tcpAckMode", Help: "TCP acknowledgement mode used by both sides.", Refs: []Ref{{"upstream", "tcpAckMode"}, {"downstream", "tcpAckMode"}}},
 	{Name: "tcpAckMaxInFlight", Help: "TCP acknowledgement window used by both sides.", Refs: []Ref{{"upstream", "tcpAckMaxInFlight"}, {"downstream", "tcpAckMaxInFlight"}}},

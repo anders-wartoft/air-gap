@@ -110,7 +110,6 @@ targetPort=1234
 transport=tcp
 source=random
 eps=20
-encryption=false
 payloadSize=1400
 topic=transfer
 EOF2
@@ -124,7 +123,6 @@ source=kafka
 bootstrapServers=kafka:9092
 topic=source
 groupID=tc44
-encryption=false
 payloadSize=1400
 logStatistics=5
 tcpRetryTimes=3

@@ -13,9 +13,7 @@ func (c TransferConfiguration) WarnProductionConfiguration(phase string) {
 	if c.caFile == "" {
 		warn("caFile", "", "Kafka input uses an unencrypted connection.")
 	}
-	if !c.encryption {
-		warn("encryption", false, "UDP resend sends unencrypted event payloads.")
-	} else if c.generateNewSymmetricKeyEvery == 0 {
-		warn("generateNewSymmetricKeyEvery", 0, "One symmetric key is used throughout the resend job.")
+	if !c.udpAuth.Enabled {
+		warn("udpAuthEnabled", false, "UDP resend sends unauthenticated, unencrypted event payloads.")
 	}
 }

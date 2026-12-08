@@ -34,8 +34,7 @@ func NewUDPAdapter(config TransferConfiguration) *UDPAdapter {
 	addr := fmt.Sprintf("%s:%d", config.targetIP, config.targetPort)
 	a := &UDPAdapter{inner: udp.NewUDPAdapterLinux(addr)}
 	a.inner.SetPressureFilter(func(packet []byte) bool {
-		return len(packet) > 0 && (packet[0] == protocol.TYPE_KEY_EXCHANGE ||
-			packet[0] == protocol.TYPE_STATUS || packet[0] == protocol.TYPE_ERROR)
+		return len(packet) > 0 && (packet[0] == protocol.TYPE_STATUS || packet[0] == protocol.TYPE_ERROR)
 	})
 
 	a.inner.Setup(

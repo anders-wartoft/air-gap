@@ -406,11 +406,7 @@ func (l *LoggerType) GetLogLevel() string {
 
 // This needs to be in all main packages
 func (l *LoggerType) SetLogFile(filename string) error {
-	err := os.MkdirAll(filepath.Dir(filename), 0755)
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+	f, err := openLogFile(filename)
 	if err != nil {
 		return err
 	}
@@ -429,6 +425,42 @@ func (l *LoggerType) SetLogFile(filename string) error {
 		}
 	}
 	return nil
+}
+
+// CheckLogFile verifies that a configured log path is writable and applies
+// the same permissions as the active logger.
+func CheckLogFile(filename string) error {
+	f, err := openLogFile(filename)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(""); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func openLogFile(filename string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(filename), 0o750); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o640)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.Mode().IsRegular() {
+		if err := f.Chmod(0o640); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return f, nil
 }
 
 // setOutputForTest redirects both writers. Tests need the raw writer and the

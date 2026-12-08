@@ -745,6 +745,9 @@ def build_chain_record(
     )
     run_id = str(value_of(attributes, "airgap.log.run.id"))
     segment_id = str(value_of(attributes, "airgap.log.segment.id"))
+    restart = optional_value(attributes, "airgap.log.chain.restart", False)
+    if type(restart) is not bool:
+        raise VerificationFailure("airgap.log.chain.restart must be boolean")
     return ChainRecord(
         group=(run_id, segment_id),
         seq=seq,
@@ -753,7 +756,7 @@ def build_chain_record(
         previous=previous,
         computed=computed,
         recorded=recorded,
-        restart=bool(optional_value(attributes, "airgap.log.chain.restart", False)),
+        restart=restart,
         result=result,
     )
 
@@ -991,12 +994,31 @@ def verify_chain_continuity(results: List[EventResult]) -> None:
                     f"duplicate sequence {record.seq} in run/segment; "
                     f"also present in Event {duplicate.result.index}",
                 )
-            elif record.restart:
+            elif record.restart and previous is not None:
                 record.result.check(
                     "continuity",
-                    True,
-                    "declared chain restart; previous boundary accepted",
+                    False,
+                    "chain restart marker is only valid on the first record "
+                    "of a segment",
                 )
+            elif record.restart:
+                try:
+                    process_start = segment_process_start(records)
+                    expected = chain_genesis(
+                        record.result, record.version, record.algorithm, process_start
+                    )
+                except VerificationFailure as exc:
+                    record.result.check("continuity", False, str(exc))
+                else:
+                    matches = record.previous == expected
+                    record.result.check(
+                        "continuity",
+                        matches,
+                        "segment genesis verified"
+                        if matches
+                        else "chain restart does not start from the expected "
+                        "segment genesis",
+                    )
             elif previous is None:
                 record.result.check(
                     "continuity",
@@ -1032,6 +1054,48 @@ def verify_chain_continuity(results: List[EventResult]) -> None:
                 )
             seen_sequences[record.seq] = record
             previous = record
+
+
+def segment_process_start(records: List[ChainRecord]) -> int:
+    starts = set()
+    for record in records:
+        value = optional_value(
+            record.result.attributes, "airgap.log.process.start_unix_nano"
+        )
+        if value is None:
+            continue
+        if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+            raise VerificationFailure("invalid airgap.log.process.start_unix_nano")
+        starts.add(value)
+    if not starts:
+        raise VerificationFailure(
+            "cannot verify chain restart without process-start metadata"
+        )
+    if len(starts) != 1:
+        raise VerificationFailure(
+            "process-start metadata differs within a chain segment"
+        )
+    return starts.pop()
+
+
+def chain_genesis(
+    result: EventResult, version: str, algorithm: str, process_start: int
+) -> bytes:
+    service_name = value_of(result.resource, "service.name")
+    instance_id = value_of(result.resource, "service.instance.id")
+    if not isinstance(service_name, str) or not isinstance(instance_id, str):
+        raise VerificationFailure("invalid service identity metadata for chain genesis")
+    start = (process_start & ((1 << 64) - 1)).to_bytes(8, "big")
+    return digest_bytes(
+        algorithm,
+        CHAIN_DOMAINS[version]
+        + b"\x00genesis\x00"
+        + service_name.encode("utf-8")
+        + b"\x00"
+        + instance_id.encode("utf-8")
+        + b"\x00"
+        + start,
+    )
 
 
 def hit_identity(hit: Dict[str, Any]) -> str:

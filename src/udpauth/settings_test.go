@@ -82,6 +82,7 @@ func TestEnvironmentNames(t *testing.T) {
 		"udpAuthSenderDN":                   "UDP_AUTH_SENDER_DN",
 		"udpAuthCRLDir":                     "UDP_AUTH_CRL_DIR",
 		"udpAuthCRLFailurePolicy":           "UDP_AUTH_CRL_FAILURE_POLICY",
+		"udpAuthKeyPasswordFile":            "UDP_AUTH_KEY_PASSWORD_FILE",
 		"udpAuthMaxKeyAgeSeconds":           "UDP_AUTH_MAX_KEY_AGE_SECONDS",
 		"udpAuthRecipientMaxExpiredSeconds": "UDP_AUTH_RECIPIENT_MAX_EXPIRED_SECONDS",
 	} {
@@ -100,10 +101,11 @@ func TestEnvironmentNames(t *testing.T) {
 
 func TestApplyEnvironment(t *testing.T) {
 	env := map[string]string{
-		"AIRGAP_UPSTREAM_UDP_AUTH_ENABLED":      "true",
-		"AIRGAP_UPSTREAM_UDP_AUTH_SENDER_DN":    "CN=upstream-1,OU=Diode,O=Example",
-		"AIRGAP_UPSTREAM_UDP_AUTH_CRL_DIR":      "/ignored/for/sender",
-		"AIRGAP_UPSTREAM_UDP_AUTH_IDENTITY_DIR": "",
+		"AIRGAP_UPSTREAM_UDP_AUTH_ENABLED":           "true",
+		"AIRGAP_UPSTREAM_UDP_AUTH_SENDER_DN":         "CN=upstream-1,OU=Diode,O=Example",
+		"AIRGAP_UPSTREAM_UDP_AUTH_CRL_DIR":           "/ignored/for/sender",
+		"AIRGAP_UPSTREAM_UDP_AUTH_IDENTITY_DIR":      "",
+		"AIRGAP_UPSTREAM_UDP_AUTH_KEY_PASSWORD_FILE": "/etc/airgap/key.pwd",
 	}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 	s := NewSettings(RoleSender)
@@ -115,7 +117,7 @@ func TestApplyEnvironment(t *testing.T) {
 	if !s.Enabled || s.SenderDN != "CN=upstream-1,OU=Diode,O=Example" || s.IdentityDir != "/from/properties" {
 		t.Fatalf("environment not applied correctly: %+v", s)
 	}
-	if len(applied) != 2 {
+	if len(applied) != 3 {
 		t.Fatalf("applied = %v", applied)
 	}
 	if _, err := s.ApplyEnvironment("AIRGAP_UPSTREAM_", lookup, true); err == nil || !strings.Contains(err.Error(), "UDP_AUTH_IDENTITY_DIR") {
@@ -133,6 +135,7 @@ func validSender() Settings {
 	for k, v := range map[string]string{
 		"udpAuthEnabled": "true", "udpAuthSenderDN": testSenderDN, "udpAuthRecipientDN": testRecipientDN,
 		"udpAuthIdentityDir": "/id", "udpAuthRecipientCertDir": "/recip",
+		"udpAuthKeyPasswordFile": "/keys/passphrase",
 	} {
 		if _, err := s.Set(k, v); err != nil {
 			panic(err)
@@ -190,21 +193,18 @@ func TestSettingsValidate(t *testing.T) {
 }
 
 func TestSettingsCheckTransport(t *testing.T) {
-	if err := validSender().CheckTransport("udp", false); err != nil {
+	if err := validSender().CheckTransport("udp"); err != nil {
 		t.Fatal(err)
 	}
-	if err := validSender().CheckTransport("udp", true); err == nil {
-		t.Fatal("authenticated UDP with legacy encryption must be rejected")
-	}
-	if err := validSender().CheckTransport("tcp", false); err == nil {
+	if err := validSender().CheckTransport("tcp"); err == nil {
 		t.Fatal("explicit udpAuth settings with TCP must be rejected")
 	}
 	s := NewSettings(RoleSender)
 	s.Set("udpAuthEnabled", "false")
-	if err := s.CheckTransport("tcp", false); err == nil {
+	if err := s.CheckTransport("tcp"); err == nil {
 		t.Fatal("even udpAuthEnabled=false is an explicit setting rejected with TCP")
 	}
-	if err := NewSettings(RoleSender).CheckTransport("tcp", true); err != nil {
+	if err := NewSettings(RoleSender).CheckTransport("tcp"); err != nil {
 		t.Fatalf("defaults are compatible with TCP: %v", err)
 	}
 }
@@ -217,18 +217,27 @@ func TestSettingsBuildConfigs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if sc.SenderDN.String() != testSenderDN || sc.MaxKeyAge != time.Hour || sc.Preannounce != 0 ||
-		sc.ExchangeInterval != 5*time.Second || sc.PayloadSize != 1400 || sc.SenderMaxExpired != -1 {
+		sc.ExchangeInterval != 5*time.Second || sc.PayloadSize != 1400 || sc.SenderMaxExpired != -1 ||
+		sc.IdentityKeyPasswordFile != "/keys/passphrase" {
 		t.Fatalf("sender config: %+v", sc)
 	}
 	r := validReceiver("ca")
 	r.Set("udpAuthCRLFailurePolicy", "fail")
+	r.Set("udpAuthKeyPasswordFile", "/keys/passphrase")
 	rc, err := r.ReceiverConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rc.TrustMode != TrustCA || rc.CRLFailurePolicy != CRLFail || rc.ExpiryGrace != 5*time.Minute ||
-		rc.ExchangeReassemblyTimeout != 30*time.Second || rc.MaxKeysTotal != 4096 || rc.StatusBurstDatagrams != 200 {
+		rc.ExchangeReassemblyTimeout != 30*time.Second || rc.MaxKeysTotal != 4096 ||
+		rc.StatusBurstDatagrams != 200 || rc.IdentityKeyPasswordFile != "/keys/passphrase" {
 		t.Fatalf("receiver config: %+v", rc)
+	}
+	if got := r.LogValue("udpAuthKeyPasswordFile"); got != "[set]" {
+		t.Fatalf("password-file log value = %q", got)
+	}
+	if got := r.LogEnvironmentValue("UDP_AUTH_KEY_PASSWORD_FILE"); got != "[set]" {
+		t.Fatalf("password-file environment log value = %q", got)
 	}
 }
 

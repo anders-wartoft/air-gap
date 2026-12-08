@@ -27,22 +27,23 @@ type ReportFunc func(Severity, Category, string)
 
 // SenderConfig configures an authenticated sender (upstream or resend).
 type SenderConfig struct {
-	SenderDN             DN
-	RecipientDN          DN
-	IdentityDir          string
-	RecipientCertDir     string
-	SenderMaxExpired     int64
-	RecipientMaxExpired  int64
-	MaxKeyAge            time.Duration
-	Preannounce          time.Duration
-	ExchangeInterval     time.Duration
-	MaxDatagramsPerKey   uint64
-	MaxBytesPerKey       uint64
-	MaxExchangeBytes     int
-	MaxExchangeFragments int
-	PayloadSize          int
-	Now                  func() time.Time
-	Report               ReportFunc
+	SenderDN                DN
+	RecipientDN             DN
+	IdentityDir             string
+	IdentityKeyPasswordFile string
+	RecipientCertDir        string
+	SenderMaxExpired        int64
+	RecipientMaxExpired     int64
+	MaxKeyAge               time.Duration
+	Preannounce             time.Duration
+	ExchangeInterval        time.Duration
+	MaxDatagramsPerKey      uint64
+	MaxBytesPerKey          uint64
+	MaxExchangeBytes        int
+	MaxExchangeFragments    int
+	PayloadSize             int
+	Now                     func() time.Time
+	Report                  ReportFunc
 }
 
 func (c *SenderConfig) validate() error {
@@ -136,7 +137,7 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 
 // Reload rereads the identity and recipient directories.
 func (s *Sender) Reload() error {
-	ids, idWarn, idErr := loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN)
+	ids, idWarn, idErr := loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
 	recips, rWarn, rErr := loadCandidates(s.cfg.RecipientCertDir, s.cfg.RecipientDN)
 	for _, w := range append(idWarn, rWarn...) {
 		s.cfg.Report(SeverityWarning, CategoryCertificate, w)

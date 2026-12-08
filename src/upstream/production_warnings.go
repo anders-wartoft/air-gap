@@ -43,7 +43,7 @@ func (c TransferConfiguration) WarnProductionConfiguration(phase string) {
 		if !c.tcpTLSEnabled {
 			warn("tcpTLSEnabled", false, "TCP transport sends unencrypted event payloads.")
 		}
-	} else if !c.encryption {
-		warn("encryption", false, "UDP transport sends unencrypted event payloads.")
+	} else if !c.udpAuth.Enabled {
+		warn("udpAuthEnabled", false, "UDP transport sends unauthenticated, unencrypted event payloads.")
 	}
 }

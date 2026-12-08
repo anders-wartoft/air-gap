@@ -105,62 +105,45 @@ func TestSourceIdentityRejectsInvalidConfiguration(t *testing.T) {
 func TestSourceIdentityAllEventPayloads(t *testing.T) {
 	saved := config
 	t.Cleanup(func() { config = saved })
-	for _, encrypted := range []bool{false, true} {
-		for _, kind := range []string{"normal", "empty", "lost"} {
-			t.Run(fmtSourceCase(encrypted, kind), func(t *testing.T) {
-				config = DefaultConfiguration()
-				config.sourceIDEnabled, config.sourceID = true, "133742"
-				config.payloadSize = 1400
-				config.encryption = encrypted
-				config.key = []byte("0123456789abcdef0123456789abcdef")
-				config.lostEventDirectory = ""
-				payload := []byte("event")
-				if kind == "empty" {
-					payload = []byte{}
+	for _, kind := range []string{"normal", "empty", "lost"} {
+		t.Run(kind, func(t *testing.T) {
+			config = DefaultConfiguration()
+			config.sourceIDEnabled, config.sourceID = true, "133742"
+			config.payloadSize = 1400
+			config.lostEventDirectory = ""
+			payload := []byte("event")
+			if kind == "empty" {
+				payload = []byte{}
+			}
+			if kind == "lost" {
+				config.maxEventBytes = 1
+			}
+			transport := &captureTransport{}
+			if !kafkaHandlerWithContext(context.Background(), time.Time{}, transport,
+				"transfer_0_7", nil, time.Now(), payload) {
+				t.Fatal("event was not delivered")
+			}
+			cache := protocol.CreateMessageCache()
+			found := false
+			for _, packet := range transport.messages {
+				kindByte, id, body, err := protocol.ParseMessage(packet, cache)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if kind == "lost" {
-					config.maxEventBytes = 1
+				if protocol.IsMessageType(kindByte, protocol.TYPE_STATUS) || body == nil {
+					continue
 				}
-				transport := &captureTransport{}
-				if !kafkaHandlerWithContext(context.Background(), time.Time{}, transport,
-					"transfer_0_7", nil, time.Now(), payload) {
-					t.Fatal("event was not delivered")
+				found = true
+				if id != "133742_transfer_0_7" {
+					t.Fatalf("event identity = %q", id)
 				}
-				cache := protocol.CreateMessageCache()
-				found := false
-				for _, packet := range transport.messages {
-					kindByte, id, body, err := protocol.ParseMessage(packet, cache)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if protocol.IsMessageType(kindByte, protocol.TYPE_STATUS) || body == nil {
-						continue
-					}
-					found = true
-					if id != "133742_transfer_0_7" {
-						t.Fatalf("event identity = %q", id)
-					}
-					if encrypted {
-						body, err = protocol.Decrypt(body, config.key)
-						if err != nil {
-							t.Fatal(err)
-						}
-					}
-					if kind == "lost" && !strings.HasPrefix(string(body), lostEventPrefix) {
-						t.Fatalf("missing lost event guard: %q", body)
-					}
+				if kind == "lost" && !strings.HasPrefix(string(body), lostEventPrefix) {
+					t.Fatalf("missing lost event guard: %q", body)
 				}
-				if !found {
-					t.Fatal("no data event captured")
-				}
-			})
-		}
+			}
+			if !found {
+				t.Fatal("no data event captured")
+			}
+		})
 	}
-}
-
-func fmtSourceCase(encrypted bool, kind string) string {
-	if encrypted {
-		return "encrypted/" + kind
-	}
-	return "cleartext/" + kind
 }

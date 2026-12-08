@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"sitia.nu/airgap/src/internal/properties"
 )
 
 // Loaded is the state recovered from a configuration directory.
@@ -112,6 +114,9 @@ func loadComponent(dir string, c *Component, gen int) (map[string]string, []stri
 				return nil, nil, fmt.Errorf("%s: %w", propsName, err)
 			}
 			for _, e := range preserved {
+				if handled, _ := properties.RemovedUDPEncryption(e.Name, e.Value); handled {
+					continue
+				}
 				key, err := c.propertyKey(e.Name)
 				if err != nil {
 					return nil, nil, fmt.Errorf("%s: %w", propsName, err)
@@ -135,6 +140,9 @@ func loadComponent(dir string, c *Component, gen int) (map[string]string, []stri
 			return nil, nil, fmt.Errorf("%s: %w", envName, err)
 		}
 		for _, e := range preserved {
+			if handled, _ := properties.RemovedUDPEnvironment(e.Name, c.EnvPrefix, e.Value); handled {
+				continue
+			}
 			s := c.settingByEnv(e.Name)
 			if s == nil {
 				return nil, nil, fmt.Errorf("%s: unknown variable %s", envName, e.Name)
@@ -151,6 +159,12 @@ func loadComponent(dir string, c *Component, gen int) (map[string]string, []stri
 	}
 
 	for _, e := range propsActive {
+		if handled, err := properties.RemovedUDPEncryption(e.Name, e.Value); handled {
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", propsName, err)
+			}
+			continue
+		}
 		key, err := c.propertyKey(e.Name)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", propsName, err)
@@ -158,6 +172,12 @@ func loadComponent(dir string, c *Component, gen int) (map[string]string, []stri
 		values[key], source[key], fromProperties[key] = e.Value, propsName, e.Value
 	}
 	for _, e := range envActive {
+		if handled, err := properties.RemovedUDPEnvironment(e.Name, c.EnvPrefix, e.Value); handled {
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", envName, err)
+			}
+			continue
+		}
 		if c.EnvPrefix == "" && strings.HasPrefix(e.Name, kafkaPassthrough) && c.Setting(e.Name) == nil {
 			values[e.Name] = e.Value
 			continue

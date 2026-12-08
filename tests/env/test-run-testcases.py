@@ -86,6 +86,8 @@ class BatchRunnerTests(unittest.TestCase):
             '  case "$1" in\n'
             f"    59) cat <<'TABLE'\n{TCP_TABLE}\nTABLE\n;;\n"
             f"    54) cat <<'TABLE'\n{UDP_TABLE}\nTABLE\n;;\n"
+            '    60) printf "%s\\n" "TC60_UDP_PERF|fixed|8,000|1,200|0|0" '
+            '"TC60_UDP_PERF|calibrated|16,000|900|0|0";;\n'
             '  esac\n'
             'fi\n'
             'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
@@ -113,9 +115,9 @@ class BatchRunnerTests(unittest.TestCase):
         )
 
     def test_successful_batch_reprints_throughput_tables_after_chain_ok(self):
-        for number in (54, 59):
+        for number in (54, 59, 60):
             shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
-        result = self.run_batch("--log-dir", "logs", "54,59")
+        result = self.run_batch("--log-dir", "logs", "54,59,60")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         final = result.stdout.split("chain OK\n", 1)[1]
         self.assertIn(TCP_TABLE, final)
@@ -124,8 +126,40 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertEqual(final.count("| UDP pacing |"), 1)
         self.assertLess(final.index(TCP_TABLE), final.index(UDP_TABLE))
         self.assertIn("injected downstream stall", final)
+        self.assertIn("| On (fixed + authenticated + encrypted, TC-60) | 8,000 | 1,200 | 0 | 0 |", final)
+        self.assertIn("| On (calibrated + authenticated + encrypted, TC-60) | 16,000 | 900 | 0 | 0 |", final)
         overview = (self.root / "logs/overview.log").read_text()
         self.assertTrue(overview.endswith(final.lstrip()), overview)
+
+    def test_authenticated_profiles_have_their_own_table_without_tc54(self):
+        shutil.copy2(HERE / "testcases/60.env", self.runner / "testcases/60.env")
+        result = self.run_batch("--log-dir", "logs", "60")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        final = result.stdout.split("chain OK\n", 1)[1]
+        self.assertEqual(final.count("| UDP pacing |"), 1)
+        self.assertIn("| On (fixed + authenticated + encrypted, TC-60) | 8,000 | 1,200 | 0 | 0 |", final)
+        self.assertIn("| On (calibrated + authenticated + encrypted, TC-60) | 16,000 | 900 | 0 | 0 |", final)
+        self.assertIn("preflight", (self.runner / "pacing-calls").read_text())
+
+    def test_invalid_authenticated_profile_rows_fail_before_chain_ok(self):
+        shutil.copy2(HERE / "testcases/60.env", self.runner / "testcases/60.env")
+        fixed = "TC60_UDP_PERF|fixed|8000|1200|0|0"
+        calibrated = "TC60_UDP_PERF|calibrated|16000|900|0|0"
+        for rows in (
+            [fixed], [fixed, fixed], [fixed, calibrated, calibrated],
+            [fixed, calibrated.replace("calibrated", "unknown")],
+            [fixed, calibrated.replace("16000", "bad")],
+            [fixed, calibrated + "|extra"],
+        ):
+            with self.subTest(rows=rows):
+                (self.runner / "run-testcase.sh").write_text(
+                    "#!/usr/bin/env bash\nprintf '%s\\n' " +
+                    " ".join(f"'{row}'" for row in rows) + "\n"
+                )
+                result = self.run_batch("60")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertNotIn("chain OK", result.stdout)
+                self.assertIn("TC-60 UDP performance", result.stderr)
 
     def test_throughput_summary_ignores_stale_unselected_and_skipped_logs(self):
         shutil.copy2(HERE / "testcases/59.env", self.runner / "testcases/59.env")
@@ -184,7 +218,7 @@ class BatchRunnerTests(unittest.TestCase):
             self.assertIn(message, result.stdout)
             self.assertIn(message, overview)
         self.assertLess(overview.index("Kafka calibration: completed"), overview.index("UDP calibration: running"))
-        self.assertLess(overview.index("UDP calibration: completed"), overview.index("testcase 1 RUNNING"))
+        self.assertLess(overview.index("UDP calibration: completed"), overview.index("testcase 1 - RUNNING"))
 
     def test_saved_calibration_roundtrips_and_loading_skips_both_preflights(self):
         first = self.run_batch("--save-calibration", "tuning/calibration.json", "1")
@@ -314,16 +348,18 @@ class BatchRunnerTests(unittest.TestCase):
         overview = (self.root / "logs/overview.log").read_text()
         lines = overview.split("─── chain summary ───", 1)[0].splitlines()
         markers = [line for line in lines if line.startswith(("---", "───", "✅", "❌", "🤔"))]
-        self.assertEqual(len(markers), 9)
+        self.assertEqual(len(markers), 11)
         self.assertEqual(markers[0], "--- batch started: 1 2 16 17 3 ---")
-        self.assertEqual(markers[1], "─── testcase 1 RUNNING ───")
+        self.assertEqual(markers[1], "─── testcase 1 - RUNNING ───")
         self.assertRegex(markers[2], r"^✅ testcase 1\s+.*\(PASS, \d+s\)$")
-        self.assertEqual(markers[3], "─── testcase 2 RUNNING ───")
+        self.assertEqual(markers[3], "─── testcase 2 - RUNNING ───")
         self.assertRegex(markers[4], r"^❌ testcase 2\s+.*\(FAIL, \d+s\)$")
-        self.assertRegex(markers[5], r"^🤔 testcase 16\s+.*\(SKIP\)$")
-        self.assertRegex(markers[6], r"^🤔 testcase 17\s+.*\(SKIP\)$")
-        self.assertEqual(markers[7], "─── testcase 3 RUNNING ───")
-        self.assertRegex(markers[8], r"^✅ testcase 3\s+.*\(PASS, \d+s\)$")
+        self.assertEqual(markers[5], "─── testcase 16 - SKIP ───")
+        self.assertRegex(markers[6], r"^🤔 testcase 16\s+.*\(SKIP\)$")
+        self.assertEqual(markers[7], "─── testcase 17 - SKIP ───")
+        self.assertRegex(markers[8], r"^🤔 testcase 17\s+.*\(SKIP\)$")
+        self.assertEqual(markers[9], "─── testcase 3 - RUNNING ───")
+        self.assertRegex(markers[10], r"^✅ testcase 3\s+.*\(PASS, \d+s\)$")
         self.assertIn("--- batch complete: 2 passed, 1 failed, 2 skipped ---", overview)
         self.assertIn("exit code: 7;", overview)
         self.assertIn("log: tc-2.log", overview)
@@ -420,6 +456,13 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertEqual(len(assignments), 1)
                 self.assertTrue(assignments[0])
                 self.assertFalse(set(assignments[0]) - supported)
+                titles = [
+                    line.partition("=")[2].strip().strip('"')
+                    for line in manifest.read_text().splitlines()
+                    if line.startswith("TC_TITLE=")
+                ]
+                self.assertEqual(len(titles), 1)
+                self.assertTrue(titles[0])
 
     def test_real_partial_and_recovery_cases_are_mapped_to_their_paths(self):
         for number in (8, 22, 30, 50, 51, 53):
@@ -771,6 +814,42 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertFalse((self.runner / "docker-calls").exists())
                 self.assertFalse((self.runner / "kafka-calls").exists())
 
+    def test_udp_preflight_sorts_and_deduplicates_kafka_candidates(self):
+        shutil.copy2(HERE / "calibrate-test-udp.sh", self.runner)
+        binaries = self.root / "bin"
+        binaries.mkdir()
+        for name in ("upstream", "downstream"):
+            (binaries / name).touch()
+        (self.root / "docker").write_text(
+            '#!/usr/bin/env bash\n'
+            'case " $* " in *" up -d "*) exit 73;; esac\n'
+            'exit 0\n'
+        )
+        for poll, ack_poll, batch, ack_batch in (
+            (4, 512, 512, 128),
+            (512, 4, 512, 32),
+            (4, 512, 32, 512),
+            (128, 128, 512, 512),
+        ):
+            with self.subTest(poll=poll, ack_poll=ack_poll, batch=batch, ack_batch=ack_batch):
+                environment = dict(self.environment)
+                environment.update({
+                    "TC52_KAFKA_POLL_SIZE": str(poll),
+                    "TC52_BATCH_SIZE": str(batch),
+                    "AIRGAP_TEST_ACK_KAFKA_POLL_SIZE": str(ack_poll),
+                    "AIRGAP_TEST_ACK_BATCH_SIZE": str(ack_batch),
+                })
+                results = self.root / f"calibration-{poll}-{ack_poll}-{batch}-{ack_batch}"
+                completed = subprocess.run(
+                    ["bash", str(self.runner / "calibrate-test-udp.sh"),
+                     str(results), str(binaries)],
+                    cwd=self.root, env=environment, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(completed.returncode, 73, completed.stdout + completed.stderr)
+                options = json.loads((results / "options.json").read_text())
+                self.assertEqual(options["kafka"]["pollSizes"], sorted({poll, ack_poll}))
+                self.assertEqual(options["kafka"]["batchSizes"], sorted({batch, ack_batch}))
+
     def test_failed_or_invalid_preflight_starts_no_cases(self):
         script = self.runner / "calibrate-test-udp.sh"
         for command in (
@@ -784,6 +863,23 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
                 self.assertFalse((self.runner / "calls").exists())
                 self.assertIn("UDP calibration: FAILED", (self.root / "logs/overview.log").read_text())
+
+    def test_overview_headers_include_manifest_titles(self):
+        titles = {
+            3: "Plain-text UDP delivery: source to destination",
+            16: "Performance: generation, UDP transfer and delivery verification",
+        }
+        for number, title in titles.items():
+            manifest = self.runner / f"testcases/{number:02}.env"
+            manifest.write_text(manifest.read_text() + f'TC_TITLE="{title}"\n')
+        self.environment["TC_TITLE"] = "Do not inherit this title"
+        completed = self.run_batch("--log-dir", "logs", "3,1,16")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        overview = (self.root / "logs/overview.log").read_text()
+        self.assertIn(f"─── testcase 3 {titles[3]} - RUNNING ───", overview)
+        self.assertIn("─── testcase 1 - RUNNING ───", overview)
+        self.assertIn(f"─── testcase 16 {titles[16]} - SKIP ───", overview)
+        self.assertNotIn("Do not inherit this title", overview)
 
     def test_overview_is_live_and_overwritten_on_next_run(self):
         stub = self.runner / "run-testcase.sh"
@@ -810,9 +906,9 @@ class BatchRunnerTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertIsNone(process.poll())
                 live = overview.read_text()
-                self.assertIn("─── testcase 1 RUNNING ───", live)
+                self.assertIn("─── testcase 1 - RUNNING ───", live)
                 self.assertRegex(live, r"✅ testcase 1\s+\[Kafka\].*\(PASS, \d+s\)")
-                self.assertIn("─── testcase 3 RUNNING ───", live)
+                self.assertIn("─── testcase 3 - RUNNING ───", live)
                 self.assertNotIn("previous run", live)
                 self.assertNotIn("testcase 3  [Kafka]", live)
                 self.assertNotIn("batch complete", live)

@@ -82,7 +82,6 @@ source=kafka
 bootstrapServers=kafka:9092
 topic=src$number
 groupID=tc45-$number
-encryption=false
 compressWhenLengthExceeds=0
 payloadSize=1400
 eps=5

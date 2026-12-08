@@ -1,8 +1,6 @@
 package upstream
 
 import (
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/udpauth"
 )
@@ -175,17 +172,9 @@ func formatSendingThreads(threads []map[string]int) string {
 // TransferConfiguration is represented, so no template placeholder is ever
 // silently unavailable.
 //
-// Four fields hold something other than a configured setting and are rendered
+// Derived fields hold something other than a configured setting and are rendered
 // as a safe description of their state rather than as their contents:
 //
-//   - key and newkey hold live symmetric key material. A rendered template is
-//     written to the log and delivered to downstream, and the symmetric key is
-//     exactly what protects that delivery, so the material itself must never
-//     travel that way. The placeholders resolve to the state of the key.
-//   - publicKey holds the parsed RSA key read from publicKeyFile. A public key
-//     is not secret, but its PEM body is far too long for a log line, so the
-//     placeholder resolves to its SHA-256 fingerprint, which is what identifies
-//     a key in practice.
 //   - filter and inputFilter hold objects compiled from deliverFilter and
 //     inputFilterRules, which are exposed verbatim in their own right. The
 //     placeholders resolve to whether a filter is in effect.
@@ -209,10 +198,7 @@ func templateValues(c TransferConfiguration) map[string]string {
 		"groupID":                             c.groupID,
 		"payloadSize":                         strconv.Itoa(int(c.payloadSize)),
 		"from":                                c.from,
-		"encryption":                          strconv.FormatBool(c.encryption),
-		"publicKeyFile":                       c.publicKeyFile,
 		"source":                              c.source,
-		"generateNewSymmetricKeyEvery":        strconv.Itoa(c.generateNewSymmetricKeyEvery),
 		"logFileName":                         c.logFileName,
 		"sendingThreads":                      formatSendingThreads(c.sendingThreads),
 		"certFile":                            c.certFile,
@@ -278,16 +264,13 @@ func templateValues(c TransferConfiguration) map[string]string {
 		"lostEventDirectoryDeleteAfterDays":   strconv.Itoa(c.lostEventDirectoryDeleteAfterDays),
 		"lostMessageTruncatedMessage":         c.lostMessageTruncatedMessage,
 		"lostMessageTruncatedMessageFormat":   c.lostMessageTruncatedMessageFormat,
-		"key":                                 describeKeyMaterial(c.key),
-		"newkey":                              describeKeyMaterial(c.newkey),
-		"publicKey":                           describePublicKey(c.publicKey),
 		"translations":                        formatTranslations(c.translations),
 		"filter":                              describePresence(c.filter == nil),
 		"inputFilter":                         describePresence(c.inputFilter == nil),
 		"udpAuth":                             strconv.FormatBool(c.udpAuth.Enabled),
 	}
 	for _, key := range udpauth.Properties(udpauth.RoleSender) {
-		values[key], _ = c.udpAuth.Value(key)
+		values[key] = c.udpAuth.LogValue(key)
 	}
 	return values
 }
@@ -301,34 +284,11 @@ const (
 	valueSet      = "(set)"
 )
 
-// describeKeyMaterial reports whether a symmetric key is in use without
-// revealing any of it. The length is withheld as well: it tells an observer
-// which cipher is in force.
-func describeKeyMaterial(key []byte) string {
-	if len(key) == 0 {
-		return valueNone
-	}
-	return valueRedacted
-}
-
 func describeSecretSetting(value string) string {
 	if value == "" {
 		return valueNone
 	}
 	return valueRedacted
-}
-
-// describePublicKey renders a public key as the SHA-256 fingerprint of its
-// DER encoding, the same form used for pinned TCP peers.
-func describePublicKey(key *rsa.PublicKey) string {
-	if key == nil {
-		return valueNone
-	}
-	spki, err := x509.MarshalPKIXPublicKey(key)
-	if err != nil {
-		return valueSet
-	}
-	return pinnedtls.Fingerprint(spki)
 }
 
 // describePresence renders whether a derived object was built.

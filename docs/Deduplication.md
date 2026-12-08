@@ -15,8 +15,8 @@ This builds both the Go and Java deduplication applications. The Java fat JAR wi
 Create a `.env` file or export variables in your shell. Example:
 
 ```sh
-export WINDOW_SIZE=1000
-export MAX_WINDOWS=10
+export WINDOW_SIZE=5000000
+export MAX_WINDOWS=5200
 export RAW_TOPICS=transfer
 export CLEAN_TOPIC=output
 export GAP_TOPIC=gaps
@@ -59,10 +59,19 @@ java -jar java-streams/target/air-gap-deduplication-fat-<version>.jar
 
 ## Environment Variables
 
+The application and configuration wizard default to `WINDOW_SIZE=5000000` and
+`MAX_WINDOWS=5200`: 26 billion source offsets per partition. At 10,000 offsets
+per second this covers over 30 days, even allowing for a partially filled current
+window. This is offset-based retention, not a 30-day timer: higher offset rates
+reduce the elapsed time covered. Provision memory, state disk and Kafka
+changelog/gap-topic capacity for all source partitions, and retain source Kafka
+records for the entire required resend period. Existing explicitly configured
+smaller values are not automatically increased.
+
 | Variable                       | Description                                                                                     | Default Value                       |
 | ------------------------------ | ----------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `WINDOW_SIZE`                  | Number of events each window can hold                                                           | `1000`                              |
-| `MAX_WINDOWS`                  | Maximum number of windows to keep in memory                                                     | `5`                                 |
+| `WINDOW_SIZE`                  | Number of source offsets each window covers                                                      | `5000000`                           |
+| `MAX_WINDOWS`                  | Maximum number of windows retained per source partition                                          | `5200`                              |
 | `RAW_TOPICS`                   | Explicit comma-separated input topics, or one literal prefix with a trailing `*` for discovery (for example `raw-*`; requires source-ID mode) | `transfer` |
 | `CLEAN_TOPIC`                  | Output topic for deduplicated events                                                            | `dedup`                             |
 | `GAP_TOPIC`                    | Topic to write gaps to                                                                          | `gaps`                              |
@@ -75,9 +84,29 @@ java -jar java-streams/target/air-gap-deduplication-fat-<version>.jar
 | `FAIL_FAST_STARTUP_TIMEOUT_MS` | Diagnostic interval while waiting for `RUNNING`; recovery continues after it (milliseconds)     | `30000`                             |
 | `FAIL_FAST_CHECK_INTERVAL_MS`  | Interval between runtime Kafka connectivity diagnostics (milliseconds)                          | `10000`                             |
 | `FAIL_FAST_CHECK_TIMEOUT_MS`   | Timeout for each runtime connectivity diagnostic (milliseconds)                                 | `5000`                              |
-| `RETRY_BACKOFF_MS`             | Base delay before restart/retry when `FAIL_FAST=false` (milliseconds)                           | `5000`                              |
-| `RETRY_BACKOFF_MAX_MS`         | Upper bound for exponential retry backoff when `FAIL_FAST=false` (milliseconds)                 | `60000`                             |
-| `RETRY_BACKOFF_JITTER_PCT`     | Jitter percentage applied to retry delays to avoid synchronized retries (`0`-`100`)             | `20`                                |
+| `RETRY_BACKOFF_MS`             | Base startup/restart retry delay in milliseconds; `0` removes the base wait and may cause rapid retry loops | `5000`                    |
+| `RETRY_BACKOFF_MAX_MS`         | Exponential retry delay cap before jitter; must be at least `RETRY_BACKOFF_MS`                    | `60000`                             |
+| `RETRY_BACKOFF_JITTER_PCT`     | Random variation above/below each retry delay to avoid synchronized retries (`0`-`100`; `0` disables it) | `20`                         |
+| `MISSING_REPORT_INTERVAL_SEC` | Seconds between per-input-partition missing-record/processing statistics logs; not gap publication or resend scheduling | `60`                    |
+| `NUM_STANDBY_REPLICAS`        | Extra warm state copies on other dedup instances sharing `APPLICATION_ID`; use `0` for one instance | `1`                            |
+
+With `FAIL_FAST=false`, repeated startup exceptions use exponential waits of
+5, 10, 20, 40, then 60 seconds at the defaults, before jitter. Other retry paths,
+including waiting for missing source topics, use the base delay instead.
+With 20 percent jitter, a 5-second wait becomes approximately 4 to 6 seconds;
+the 60-second cap becomes 48 to 72 seconds because jitter is applied afterwards.
+
+`MISSING_REPORT_INTERVAL_SEC=60` logs approximately once per input partition per
+minute, including missing counts, received/emitted counts, duplicates, gap fills
+and EPS. Increase it to `300` for less logging. It does not report absent Kafka
+topics or change `GAP_EMIT_INTERVAL_SEC`.
+
+`NUM_STANDBY_REPLICAS=1` requests one warm standby for each active task and needs
+at least two running dedup instances with the same `APPLICATION_ID` to place
+both copies. It consumes additional disk, memory and Kafka traffic. With a
+single instance, use `0`; recovery restores state from Kafka changelogs rather
+than taking over a warm copy. This setting neither starts more instances nor
+changes Kafka topic replication factors.
 
 When `FAIL_FAST=true`, the process exits with a non-zero status code on terminal Kafka Streams errors. Temporary Kafka outages and long state restoration remain in-process so Kafka Streams can recover without repeatedly discarding startup progress. The startup timeout controls periodic warnings rather than terminating the process.
 

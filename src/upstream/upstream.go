@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/signal"
 	"strconv"
@@ -79,7 +78,6 @@ func min(a, b float64) float64 {
 }
 
 var config TransferConfiguration
-var nextKeyGeneration time.Time
 var keepRunning = true
 
 var receivedEvents int64  // Kafka messages received
@@ -363,27 +361,6 @@ func runUpstream(ctx context.Context, kafkaClient KafkaClient, udpClient UDPClie
 		}
 	}
 
-	// Encryption
-	if config.encryption {
-		Logger.Infof(logging.Event(logging.EventCryptoKeyExchange,
-			logging.Str("file.path", config.publicKeyFile),
-		), "Creating initial key with public key file: %s", config.publicKeyFile)
-		if adapter, ok := udpClient.(*UDPAdapter); ok {
-			sendNewKey(adapter.conn)
-		} else {
-			Logger.Error(logging.Event(logging.EventCryptoKeyExchange,
-				logging.Failure(),
-				logging.Str("airgap.transport.kind", config.transport),
-				logging.Str("error.type", "transport.not.udp"),
-			), "udpClient is not of type *UDPAdapter")
-		}
-	} else {
-		Logger.Info(logging.Event(logging.EventConfigApplied,
-			logging.Str("airgap.config.setting", "encryption"),
-			logging.Bool("airgap.config.value", false),
-		), "No encryption will be used.")
-	}
-
 	var timeFrom time.Time
 	if config.from == "" {
 		// set timeFrom to beginning of time
@@ -497,36 +474,13 @@ func kafkaHandler(timeFrom time.Time, udpClient UDPClient, id string, _ []byte, 
 	return kafkaHandlerWithContext(context.Background(), timeFrom, udpClient, id, nil, t, received)
 }
 
-// encodeForTransport encrypts the payload when encryption is enabled and splits
-// the result into wire messages. Returning an error instead of silently
-// formatting a nil ciphertext lets the caller substitute a lost-event guard.
+// encodeForTransport applies authenticated UDP when enabled and splits the
+// payload into wire messages.
 func encodeForTransport(id string, payload []byte, isCompressed bool) ([][]byte, error) {
 	if config.udpAuth.Enabled {
 		return encodeAuthenticated(id, payload, isCompressed)
 	}
 	var messageType uint8
-	if config.encryption {
-		if len(payload) > math.MaxInt32-protocol.EncryptionOverhead {
-			return nil, fmt.Errorf("message framing failed: encrypted payload exceeds maximum %d bytes", math.MaxInt32)
-		}
-		if err := protocol.ValidateMessageSizeWithLimit(id, len(payload)+protocol.EncryptionOverhead, config.payloadSize, config.maxNrMessages); err != nil {
-			return nil, fmt.Errorf("message framing failed: %w", err)
-		}
-		ciphertext, err := protocol.Encrypt(payload, config.key)
-		if err != nil {
-			return nil, fmt.Errorf("encryption failed: %w", err)
-		}
-		if isCompressed {
-			messageType = protocol.Merge(protocol.TYPE_MESSAGE, protocol.TYPE_COMPRESSED_GZIP)
-		} else {
-			messageType = protocol.Merge(protocol.TYPE_MESSAGE, 0)
-		}
-		messages, err := protocol.FormatMessageChecked(messageType, id, ciphertext, config.payloadSize)
-		if err != nil {
-			return nil, fmt.Errorf("message framing failed: %w", err)
-		}
-		return messages, nil
-	}
 	if err := protocol.ValidateMessageSizeWithLimit(id, len(payload), config.payloadSize, config.maxNrMessages); err != nil {
 		return nil, fmt.Errorf("message framing failed: %w", err)
 	}

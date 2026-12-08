@@ -60,6 +60,9 @@ expect_verifier 2
 grep -qF 'mock log read failure' "$WORK/result"
 unset FAIL_LOGS
 
+# Chain-verifier restart regressions use only the Python standard library.
+python3 -m unittest discover -s "$HERE" -p 'test_verify_log_chain.py' -v
+
 # Exercise the exact host-owned fixture setup without building or starting containers.
 for script in tc30-memory-backpressure-test.sh tc39-properties-comments-test.sh; do
     fixture="$WORK/$script"

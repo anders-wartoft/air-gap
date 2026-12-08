@@ -14,6 +14,8 @@ require github.com/twmb/franz-go/pkg/kmsg v1.13.1
 
 require github.com/cloudflare/circl v1.6.5 // indirect
 
+require golang.org/x/term v0.45.0
+
 require (
 	github.com/bits-and-blooms/bitset v1.12.0 // indirect
 	github.com/mschoch/smat v0.2.0 // indirect

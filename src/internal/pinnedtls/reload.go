@@ -56,7 +56,7 @@ func CheckReloadSettings(previous, candidate any) error {
 		switch name {
 		case "tcpTLSCertFile", "tcpTLSKeyFile", "tcpTLSTrustedKeysDir":
 			continue
-		case "key", "newkey", "publicKey", "keyInfos", "translations", "filter", "inputFilter":
+		case "translations", "filter", "inputFilter":
 			// Runtime/derived state is not a configuration-file setting.
 			continue
 		}

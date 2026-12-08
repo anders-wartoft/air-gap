@@ -9,6 +9,7 @@ optional `log4j2-otel.xml` configuration; its existing `log4j2.xml`
 PatternLayout remains the default.
 
 - [Output format](#output-format)
+- [File permissions](#file-permissions)
 - [Repeated messages](#repeated-messages)
   - [Message templates](#message-templates)
 - [Log integrity](#log-integrity)
@@ -58,6 +59,19 @@ property to `-Dlog4j.configurationFile=/etc/airgap/log4j2-otel.xml`. The
 package installs this beside the unchanged default
 `/etc/airgap/log4j2.xml`. Dedup's layout uses `service.name=dedup` and
 `INSTANCE_ID` as `service.instance.id`, falling back to `dedup`.
+
+## File permissions
+
+Go log files are created with mode `0640`, and their parent directories are
+created with mode `0750`. When a regular log file already exists, opening it
+also restricts it to `0640`. Packaged systemd services use `UMask=0027`, and
+the Java rolling-file appender requests `rw-r-----` for newly created files.
+Package upgrades also correct existing files and directories under
+`/var/log/airgap`.
+
+When configuring logrotate, use `create 0640 <service-user> <service-group>`
+and keep the log directory at `0750`. The owner and group must match the
+identity used by the service.
 
 ## Repeated messages
 
@@ -574,7 +588,7 @@ the record shape is non-standard and any OTLP consumer can read it.
 | airgap.log.signer.id | string | Configured or certificate-derived signer identity |
 | airgap.log.key.id | string | `sha256:` fingerprint of DER SubjectPublicKeyInfo |
 | airgap.log.certificate.serial | string | Signing certificate serial number |
-| airgap.log.process.start_unix_nano | int | Process start time bound into a signed Version 1 checkpoint |
+| airgap.log.process.start_unix_nano | int | Process start time bound into a signed Version 1 checkpoint; also present on a segment's first record to verify its genesis |
 | airgap.log.run.id | string | Random identity for one process execution. Hashed records |
 | airgap.log.segment.id | string | Random identity for one uninterrupted chain segment. Chained records |
 | airgap.log.window.id | string | Random identity shared by all records and the anchor in one Version 1 window. Chained records |
@@ -585,7 +599,11 @@ the record shape is non-standard and any OTLP consumer can read it.
 Options are applied in the order they appear in the configuration file, so a
 record written between `hash=SHA256` and `hash-chain=10` is hashed but not yet
 chained. When the chain then starts, that first chained record carries
-`airgap.log.chain.restart=true`.
+`airgap.log.chain.restart=true`, the new segment ID, and
+`airgap.log.process.start_unix_nano`. A verifier accepts the marker only on the
+first record of a segment and checks that `chain.prev` matches genesis derived
+from the service name, instance ID, and process start time. A marker within a
+segment is invalid, even if the record's own chain value is internally valid.
 
 This matters for verification. A verifier must be able to tell a restart that
 the framework declared from a silent break caused by someone removing records.
@@ -621,7 +639,23 @@ for line in open("upstream.log"):
 
     assert hashlib.sha256(body.encode()).hexdigest() == attrs["airgap.log.hash"], f"body edited at {seq}"
 
-    if previous is not None and attrs.get("airgap.log.chain.restart") is not True:
+    restart = attrs.get("airgap.log.chain.restart", False)
+    if restart and previous is not None:
+        raise ValueError(f"restart marker is not first in segment at {seq}")
+    if restart:
+        process_start = int(attrs["airgap.log.process.start_unix_nano"])
+        resource = json.loads(line)["resourceLogs"][0]["resource"]["attributes"]
+        resource = {a["key"]: attr_value(a["value"]) for a in resource}
+        genesis = hashlib.sha256(
+            DOMAIN + b"\x00genesis\x00"
+            + resource["service.name"].encode()
+            + b"\x00"
+            + resource["service.instance.id"].encode()
+            + b"\x00"
+            + process_start.to_bytes(8, "big")
+        ).digest()
+        assert bytes.fromhex(attrs["airgap.log.chain.prev"]) == genesis
+    elif previous is not None:
         assert attrs["airgap.log.chain.prev"] == previous, f"records removed or reordered before {seq}"
 
     h = hashlib.sha256()
@@ -821,8 +855,9 @@ chain value to the end of the segment. That is the intended cost.
 
 Two results are not failures but must still be read carefully. A record
 carrying `airgap.log.chain.restart=true` opens a new segment; the verifier
-accepts it at the first record and a restart appearing anywhere else is worth
-investigating. Records after the last anchor are chained but not yet anchored,
+accepts it only at the first record and only when its previous value matches
+the segment genesis. A restart appearing anywhere else fails verification.
+Records after the last anchor are chained but not yet anchored,
 which is normal at the tail of a running process and is reported as
 `anchored in this export: no`.
 

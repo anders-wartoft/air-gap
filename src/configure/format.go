@@ -185,7 +185,7 @@ func written(s *Setting, values map[string]string) bool {
 }
 
 func helpComment(b *bytes.Buffer, s *Setting) {
-	fmt.Fprintf(b, "\n# %s", s.Help)
+	fmt.Fprintf(b, "\n# %s", strings.ReplaceAll(s.Help, "\n", "\n# "))
 	if s.Default != "" {
 		fmt.Fprintf(b, " Default: %s", s.Default)
 	}

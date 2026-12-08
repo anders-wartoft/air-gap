@@ -191,6 +191,37 @@ func TestSetLogFileClosesPreviousFile(t *testing.T) {
 	}
 }
 
+func TestSetLogFileUsesRestrictedPermissions(t *testing.T) {
+	resetLogging(t)
+
+	dir := filepath.Join(t.TempDir(), "logs")
+	logPath := filepath.Join(dir, "stream.log")
+	if err := Logger.SetLogFile(logPath); err != nil {
+		t.Fatalf("SetLogFile: %v", err)
+	}
+	assertPermission(t, dir, 0o750)
+	assertPermission(t, logPath, 0o640)
+
+	if err := os.Chmod(logPath, 0o666); err != nil {
+		t.Fatalf("make existing log permissive: %v", err)
+	}
+	if err := Logger.SetLogFile(logPath); err != nil {
+		t.Fatalf("SetLogFile(existing): %v", err)
+	}
+	assertPermission(t, logPath, 0o640)
+}
+
+func assertPermission(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Errorf("permissions for %s = %04o, want %04o", path, got, want)
+	}
+}
+
 func TestHashIsDisabledByDefault(t *testing.T) {
 	resetLogging(t)
 
@@ -1053,12 +1084,20 @@ func TestChainRestartsOnInstanceChange(t *testing.T) {
 
 	Logger.SetInstanceID("instance-a")
 	Logger.Info(Event(EventDiagnostic), "first")
-	firstGenesis := decodeOTLPLines(t, buf.String())[0].attributes[AttrChainPrev]
+	first := decodeOTLPLines(t, buf.String())[0]
+	firstGenesis := first.attributes[AttrChainPrev]
+	if first.attributes[AttrChainRestart] != "true" || first.attributes[AttrProcessStart] == "" {
+		t.Fatal("a declared segment restart must carry its process-start metadata")
+	}
 
 	buf.Reset()
 	Logger.SetInstanceID("instance-b")
 	Logger.Info(Event(EventDiagnostic), "second")
-	secondGenesis := decodeOTLPLines(t, buf.String())[0].attributes[AttrChainPrev]
+	second := decodeOTLPLines(t, buf.String())[0]
+	secondGenesis := second.attributes[AttrChainPrev]
+	if second.attributes[AttrChainRestart] != "true" || second.attributes[AttrProcessStart] == "" {
+		t.Fatal("a changed service identity must declare its restart and process start")
+	}
 
 	t.Cleanup(func() { Logger.SetInstanceID("") })
 

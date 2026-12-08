@@ -3,6 +3,7 @@ package resend
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,43 @@ const validResendUDPAuth = "udpAuthEnabled=true\n" +
 	"udpAuthIdentityDir=/etc/airgap/udp-auth/identity\n" +
 	"udpAuthRecipientCertDir=/etc/airgap/udp-auth/recipient\n"
 
+func TestRemovedUDPEncryptionConfiguration(t *testing.T) {
+	if mode, value, ok := strings.Cut(os.Getenv("AIRGAP_TEST_REMOVED_UDP"), ":"); ok {
+		c := defaultConfiguration()
+		switch mode {
+		case "file":
+			os.Args = []string{"resend", writeResendProperties(t, "encryption="+value+"\n")}
+			Main("test")
+		case "env":
+			overrideConfiguration(c)
+		case "cli":
+			parseCommandLineOverrides([]string{"--encryption=" + value}, c)
+		}
+		return
+	}
+	for _, mode := range []string{"file", "env", "cli"} {
+		for _, value := range []string{"true", "false"} {
+			if mode == "file" && value == "false" {
+				continue
+			}
+			t.Run(mode+"/"+value, func(t *testing.T) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestRemovedUDPEncryptionConfiguration$")
+				cmd.Env = append(os.Environ(), "AIRGAP_TEST_REMOVED_UDP="+mode+":"+value)
+				if mode == "env" {
+					cmd.Env = append(cmd.Env, "AIRGAP_RESEND_ENCRYPTION="+value)
+				}
+				out, err := cmd.CombinedOutput()
+				if value == "true" && (err == nil || !strings.Contains(string(out), "removed legacy")) {
+					t.Fatalf("active legacy setting must fail with migration guidance: %v\n%s", err, out)
+				}
+				if value == "false" && err != nil {
+					t.Fatalf("inert legacy setting must remain compatible: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
+
 func TestResendUDPAuthRejectsReceiverOnlySetting(t *testing.T) {
 	path := writeResendProperties(t, "udpAuthSenderAllowlistFile=/a\n")
 	if _, err := readParameters(path, defaultConfiguration()); err == nil || !strings.Contains(err.Error(), "udpAuthSenderAllowlistFile") {
@@ -50,9 +88,8 @@ func TestResendUDPAuthPropertiesEnvironmentAndCommandLine(t *testing.T) {
 	if err := validateUDPAuth(c); err != nil {
 		t.Fatal(err)
 	}
-	c.encryption = true
-	if err := validateUDPAuth(c); err == nil || !strings.Contains(err.Error(), "legacy") {
-		t.Fatalf("legacy encryption must conflict with udpAuth; got %v", err)
+	if _, err := readParameters(writeResendProperties(t, "encryption=true\n"), defaultConfiguration()); err == nil || !strings.Contains(err.Error(), "removed legacy") {
+		t.Fatalf("removed encryption must be rejected even without udpAuth; got %v", err)
 	}
 }
 

@@ -131,5 +131,6 @@ services:
           exit 2
         fi
         mkdir -p "$$STATE_DIR_CONFIG" /var/log/airgap/dedup
+        chmod 750 /var/log/airgap/dedup
         echo "[dedup] jar=$$JAR instance=$$INSTANCE_ID failFast=$$FAIL_FAST startupTimeoutMs=$$FAIL_FAST_STARTUP_TIMEOUT_MS"
         exec java -Dlog4j.configurationFile=/airgap/config/testcases/log4j2.xml -jar "$$JAR"

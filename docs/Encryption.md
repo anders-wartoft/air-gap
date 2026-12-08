@@ -1,49 +1,24 @@
 # Encryption
 
-Air-gap provides two independent layers of encryption:
+UDP deployments that require encryption and sender authentication must use
+[authenticated UDP](UDP-Sender-Authentication.md). It authenticates senders
+with certificates and encrypts UDP data with AES-256-GCM. Configure
+`udpAuthEnabled=true` on each participating component and provision the
+identity, recipient, and trust directories described in that guide.
 
-1. **UDP payload encryption** — symmetric-key encryption of event payloads sent over the UDP transport. The key is automatically rotated and exchanged using public-key cryptography. Works with both UDP and TCP transports.
-2. **TCP transport TLS** — TLS 1.2/1.3 for the TCP transport layer. Supports one-way TLS (server authentication only) and mutual TLS (mTLS, both sides authenticate). Not applicable to UDP transport.
+The former unauthenticated UDP payload-encryption mechanism has been removed.
+Do not configure its `encryption`, `publicKeyFile`, `privateKeyFiles` or
+`privateKeyGlob` settings, their environment-variable equivalents, or its key
+rotation and exchange interval settings. Enabled encryption or nonempty legacy
+key paths are rejected. For compatibility, `encryption=false`, empty
+`publicKeyFile`/`privateKeyFiles`/`privateKeyGlob` values, and
+`generateNewSymmetricKeyEvery=0` are inert and accepted; remove these settings
+from deployment configuration as you migrate. They do not enable encryption.
 
-## UDP Payload Encryption
-
-When `publicKeyFile` is set on upstream, every event payload is encrypted with a randomly generated symmetric key before transmission. The symmetric key itself is encrypted with the receiver's public key and sent as a key-exchange event. Downstream decrypts the key with its private key and uses it to decrypt subsequent payloads.
-
-### Configuration
-
-**Upstream** — set the receiver's public key file:
-
-```properties
-publicKeyFile=certs/server.pem
-generateNewSymmetricKeyEvery=500
-```
-
-**Downstream** — set the glob pointing to one or more private key files:
-
-```properties
-privateKeyFiles=certs/private*.pem
-```
-
-Multiple private key files are tried in sequence, so key rotation on downstream does not cause gaps.
-
-| Property (upstream) | Env variable | Description |
-| ------------------- | ------------ | ----------- |
-| `publicKeyFile` | `AIRGAP_UPSTREAM_PUBLIC_KEY_FILE` | PEM-encoded public key of the receiver. Encryption is disabled when empty |
-| `generateNewSymmetricKeyEvery` | `AIRGAP_UPSTREAM_GENERATE_NEW_SYMMETRIC_KEY_EVERY` | Seconds between symmetric key rotations |
-
-| Property (downstream) | Env variable | Description |
-| --------------------- | ------------ | ----------- |
-| `privateKeyFiles` | `AIRGAP_DOWNSTREAM_PRIVATE_KEY_GLOB` | Glob covering all private key PEM files to load |
-
-### Key Generation
-
-```bash
-# Generate RSA key pair (adjust key size for your security policy)
-openssl genrsa -out server.key 4096
-openssl rsa -in server.key -pubout -out server.pem
-```
-
-Place `server.pem` on upstream and `server.key` on downstream. Keep `server.key` confidential.
+To migrate, remove the legacy settings and configure authenticated UDP using
+`udpAuthEnabled` plus its certificate and trust settings. Legacy UDP packets
+are not accepted by an authenticated listener. Deploy a matching authenticated
+sender and receiver together.
 
 ---
 

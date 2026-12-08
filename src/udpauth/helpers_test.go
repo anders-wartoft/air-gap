@@ -1,11 +1,16 @@
 package udpauth
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
 	"os"
@@ -14,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/pbkdf2"
 )
 
 var serialCounter int64 = 1000
@@ -112,6 +119,74 @@ func sec1PEM(t *testing.T, key *ecdsa.PrivateKey) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+}
+
+func encryptedPKCS8PEM(t *testing.T, key *ecdsa.PrivateKey, password []byte) []byte {
+	t.Helper()
+	privateDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt, iv := make([]byte, 16), make([]byte, aes.BlockSize)
+	if _, err := rand.Read(salt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(iv); err != nil {
+		t.Fatal(err)
+	}
+	encryptionKey := pbkdf2.Key(password, salt, 1000, 32, sha1.New)
+	block, err := aes.NewCipher(encryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := block.BlockSize() - len(privateDER)%block.BlockSize()
+	padded := append(append([]byte(nil), privateDER...), bytes.Repeat([]byte{byte(padding)}, padding)...)
+	ciphertext := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ciphertext, padded)
+
+	type pbkdf2Parameters struct {
+		Salt       []byte
+		Iterations int
+		KeyLength  int `asn1:"optional"`
+	}
+	type pbes2Parameters struct {
+		KDF        pkix.AlgorithmIdentifier
+		Encryption pkix.AlgorithmIdentifier
+	}
+	type encryptedPrivateKeyInfo struct {
+		Algorithm     pkix.AlgorithmIdentifier
+		EncryptedData []byte
+	}
+	oidPBES2 := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 13}
+	oidPBKDF2 := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 12}
+	oidAES256CBC := asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
+	kdfDER, err := asn1.Marshal(pbkdf2Parameters{Salt: salt, Iterations: 1000, KeyLength: len(encryptionKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ivDER, err := asn1.Marshal(iv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbes2DER, err := asn1.Marshal(pbes2Parameters{
+		KDF: pkix.AlgorithmIdentifier{
+			Algorithm: oidPBKDF2, Parameters: asn1.RawValue{FullBytes: kdfDER},
+		},
+		Encryption: pkix.AlgorithmIdentifier{
+			Algorithm: oidAES256CBC, Parameters: asn1.RawValue{FullBytes: ivDER},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedDER, err := asn1.Marshal(encryptedPrivateKeyInfo{
+		Algorithm:     pkix.AlgorithmIdentifier{Algorithm: oidPBES2, Parameters: asn1.RawValue{FullBytes: pbes2DER}},
+		EncryptedData: ciphertext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: encryptedDER})
 }
 
 func writeFile(t *testing.T, path string, data []byte) {

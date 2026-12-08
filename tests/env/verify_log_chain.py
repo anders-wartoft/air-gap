@@ -181,13 +181,30 @@ def verify_body_hash(record, algorithm):
     return computed
 
 
-def verify_chain_link(record, algorithm, previous_chain):
+def verify_chain_link(record, algorithm, previous_chain, process_start=None):
     attributes = record["attributes"]
     if "airgap.log.chain" not in attributes:
+        if "airgap.log.chain.restart" in attributes:
+            fail(f"record {record['seq']} declares a restart without a hash chain")
         return None
 
     previous = bytes.fromhex(scalar(attributes, "airgap.log.chain.prev"))
     restart = optional(attributes, "airgap.log.chain.restart", False)
+    if type(restart) is not bool:
+        fail(f"record {record['seq']} has a non-boolean chain restart marker")
+
+    if restart and previous_chain is not None:
+        fail(f"chain restart at seq {record['seq']} is not the first record "
+             "of its segment")
+    if restart:
+        if "airgap.log.process.start_unix_nano" in attributes:
+            process_start = scalar(attributes, "airgap.log.process.start_unix_nano")
+        if process_start is None:
+            fail(f"chain restart at seq {record['seq']} has no process-start metadata")
+        expected = chain_genesis(record, algorithm, process_start)
+        if previous != expected:
+            fail(f"chain restart at seq {record['seq']} does not start from "
+                 "the expected segment genesis")
 
     if previous_chain is not None and not restart and previous != previous_chain:
         fail(f"broken chain before seq {record['seq']}: records were removed, "
@@ -215,6 +232,43 @@ def verify_chain_link(record, algorithm, previous_chain):
         fail(f"chain value forged at seq {record['seq']}: "
              f"recorded {recorded}, computed {computed.hex()}")
     return computed
+
+
+def chain_genesis(record, algorithm, process_start):
+    if type(process_start) is not int or not -(1 << 63) <= process_start < (1 << 63):
+        fail(f"record {record['seq']} has an invalid process start timestamp")
+    resource = record["resource"]
+    service_name = scalar(resource, "service.name")
+    instance_id = scalar(resource, "service.instance.id")
+    if not isinstance(service_name, str) or not isinstance(instance_id, str):
+        fail(f"record {record['seq']} has invalid service identity metadata")
+    start = (process_start & ((1 << 64) - 1)).to_bytes(8, "big")
+    return digest(algorithm, b"".join([
+        CHAIN_DOMAIN,
+        b"\x00",
+        b"genesis",
+        b"\x00",
+        service_name.encode("utf-8"),
+        b"\x00",
+        instance_id.encode("utf-8"),
+        b"\x00",
+        start,
+    ]))
+
+
+def segment_process_start(records):
+    starts = set()
+    for record in records:
+        attributes = record["attributes"]
+        if "airgap.log.process.start_unix_nano" not in attributes:
+            continue
+        value = scalar(attributes, "airgap.log.process.start_unix_nano")
+        if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+            fail("segment has invalid airgap.log.process.start_unix_nano")
+        starts.add(value)
+    if len(starts) > 1:
+        fail("process-start metadata differs within the segment")
+    return next(iter(starts), None)
 
 
 def verify_anchor(record, records_by_seq, algorithm):
@@ -247,9 +301,10 @@ def verify(path, target_seq=None):
     chain = None
     chained = 0
     anchors = []
+    process_start = segment_process_start(records)
     for record in records:
         verify_body_hash(record, algorithm)
-        result = verify_chain_link(record, algorithm, chain)
+        result = verify_chain_link(record, algorithm, chain, process_start)
         if result is not None:
             chain = result
             chained += 1

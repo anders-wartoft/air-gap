@@ -36,12 +36,6 @@ var config TransferConfiguration
 var BuildNumber string
 var kafkaWriter KafkaWriter
 
-// lastKeyExchangeNano records the Unix nanosecond of the most recently processed
-// KEY_EXCHANGE message. Used to rate-limit RSA decryption: any attacker who can
-// reach the downstream port could otherwise flood TYPE_KEY_EXCHANGE packets and
-// pin a CPU core with repeated RSA-OAEP decrypt calls.
-var lastKeyExchangeNano int64
-
 // Transport status tracking
 var transportStatusMu sync.Mutex
 var transportStatus string = "running"         // "running" or error message
@@ -324,60 +318,13 @@ func handleDecodedMessage(messageType uint8, messageID string, payload []byte, w
 		atomic.AddInt64(&totalSent, 1)
 
 	case protocol.IsMessageType(messageType, protocol.TYPE_MESSAGE):
-		msgAttrs := logging.Event(logging.EventCryptoDecrypt,
+		Logger.Warnf(logging.Event(logging.EventProtocolDecode, logging.Failure(),
 			logging.Str("airgap.message.id", messageID),
-			logging.Str("messaging.destination.name", topic),
-			logging.Decimal("messaging.destination.partition.id", int64(partition)),
-		)
-		decrypted, err := protocol.Decrypt(payload, config.key)
-		if err != nil {
-			Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Decrypt error: %v", err)
-			sendMessage(protocol.TYPE_ERROR, messageID, config.topic, []byte(err.Error()))
-			return
-		}
-		if protocol.IsMessageType(messageType, protocol.TYPE_COMPRESSED_GZIP) {
-			decrypted, err = protocol.DecompressGzip(decrypted, config.maximumDecompressSize)
-			if err != nil {
-				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Decompress after decrypt error: %v", err)
-				sendMessage(protocol.TYPE_ERROR, messageID, config.topic, []byte(err.Error()))
-				return
-			}
-		}
-		if partition < 0 || partition > 2147483647 {
-			Logger.Fatalf(msgAttrs.With(logging.Failure()),
-				"Partition out of int32 range: %d", partition)
-			os.Exit(1)
-		}
-		if len(decrypted) == 0 {
-			Logger.Debugf(msgAttrs.With(logging.Int("airgap.message.size", 0)),
-				"Writing empty decrypted payload for messageID=%s to topic=%s partition=%d", messageID, topic, partition)
-		}
-		atomic.AddInt64(&receivedEvents, 1)
-		atomic.AddInt64(&totalReceived, 1)
-		if err := writer.Write(messageID, topic, int32(partition), decrypted); err != nil {
-			if !errors.Is(err, kafka.ErrMemoryPressure) && !errors.Is(err, kafka.ErrDispatcherUnavailable) && !errors.Is(err, errSourceTopicUnavailable) {
-				Logger.Errorf(msgAttrs.Merge(logging.Err(err)), "Cannot queue event for delivery: %v", err)
-			}
-			return
-		}
-		atomic.AddInt64(&sentEvents, 1)
-		atomic.AddInt64(&totalSent, 1)
+		), "Rejecting removed legacy encrypted UDP message %s; configure authenticated UDP", messageID)
 
 	case protocol.IsMessageType(messageType, protocol.TYPE_KEY_EXCHANGE):
-		now := time.Now().UnixNano()
-		last := atomic.LoadInt64(&lastKeyExchangeNano)
-		minInterval := int64(config.keyExchangeMinIntervalSecs) * int64(time.Second)
-		if minInterval > 0 && now-last < minInterval {
-			Logger.Warnf(logging.Event(logging.EventCryptoKeyLoad,
-				logging.Failure(),
-				logging.Str("error.type", "rate.limited"),
-				logging.Int("airgap.crypto.key.exchange.min.interval.seconds", int64(config.keyExchangeMinIntervalSecs)),
-			), "KEY_EXCHANGE rate limit: dropping duplicate key exchange request (< %ds since last)", config.keyExchangeMinIntervalSecs)
-			return
-		}
-		atomic.StoreInt64(&lastKeyExchangeNano, now)
-		keyFile := readNewKey(payload)
-		sendMessage(protocol.TYPE_STATUS, "", config.topic, []byte("Updating symmetric key with: "+keyFile))
+		Logger.Warn(logging.Event(logging.EventProtocolDecode, logging.Failure()),
+			"Rejecting removed legacy UDP key exchange; configure authenticated UDP")
 
 	case protocol.IsMessageType(messageType, protocol.TYPE_ERROR):
 		sendMessage(protocol.TYPE_ERROR, messageID, config.topic, payload)

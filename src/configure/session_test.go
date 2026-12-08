@@ -15,11 +15,16 @@ import (
 type script struct {
 	answers map[string][]string
 	asked   []string
+	prompts map[string][]string
 	limit   int
 }
 
 func (s *script) ask(id, prompt string) (string, error) {
 	s.asked = append(s.asked, id)
+	if s.prompts == nil {
+		s.prompts = make(map[string][]string)
+	}
+	s.prompts[id] = append(s.prompts[id], prompt)
 	if s.limit > 0 && len(s.asked) > s.limit {
 		return "", io.EOF
 	}
@@ -28,6 +33,13 @@ func (s *script) ask(id, prompt string) (string, error) {
 		return list[0], nil
 	}
 	return "", nil
+}
+
+func (s *script) lastPrompt(id string) string {
+	if prompts := s.prompts[id]; len(prompts) > 0 {
+		return prompts[len(prompts)-1]
+	}
+	return ""
 }
 
 func (s *script) count(id string) int {
@@ -49,6 +61,30 @@ func readValues(t *testing.T, dir string) Values {
 	return loaded.Values
 }
 
+func TestSessionAddsBlankLineBeforeQuestion(t *testing.T) {
+	for _, help := range []string{"Kafka TLS certificate guidance.", ""} {
+		t.Run(help, func(t *testing.T) {
+			var out bytes.Buffer
+			out.WriteString("upstream.groupID []: upstream\n")
+			s := &session{
+				out: &out,
+				ask: func(string, string) (string, error) { return "", nil },
+			}
+			if _, err := s.prompt("upstream.certFile", help, "", func(string) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			want := "upstream.groupID []: upstream\n\n"
+			if help != "" {
+				want += help + "\n"
+			}
+			want += "upstream.certFile []: "
+			if got := out.String(); got != want {
+				t.Fatalf("output = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSessionWritesDefaultsOnEnter(t *testing.T) {
 	dir := t.TempDir()
 	s := &script{answers: map[string][]string{"upstream.topic": {"transfer"}}}
@@ -66,7 +102,7 @@ func TestSessionWritesDefaultsOnEnter(t *testing.T) {
 		}
 	}
 	// Shared and inactive settings are not asked per component.
-	for _, never := range []string{"upstream.transport", "downstream.transport", "dedup.GAP_TOPIC", "create.topic", "upstream.tcpTLSCAFile", "upstream.udpAuthSenderDN", "downstream.numReceivers"} {
+	for _, never := range []string{"upstream.transport", "downstream.transport", "dedup.GAP_TOPIC", "create.topic", "upstream.tcpTLSCAFile", "upstream.udpAuthSenderDN", "downstream.numReceivers", "upstream.encryption", "resend.encryption"} {
 		if s.count(never) != 0 {
 			t.Errorf("%s must not be asked", never)
 		}
@@ -76,6 +112,151 @@ func TestSessionWritesDefaultsOnEnter(t *testing.T) {
 	}
 	if readValues(t, dir)["upstream"]["topic"] != "transfer" {
 		t.Fatal("answer not written")
+	}
+}
+
+func TestSessionPreservesDeprecatedPartitionStartWithoutPrompting(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "upstream-1.properties", "source=kafka\ntopic=transfer\npartitionStartValue=3\n")
+	writeFile(t, dir, "resend-1.properties", "partitionStartValue=5\npartitionStopValue=8\n")
+	s := &script{answers: map[string][]string{}}
+	if _, err := Run(dir, Options{}, s.ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	values := readValues(t, dir)
+	if s.count("resend.partitionStopValue") != 0 || values["resend"]["partitionStopValue"] != "8" {
+		t.Fatal("resend partitionStopValue must be preserved without prompting")
+	}
+	for component, want := range map[string]string{"upstream": "3", "resend": "5"} {
+		if s.count(component+".partitionStartValue") != 0 {
+			t.Errorf("%s.partitionStartValue must not be asked", component)
+		}
+		if got := values[component]["partitionStartValue"]; got != want {
+			t.Errorf("%s.partitionStartValue = %q, want preserved %q", component, got, want)
+		}
+	}
+}
+
+func TestSessionInheritsKafkaConnectionDefaults(t *testing.T) {
+	dir := t.TempDir()
+	s := &script{answers: map[string][]string{
+		"upstream.source":             {"kafka"},
+		"upstream.nic":                {"eth1"},
+		"upstream.targetIP":           {"192.0.2.10"},
+		"upstream.topic":              {"transfer"},
+		"upstream.bootstrapServers":   {"upstream-broker:9093"},
+		"upstream.certFile":           {"/certs/upstream.crt"},
+		"upstream.keyFile":            {"/certs/upstream.key"},
+		"upstream.keyPasswordFile":    {"/certs/upstream.key.pwd"},
+		"upstream.caFile":             {"/certs/upstream-ca.crt"},
+		"downstream.bootstrapServers": {"downstream-broker:9093"},
+		"downstream.certFile":         {"/certs/downstream.crt"},
+		"downstream.keyFile":          {"/certs/downstream.key"},
+		"downstream.keyPasswordFile":  {"/certs/downstream.key.pwd"},
+		"downstream.caFile":           {"/certs/downstream-ca.crt"},
+	}}
+	if _, err := Run(dir, Options{}, s.ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	for prompt, want := range map[string]string{
+		"resend.nic":              "eth1",
+		"resend.targetIP":         "192.0.2.10",
+		"downstream.targetIP":     "192.0.2.10",
+		"resend.bootstrapServers": "upstream-broker:9093",
+		"resend.certFile":         "/certs/upstream.crt",
+		"resend.keyFile":          "/certs/upstream.key",
+		"resend.keyPasswordFile":  "/certs/upstream.key.pwd",
+		"resend.caFile":           "/certs/upstream-ca.crt",
+		"create.bootstrapServers": "downstream-broker:9093",
+		"create.certFile":         "/certs/downstream.crt",
+		"create.keyFile":          "/certs/downstream.key",
+		"create.keyPasswordFile":  "/certs/downstream.key.pwd",
+		"create.caFile":           "/certs/downstream-ca.crt",
+	} {
+		if got := s.lastPrompt(prompt); !strings.Contains(got, "["+want+"]") {
+			t.Errorf("%s prompt %q does not default to %q", prompt, got, want)
+		}
+	}
+}
+
+func TestSessionDefaultsResendTopicFromUpstream(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		existing string
+		answer   string
+		want     string
+	}{
+		{name: "inherit topic list", want: "events,metrics"},
+		{name: "preserve existing topic", existing: "recovery", want: "recovery"},
+		{name: "preserve former suggestion", existing: "transfer", want: "transfer"},
+		{name: "override suggestion", answer: "recovery", want: "recovery"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.existing != "" {
+				writeFile(t, dir, "resend-1.properties", "topic="+tt.existing+"\n")
+			}
+			s := &script{answers: map[string][]string{
+				"upstream.topic":   {"events,metrics"},
+				"resend.topic":     {tt.answer},
+				"dedup.RAW_TOPICS": {"events,metrics"},
+			}}
+			if _, err := Run(dir, Options{}, s.ask, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			promptDefault := tt.existing
+			if promptDefault == "" {
+				promptDefault = "events,metrics"
+			}
+			if got := s.lastPrompt("resend.topic"); !strings.Contains(got, "["+promptDefault+"]") {
+				t.Errorf("prompt = %q, want default %q", got, promptDefault)
+			}
+			if got := readValues(t, dir)["resend"]["topic"]; got != tt.want {
+				t.Errorf("resend.topic = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSessionPreservesExplicitDownstreamBindAddress(t *testing.T) {
+	dir := t.TempDir()
+	first := &script{answers: map[string][]string{
+		"upstream.targetIP":   {"192.0.2.10"},
+		"downstream.targetIP": {"0.0.0.0"},
+	}}
+	if _, err := Run(dir, Options{}, first.ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	second := &script{answers: map[string][]string{
+		"upstream.targetIP": {"192.0.2.20"},
+	}}
+	if _, err := Run(dir, Options{}, second.ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := second.lastPrompt("downstream.targetIP"); !strings.Contains(got, "[0.0.0.0]") {
+		t.Fatalf("explicit bind address replaced in prompt: %s", got)
+	}
+	if got := readValues(t, dir)["downstream"]["targetIP"]; got != "0.0.0.0" {
+		t.Fatalf("explicit bind address replaced: %s", got)
+	}
+}
+
+func TestSessionExplainsAndValidatesLogHash(t *testing.T) {
+	s := &script{answers: map[string][]string{
+		"upstream.topic": {"transfer"}, "resend.hash": {"md5", "sha256"},
+	}}
+	var out bytes.Buffer
+	if _, err := Run(t.TempDir(), Options{}, s.ask, &out); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("resend.hash") != 2 {
+		t.Fatal("invalid log hash must be re-prompted")
+	}
+	for _, help := range []string{"SHA256", "SHA3-512", "Example:", "clientAuth", "CA:FALSE", "at the start of this resend run"} {
+		if !strings.Contains(out.String(), help) {
+			t.Errorf("missing help %q", help)
+		}
 	}
 }
 
@@ -208,6 +389,147 @@ func TestSessionWarnsOnLoadedDisagreement(t *testing.T) {
 	// Gap topic disagreement has no default: the user must choose.
 	if s.count("shared.gapTopic") != 2 || !strings.Contains(text, "shared.gapTopic []") {
 		t.Fatalf("gap topic choice not required:\n%s", text)
+	}
+}
+
+func TestSessionGoBackReasksPreviousQuestion(t *testing.T) {
+	dir := t.TempDir()
+	s := &script{answers: map[string][]string{"upstream.topic": {"transfer"}}}
+	transportCalls, portCalls := 0, 0
+	ask := func(id, prompt string) (string, error) {
+		switch id {
+		case "shared.transport":
+			transportCalls++
+			if transportCalls == 1 {
+				return "udp", nil
+			}
+			return "tcp", nil
+		case "shared.targetPort":
+			portCalls++
+			if portCalls == 1 {
+				return "", errGoBack
+			}
+			return "4321", nil
+		default:
+			return s.ask(id, prompt)
+		}
+	}
+	if _, err := Run(dir, Options{}, ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if transportCalls != 2 || portCalls != 2 {
+		t.Fatalf("transport asked %d times and port asked %d times", transportCalls, portCalls)
+	}
+	values := readValues(t, dir)
+	if values["upstream"]["transport"] != "tcp" || values["downstream"]["transport"] != "tcp" {
+		t.Fatalf("backtracked transport was not applied: %q, %q",
+			values["upstream"]["transport"], values["downstream"]["transport"])
+	}
+	if values["upstream"]["targetPort"] != "4321" || values["downstream"]["targetPort"] != "4321" {
+		t.Fatalf("target port answer was not applied: %q, %q",
+			values["upstream"]["targetPort"], values["downstream"]["targetPort"])
+	}
+}
+
+func TestSessionGoBackAtFirstQuestionRepeatsIt(t *testing.T) {
+	dir := t.TempDir()
+	s := &script{answers: map[string][]string{"upstream.topic": {"transfer"}}}
+	firstID := ""
+	first := true
+	ask := func(id, prompt string) (string, error) {
+		if first {
+			first = false
+			firstID = id
+			return "", errGoBack
+		}
+		return s.ask(id, prompt)
+	}
+	var out bytes.Buffer
+	if _, err := Run(dir, Options{}, ask, &out); err != nil {
+		t.Fatal(err)
+	}
+	if firstID == "" || s.count(firstID) != 1 || !strings.Contains(out.String(), "Already at the first question.") {
+		t.Fatalf("first question was not repeated after Esc:\n%s", out.String())
+	}
+}
+
+func TestSessionGoBackReevaluatesConditionalQuestions(t *testing.T) {
+	dir := t.TempDir()
+	s := &script{answers: map[string][]string{"upstream.topic": {"transfer"}}}
+	authCalls := 0
+	back := false
+	ask := func(id, prompt string) (string, error) {
+		switch id {
+		case "shared.transport":
+			return "udp", nil
+		case "shared.udpAuthEnabled":
+			authCalls++
+			if authCalls == 1 {
+				return "true", nil
+			}
+			return "false", nil
+		case "shared.udpAuthRecipientDN":
+			if !back {
+				back = true
+				return "", errGoBack
+			}
+		}
+		return s.ask(id, prompt)
+	}
+	if _, err := Run(dir, Options{}, ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if authCalls != 2 || s.count("shared.udpAuthRecipientDN") != 0 {
+		t.Fatalf("auth enablement asked %d times and recipient DN %d times",
+			authCalls, s.count("shared.udpAuthRecipientDN"))
+	}
+	values := readValues(t, dir)
+	if values["upstream"]["udpAuthEnabled"] != "false" || values["downstream"]["udpAuthEnabled"] != "false" {
+		t.Fatal("disabled UDP auth was not applied consistently")
+	}
+}
+
+func TestSessionGoBackToCalibrationTopicReplacesRecommendations(t *testing.T) {
+	dir := t.TempDir()
+	calibrationPath := filepath.Join(dir, "calibration.json")
+	if err := os.WriteFile(calibrationPath, []byte(calibrationV2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &script{answers: map[string][]string{
+		"calibration.file":  {calibrationPath},
+		"calibration.topic": {"logs", "metrics"},
+		"upstream.topic":    {"transfer"},
+	}}
+	back := false
+	ask := func(id, prompt string) (string, error) {
+		if id == "upstream.id" && !back {
+			back = true
+			return "", errGoBack
+		}
+		return s.ask(id, prompt)
+	}
+	if _, err := Run(dir, Options{}, ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("calibration.topic") != 2 {
+		t.Fatalf("calibration topic asked %d times", s.count("calibration.topic"))
+	}
+	values := readValues(t, dir)
+	if values["upstream"]["udpPacingDatagramsPerSecond"] != "0" {
+		t.Fatalf("recommendation from the old topic was retained: %q",
+			values["upstream"]["udpPacingDatagramsPerSecond"])
+	}
+}
+
+func TestRunInteractiveTreatsEscapeLineAsBack(t *testing.T) {
+	dir := t.TempDir()
+	input := strings.NewReader("\n\x1b\n")
+	var out bytes.Buffer
+	if _, err := RunInteractive(dir, Options{}, input, &out); !errors.Is(err, io.EOF) {
+		t.Fatalf("err = %v, want EOF after the backtracked prompt", err)
+	}
+	if strings.Count(out.String(), "shared.transport [") != 2 {
+		t.Fatalf("escape did not return to the previous prompt:\n%s", out.String())
 	}
 }
 

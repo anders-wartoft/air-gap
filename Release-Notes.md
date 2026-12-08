@@ -2,6 +2,20 @@
 
 ## 0.2.4-SNAPSHOT
 
+### Breaking change: legacy UDP encryption removed
+
+- Removed the legacy unauthenticated UDP encryption and automatic
+  public-key-based key exchange. Migrate to authenticated UDP by configuring
+  `udpAuthEnabled` and provisioning the identity, recipient, and trust
+  directories. Authenticated UDP continues to encrypt data with AES-256-GCM
+  and also authenticates senders; see
+  [UDP sender authentication](docs/UDP-Sender-Authentication.md).
+- Legacy encryption enabled or nonempty legacy public/private key paths are
+  rejected. For compatibility, `encryption=false`, empty legacy key paths, and
+  a zero key-rotation interval are inert and accepted; remove them from
+  configuration. TCP/TLS and Kafka TLS key, certificate, and password
+  settings are unchanged.
+
 ### Authenticated UDP (udpAuth)
 
 - Added opt-in sender-authenticated, recipient-encrypted UDP, enabled
@@ -30,6 +44,10 @@
   subject DN in RFC 4514 form for provisioning scripts.
 - Docker testcase TC-60 covers authenticated delivery, rejection of
   untrusted senders, and resend over authenticated UDP.
+- TC-60 also compares fixed and batch-calibrated authenticated/encrypted UDP,
+  with a 20-second warmup and 60-second measurement per profile. Both profiles
+  verify complete delivery and zero socket drops and report separate throughput
+  and p99 latency rows.
 
 ### airgap-configure
 
@@ -44,6 +62,9 @@
   supplied as tuning defaults.
 - `airgap-configure --minimal` writes only the settings whose value differs
   from the default.
+- RFC 4514 DN prompts and generated properties/env comments show how to use
+  `airgap-cert-subject` to extract the sender or recipient DN from a certificate,
+  including the sender DNs to place in the allowlist file.
 - Go components accept `AIRGAP_<COMPONENT>_EMPTY_ENV_OVERRIDES=true`, which
   lets an empty environment variable override a properties value.
 - Docker testcase TC-61 runs upstream and downstream from generated

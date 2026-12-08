@@ -61,8 +61,8 @@
 #   ./run-testcases.sh 1,4-7,9 2>&1 | tee test-run.log
 #
 # --log-dir retains tc-1.log, tc-4.log, etc. relative to the caller's
-# working directory. overview.log records starts, results and batch totals
-# as they happen; follow it with tail -f DIR/overview.log.
+# working directory. overview.log records starts with each manifest's TC_TITLE,
+# results and batch totals as they happen; follow it with tail -f DIR/overview.log.
 # Existing per-case logs and overview.log are overwritten. Redirection
 # saves combined output, including the final summary; tee also displays it.
 # TC-49 also retains upstream/downstream logs in a new DIR/tc49.XXXXXX/
@@ -406,6 +406,12 @@ tc_skip_reason() {
     )
 }
 
+tc_title() (
+    unset TC_TITLE
+    source "testcases/$(printf '%02d' "$1").env" || return
+    printf '%s' "${TC_TITLE:-}"
+)
+
 tc_is_standalone() {
     local manifest="testcases/$(printf '%02d' "$1").env"
     (
@@ -639,7 +645,11 @@ for id in "${IDS[@]}"; do
     echo "========================================================"
     echo "  running testcase $id"
     echo "========================================================"
+    title="$(tc_title "$id")"
+    caption="testcase $id"
+    [[ -z "$title" ]] || caption+=" $title"
     if ! tc_has_auto_exit "$id"; then
+        overview "─── $caption - SKIP ───"
         reason="$(tc_skip_reason "$id")"
         echo "runner: testcase $id skipped: $reason" >&2
         echo "runner: skipping. Run it interactively with ./run-testcase.sh $id." >&2
@@ -651,7 +661,7 @@ for id in "${IDS[@]}"; do
         overview "  reason: $reason"
         continue
     fi
-    overview "─── testcase $id RUNNING ───"
+    overview "─── $caption - RUNNING ───"
     LOG="$CASE_LOGDIR/tc-${id}.log"
     airgap_init_test "$id"
     case_pacing="${AIRGAP_TEST_UDP_PACING:-}"
@@ -732,6 +742,41 @@ print_throughput_table() {
     printf '\n%s\n%s\n' "$title" "$table"
 }
 
+print_tc60_udp_performance() {
+    local status rows row marker profile eps latency missing drops extra
+    status="$(read_status 60)"
+    [[ "$status" == PASS ]] || return 0
+    rows="$(awk -F'|' '
+        $1 == "TC60_UDP_PERF" {
+            if (NF != 6 || ($2 != "fixed" && $2 != "calibrated") || seen[$2]++) invalid = 1
+            count++
+            print
+        }
+        END { if (invalid || count != 2) exit 1 }
+    ' \
+        "$CASE_LOGDIR/tc-60.log")" || {
+        echo "run-testcases: missing, duplicate or invalid TC-60 UDP performance profiles: $CASE_LOGDIR/tc-60.log" >&2
+        return 1
+    }
+    if [[ "$(read_status 54)" != PASS ]]; then
+        printf '\nUDP authenticated/encrypted throughput (TC-60)\n'
+        printf '| UDP pacing | Delivered EPS | p99 latency (ms) | Missing records | Socket drops (datagrams) |\n'
+        printf '|---|---:|---:|---:|---:|\n'
+    fi
+    while IFS= read -r row; do
+        IFS='|' read -r marker profile eps latency missing drops extra <<<"$row"
+        if [[ "$marker" != TC60_UDP_PERF || -n "$extra" ||
+            ! "$eps" =~ ^[0-9][0-9,]*$ || ! "$latency" =~ ^[0-9][0-9,]*$ ||
+            ! "$missing" =~ ^[0-9][0-9,]*$ || ! "$drops" =~ ^[0-9][0-9,]*$ ]]; then
+            echo "run-testcases: invalid TC-60 UDP performance result: $row" >&2
+            return 1
+        fi
+        printf '| On (%s + authenticated + encrypted, TC-60) | %s | %s | %s | %s |\n' \
+            "$profile" \
+            "$eps" "$latency" "$missing" "$drops"
+    done <<< "$rows"
+}
+
 print_chain_summary() {
     local color="$1" id status block
     echo "─── chain summary ───"
@@ -789,7 +834,8 @@ if (( ${#FAIL[@]} )); then
 fi
 if ! throughput_tables="$(
     print_throughput_table 59 "TCP throughput (TC-59)" "| TCP ACK mode |" 4 &&
-    print_throughput_table 54 "UDP pacing comparison (TC-54, with an injected downstream stall)" "| UDP pacing |" 5
+    print_throughput_table 54 "UDP pacing comparison (TC-54, with an injected downstream stall)" "| UDP pacing |" 5 &&
+    print_tc60_udp_performance
 )"; then
     exit 2
 fi

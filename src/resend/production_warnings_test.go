@@ -48,7 +48,7 @@ func productionWarningFixture() TransferConfiguration {
 	c.id, c.nic, c.targetIP, c.targetPort = "resend", "eth0", "downstream", 1234
 	c.bootstrapServers, c.topic, c.groupID = "broker:9093", "transfer", "resend"
 	c.certFile, c.keyFile, c.caFile = "client.crt", "client.key", "kafka-ca.crt"
-	c.encryption, c.generateNewSymmetricKeyEvery, c.logStatistics = true, 50, 30
+	c.udpAuth.Enabled, c.logStatistics = true, 30
 	return c
 }
 
@@ -65,16 +65,11 @@ func TestProductionWarnings(t *testing.T) {
 		{"no statistics", func(c *TransferConfiguration) { c.logStatistics = 0 }, map[string]string{"logStatistics": "0"}},
 		{"positive statistics floor", func(c *TransferConfiguration) { c.logStatistics = 1 }, nil},
 		{"plaintext Kafka", func(c *TransferConfiguration) { c.caFile = "" }, map[string]string{"caFile": ""}},
-		{"plaintext UDP", func(c *TransferConfiguration) { c.encryption = false }, map[string]string{"encryption": "false"}},
-		{"no key rotation", func(c *TransferConfiguration) { c.generateNewSymmetricKeyEvery = 0 }, map[string]string{"generateNewSymmetricKeyEvery": "0"}},
-		{"positive rotation floor", func(c *TransferConfiguration) { c.generateNewSymmetricKeyEvery = 1 }, nil},
-		{"unencrypted ignores rotation", func(c *TransferConfiguration) {
-			c.encryption, c.generateNewSymmetricKeyEvery = false, 0
-		}, map[string]string{"encryption": "false"}},
+		{"plaintext UDP", func(c *TransferConfiguration) { c.udpAuth.Enabled = false }, map[string]string{"udpAuthEnabled": "false"}},
 		{"combined rollout", func(c *TransferConfiguration) {
-			c.limit, c.logLevel, c.logStatistics, c.caFile, c.encryption = "first", "TRACE", 0, "", false
+			c.limit, c.logLevel, c.logStatistics, c.caFile, c.udpAuth.Enabled = "first", "TRACE", 0, "", false
 		}, map[string]string{
-			"logLevel": "TRACE", "logStatistics": "0", "caFile": "", "encryption": "false",
+			"logLevel": "TRACE", "logStatistics": "0", "caFile": "", "udpAuthEnabled": "false",
 		}},
 	}
 	for _, tt := range tests {
@@ -88,6 +83,6 @@ func TestProductionWarnings(t *testing.T) {
 
 func TestProductionWarningsAtEndOfCheckConfiguration(t *testing.T) {
 	c := productionWarningFixture()
-	c.encryption = false
-	productiontest.CheckStartup(t, func() { checkConfiguration(c) }, map[string]string{"encryption": "false"})
+	c.udpAuth.Enabled = false
+	productiontest.CheckStartup(t, func() { checkConfiguration(c) }, map[string]string{"udpAuthEnabled": "false"})
 }

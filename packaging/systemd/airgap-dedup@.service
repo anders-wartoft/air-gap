@@ -11,6 +11,7 @@ StartLimitBurst=5
 Type=simple
 User=airgap
 Group=airgap
+UMask=0027
 
 # Working directory
 WorkingDirectory=/opt/airgap/dedup

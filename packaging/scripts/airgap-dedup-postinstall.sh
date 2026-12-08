@@ -10,7 +10,7 @@ echo "Configuring $PACKAGE_NAME..."
 # Create runtime directories
 mkdir -p /opt/airgap/dedup
 mkdir -p /var/lib/airgap/dedup
-mkdir -p /var/log/airgap
+mkdir -p /var/log/airgap/dedup
 mkdir -p /etc/airgap
 mkdir -p /etc/default
 
@@ -18,7 +18,10 @@ mkdir -p /etc/default
 chown -R "$AIRGAP_USER:$AIRGAP_GROUP" /opt/airgap/dedup
 chown -R "$AIRGAP_USER:$AIRGAP_GROUP" /var/lib/airgap/dedup
 chown -R "$AIRGAP_USER:$AIRGAP_GROUP" /var/log/airgap
-chmod 755 /opt/airgap/dedup /var/lib/airgap/dedup /var/log/airgap
+chmod 755 /opt/airgap/dedup /var/lib/airgap/dedup
+chmod 750 /var/log/airgap
+find /var/log/airgap -type d -exec chmod 750 {} +
+find /var/log/airgap -type f -exec chmod 640 {} +
 
 # Config directory (root-owned)
 chown root:root /etc/airgap

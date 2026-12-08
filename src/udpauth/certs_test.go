@@ -201,6 +201,34 @@ func selfSignedWith(t *testing.T, signer any, pub any) *x509.Certificate {
 	return c
 }
 
+func TestSelectIdentityDecryptsEncryptedPKCS8Key(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := newCert(t, certOpts{name: senderName()})
+	writeCert(t, dir, "encrypted", cert)
+	writeFile(t, filepath.Join(dir, "encrypted.key"), encryptedPKCS8PEM(t, key, []byte("passphrase")))
+	passwordFile := filepath.Join(t.TempDir(), "key.pwd")
+	writeFile(t, passwordFile, []byte("passphrase\n"))
+
+	identities, warnings, err := loadIdentities(dir, mustDN(t, testSenderDN), passwordFile)
+	if err != nil || len(identities) != 1 || len(warnings) != 0 {
+		t.Fatalf("encrypted identity was not loaded: identities=%d warnings=%v err=%v",
+			len(identities), warnings, err)
+	}
+	if !keyMatches(identities[0].Key, cert) {
+		t.Fatal("decrypted key does not match its certificate")
+	}
+
+	writeFile(t, passwordFile, []byte("incorrect"))
+	identities, warnings, err = loadIdentities(dir, mustDN(t, testSenderDN), passwordFile)
+	if err != nil || len(identities) != 0 || len(warnings) == 0 {
+		t.Fatalf("incorrect passphrase should make the identity unusable: identities=%d warnings=%v err=%v",
+			len(identities), warnings, err)
+	}
+	if strings.Contains(strings.Join(warnings, "\n"), "incorrect") {
+		t.Fatal("passphrase leaked in warning")
+	}
+}
+
 func TestPrivateKeyPermissionWarning(t *testing.T) {
 	dir := t.TempDir()
 	cert, key := newCert(t, certOpts{name: senderName()})

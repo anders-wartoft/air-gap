@@ -2,7 +2,6 @@ package downstream
 
 import (
 	"bufio"
-	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -51,17 +50,6 @@ func configInvalid(setting, value string) logging.Attrs {
 	return configStr(logging.EventConfigInvalid, setting, value).With(logging.Failure())
 }
 
-// A private key, the filename and the hash of the file
-// If a file is removed in the OS, it will be removed from
-// the list of keys. If it is changed, the new key will be
-// loaded and if it's added in the OS, it will be added to
-// the list of keys.
-type KeyInfo struct {
-	privateKey         *rsa.PrivateKey
-	privateKeyFilename string
-	privateKeyHash     string
-}
-
 // TransferConfiguration struct definition
 type TransferConfiguration struct {
 	id                     string            // unique id for this downstream
@@ -74,9 +62,6 @@ type TransferConfiguration struct {
 	rawTopicPrefix         string            // namespace for source-specific raw topics
 	rawDefaultPartitions   int32             // initial partition count for source-specific raw topics
 	mtu                    uint16            // maximum transmission unit used to size the UDP read buffer
-	key                    []byte            // symmetric
-	keyInfos               []KeyInfo         // array of private keys
-	privateKeyGlob         string            // glob matching the private key files used to unwrap symmetric keys
 	target                 string            // delivery target: kafka, file or console
 	transport              string            // Transport protocol: udp or tcp (default: udp)
 	logLevel               string            // log level: DEBUG, INFO, WARN, ERROR, FATAL
@@ -101,13 +86,12 @@ type TransferConfiguration struct {
 	keyPasswordFile        string // File containing the password to decrypt the key file
 	maximumDecompressSize  int    // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
 	// Security limits - protect the downstream listening port from DoS
-	maxCacheEntries            int // Maximum in-flight fragment-reassembly entries (OOM protection)
-	maxNrMessages              int // Maximum nrMessages value accepted in a single packet
-	maxTCPConnections          int // Maximum concurrent TCP connections
-	tcpAck                     tcpack.Settings
-	tcpShutdownTimeoutMs       int  // overall TCP shutdown budget in milliseconds
-	keyExchangeMinIntervalSecs int  // Minimum seconds between accepted KEY_EXCHANGE messages
-	enableRxqOvfl              bool // Enable SO_RXQ_OVFL to track socket-level packet drops (has small performance overhead)
+	maxCacheEntries      int // Maximum in-flight fragment-reassembly entries (OOM protection)
+	maxNrMessages        int // Maximum nrMessages value accepted in a single packet
+	maxTCPConnections    int // Maximum concurrent TCP connections
+	tcpAck               tcpack.Settings
+	tcpShutdownTimeoutMs int  // overall TCP shutdown budget in milliseconds
+	enableRxqOvfl        bool // Enable SO_RXQ_OVFL to track socket-level packet drops (has small performance overhead)
 	// TCP TLS settings
 	tcpTLSCertFile          string // server certificate file for TCP TLS
 	tcpTLSKeyFile           string // server private key file for TCP TLS
@@ -155,10 +139,6 @@ func (c *TransferConfiguration) SetTopic(topic string) *TransferConfiguration {
 }
 func (c *TransferConfiguration) SetMtu(mtu uint16) *TransferConfiguration {
 	c.mtu = mtu
-	return c
-}
-func (c *TransferConfiguration) SetKey(key []byte) *TransferConfiguration {
-	c.key = key
 	return c
 }
 func (c *TransferConfiguration) SetLogLevel(level string) *TransferConfiguration {
@@ -239,7 +219,6 @@ func defaultConfiguration() TransferConfiguration {
 	config.tcpAck = tcpack.Defaults()
 	config.udpAuth = udpauth.NewSettings(udpauth.RoleReceiver)
 	config.tcpShutdownTimeoutMs = 30000
-	config.keyExchangeMinIntervalSecs = 1
 	config.enableRxqOvfl = false     // default: disabled for maximum performance
 	config.tcpTLSClientAuth = "none" // default: no client authentication
 	config.tcpTLSCipherSuites = ""   // default: TLS 1.3 enforced
@@ -279,11 +258,18 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 
+		if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+			if err != nil {
+				return result, fmt.Errorf("%s: %w", fileName, err)
+			}
+			continue
+		}
 		if handled, err := result.udpAuth.Set(key, value); handled {
 			if err != nil {
 				return result, fmt.Errorf("%s: %w", fileName, err)
 			}
-			Logger.Infof(configStr(logging.EventConfigParse, key, value), "%s: %s", key, value)
+			logValue := result.udpAuth.LogValue(key)
+			Logger.Infof(configStr(logging.EventConfigParse, key, logValue), "%s: %s", key, logValue)
 			continue
 		}
 		switch key {
@@ -357,9 +343,6 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 				return result, err
 			}
 			result.rawDefaultPartitions = partitions
-		case "privateKeyFiles": // glob
-			result.privateKeyGlob = value
-			Logger.Infof(configStr(logging.EventConfigParse, "privateKeyGlob", value), "privateKeyGlob: %s", value)
 		case "logLevel":
 			result.logLevel = strings.ToUpper(value)
 			Logger.Infof(configStr(logging.EventConfigParse, "logLevel", result.logLevel), "logLevel: %s", result.logLevel)
@@ -519,17 +502,6 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 				return result, fmt.Errorf("invalid tcpShutdownTimeoutMs %q: must be positive milliseconds within time.Duration range", value)
 			}
 			result.tcpShutdownTimeoutMs = tmp
-		case "keyExchangeMinIntervalSecs":
-			// Minimum seconds between accepted KEY_EXCHANGE messages. Each KEY_EXCHANGE
-			// triggers RSA-OAEP decryption for every loaded private key; rate-limiting
-			// prevents CPU exhaustion. Legitimate key rotation runs every hundreds of
-			// seconds so a 1 s floor does not affect normal operation.
-			tmp, err := strconv.Atoi(value)
-			if err != nil || tmp < 0 {
-				return result, fmt.Errorf("Error in config keyExchangeMinIntervalSecs. Illegal value: %s. Legal values are 0 or higher", value)
-			}
-			result.keyExchangeMinIntervalSecs = tmp
-			Logger.Infof(configInt(logging.EventConfigParse, "keyExchangeMinIntervalSecs", int64(result.keyExchangeMinIntervalSecs)), "keyExchangeMinIntervalSecs: %d", result.keyExchangeMinIntervalSecs)
 		case "enableRxqOvfl":
 			tmp := strings.ToLower(value)
 			if tmp != "true" && tmp != "false" {
@@ -595,12 +567,16 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	Logger.Info(logging.Event(logging.EventConfigOverride), "Checking configuration from environment variables...")
 
 	prefix := "AIRGAP_DOWNSTREAM_"
+	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
+		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
+	}
 	applied, err := config.udpAuth.ApplyEnvironment(prefix, os.LookupEnv, os.Getenv(prefix+"EMPTY_ENV_OVERRIDES") == "true")
 	if err != nil {
 		Logger.Fatal(configInvalid("udpAuth", "environment").Merge(logging.Err(err)), err)
 	}
 	for _, name := range applied {
-		Logger.Info(configStr(logging.EventConfigOverride, name, os.Getenv(name)), "Overriding UDP authentication configuration with environment variable "+name)
+		value := config.udpAuth.LogEnvironmentValue(strings.TrimPrefix(name, prefix))
+		Logger.Info(configStr(logging.EventConfigOverride, name, value), "Overriding UDP authentication configuration with environment variable "+name)
 	}
 	for _, setting := range tcpack.Environment {
 		if value, ok := envoverride.Lookup(prefix, setting.Name); ok {
@@ -682,12 +658,6 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			// codeql[incorrect-integer-conversion]: value is checked and fatal error terminates on overflow
 			config.mtu = uint16(mtuInt)
 		}
-	}
-	if privateKeyGlob, ok := envoverride.Lookup(prefix, "PRIVATE_KEY_GLOB"); ok {
-		Logger.Info(configStr(logging.EventConfigOverride, "privateKeyGlob", privateKeyGlob).With(
-			logging.Str("airgap.config.source", prefix+"PRIVATE_KEY_GLOB"),
-		), "Overriding privateKeyGlob with environment variable: "+prefix+"PRIVATE_KEY_GLOB"+" with value: "+privateKeyGlob)
-		config.privateKeyGlob = privateKeyGlob
 	}
 	if target, ok := envoverride.Lookup(prefix, "TARGET"); ok {
 		Logger.Info(configStr(logging.EventConfigOverride, "target", target).With(
@@ -899,18 +869,6 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		Logger.Info(configStr(logging.EventConfigOverride, "tcpShutdownTimeoutMs", value), "Overriding TCP shutdown timeout")
 		config.tcpShutdownTimeoutMs = v
 	}
-	if v, ok := envoverride.Lookup(prefix, "KEY_EXCHANGE_MIN_INTERVAL_SECS"); ok {
-		tmp, err := strconv.Atoi(v)
-		if err != nil || tmp < 0 {
-			Logger.Fatalf(configInvalid("keyExchangeMinIntervalSecs", v).With(
-				logging.Str("airgap.config.source", prefix+"KEY_EXCHANGE_MIN_INTERVAL_SECS"),
-			), "Error in env var %sKEY_EXCHANGE_MIN_INTERVAL_SECS. Illegal value: %s. Legal values are 0 or higher", prefix, v)
-		}
-		Logger.Info(configStr(logging.EventConfigOverride, "keyExchangeMinIntervalSecs", v).With(
-			logging.Str("airgap.config.source", prefix+"KEY_EXCHANGE_MIN_INTERVAL_SECS"),
-		), "Overriding keyExchangeMinIntervalSecs with environment variable: "+prefix+"KEY_EXCHANGE_MIN_INTERVAL_SECS with value: "+v)
-		config.keyExchangeMinIntervalSecs = tmp
-	}
 	if v, ok := envoverride.Lookup(prefix, "ENABLE_RXQ_OVFL"); ok {
 		tmp := strings.ToLower(v)
 		if tmp != "true" && tmp != "false" {
@@ -1015,9 +973,8 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configInt(logging.EventConfigApplied, "targetPort", int64(config.targetPort)), "  targetPort: %d", config.targetPort)
 	Logger.Infof(configStr(logging.EventConfigApplied, "bootstrapServers", config.bootstrapServers), "  bootstrapServers: %s", config.bootstrapServers)
 	Logger.Infof(configInt(logging.EventConfigApplied, "mtu", int64(config.mtu)), "  mtu: %d", config.mtu)
-	Logger.Infof(configStr(logging.EventConfigApplied, "privateKeyGlob", config.privateKeyGlob), "  privateKeyGlob: %s", config.privateKeyGlob)
 	for _, key := range udpauth.Properties(udpauth.RoleReceiver) {
-		value, _ := config.udpAuth.Value(key)
+		value := config.udpAuth.LogValue(key)
 		Logger.Infof(configStr(logging.EventConfigApplied, key, value), "  %s: %s", key, value)
 	}
 	Logger.Infof(configStr(logging.EventConfigApplied, "target", config.target), "  target: %s", config.target)
@@ -1050,7 +1007,6 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configInt(logging.EventConfigApplied, "maxNrMessages", int64(config.maxNrMessages)), "  maxNrMessages: %d", config.maxNrMessages)
 	Logger.Infof(configInt(logging.EventConfigApplied, "maxTCPConnections", int64(config.maxTCPConnections)), "  maxTCPConnections: %d", config.maxTCPConnections)
 	Logger.Infof(configInt(logging.EventConfigApplied, "tcpShutdownTimeoutMs", int64(config.tcpShutdownTimeoutMs)), "  tcpShutdownTimeoutMs: %d", config.tcpShutdownTimeoutMs)
-	Logger.Infof(configInt(logging.EventConfigApplied, "keyExchangeMinIntervalSecs", int64(config.keyExchangeMinIntervalSecs)), "  keyExchangeMinIntervalSecs: %d", config.keyExchangeMinIntervalSecs)
 	Logger.Infof(configBool(logging.EventConfigApplied, "enableRxqOvfl", config.enableRxqOvfl), "  enableRxqOvfl: %t", config.enableRxqOvfl)
 	if config.transport == "tcp" && config.tcpTLSCertFile != "" {
 		Logger.Infof(configStr(logging.EventConfigApplied, "tcpTLSCertFile", config.tcpTLSCertFile), "  tcpTLSCertFile: %s", config.tcpTLSCertFile)
@@ -1093,6 +1049,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 		}
 		key := kv[0]
 		value := kv[1]
+		if handled, err := properties.RemovedUDPEncryption(key, value); handled {
+			if err != nil {
+				Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
+			}
+			continue
+		}
 		if handled, err := config.udpAuth.Set(key, value); handled {
 			if err != nil {
 				Logger.Fatal(configInvalid(key, value).Merge(logging.Err(err)), err)
@@ -1144,8 +1106,6 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				}
 				config.mtu = uint16(v) // Safe: bounds checked above [0, 65535]
 			}
-		case "privateKeyFiles":
-			config.privateKeyGlob = value
 		case "target":
 			switch value {
 			case "kafka", "cmd", "null":
@@ -1270,12 +1230,6 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				Logger.Fatalf(configInvalid("tcpShutdownTimeoutMs", value), "Invalid --tcpShutdownTimeoutMs: %s", value)
 			}
 			config.tcpShutdownTimeoutMs = v
-		case "keyExchangeMinIntervalSecs":
-			v, err := strconv.Atoi(value)
-			if err != nil || v < 0 {
-				Logger.Fatalf(configInvalid("keyExchangeMinIntervalSecs", value), "Error parsing --keyExchangeMinIntervalSecs: %s", value)
-			}
-			config.keyExchangeMinIntervalSecs = v
 		case "enableRxqOvfl":
 			v, err := strconv.ParseBool(value)
 			if err != nil {
@@ -1326,12 +1280,23 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 
 // Check the configuration. On fail, will terminate the application
 // validateUDPAuth checks the UDP sender authentication settings and their
-// interaction with the transport and legacy encryption.
+// interaction with the transport.
 func validateUDPAuth(c TransferConfiguration) error {
 	if err := c.udpAuth.Validate(); err != nil {
 		return err
 	}
-	return c.udpAuth.CheckTransport(c.transport, c.privateKeyGlob != "")
+	return c.udpAuth.CheckTransport(c.transport)
+}
+
+// CheckParameters loads a file and applies the startup parameter checks without
+// starting the service. Run it in a subprocess: validation failures can exit.
+func CheckParameters(fileName string) error {
+	conf, err := readConfiguration(fileName, defaultConfiguration())
+	if err != nil {
+		return err
+	}
+	checkConfiguration(overrideConfiguration(conf))
+	return nil
 }
 
 func checkConfiguration(result TransferConfiguration) TransferConfiguration {
@@ -1373,14 +1338,8 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 	}
 	if result.logFileName != "" {
 		// Check that the logFileName is a valid file name
-		file, err := os.OpenFile(result.logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
+		if err := logging.CheckLogFile(result.logFileName); err != nil {
 			Logger.Fatalf(configInvalid("logFileName", result.logFileName).Merge(logging.Err(err)), "Cannot open log file '%s' for writing: %v", result.logFileName, err)
-		}
-		defer file.Close()
-		// Check that we can write to that file
-		if _, err := file.WriteString(""); err != nil {
-			Logger.Fatalf(configInvalid("logFileName", result.logFileName).Merge(logging.Err(err)), "Cannot write to log file '%s': %v", result.logFileName, err)
 		}
 	}
 	if result.logLevel != "" {

@@ -264,7 +264,6 @@ topic=stress
 groupID=tc52
 from=1970-01-01T00:00:00+00:00
 sendingThreads=[{"now":0}]
-encryption=false
 payloadSize=1400
 compressWhenLengthExceeds=0
 eps=-1

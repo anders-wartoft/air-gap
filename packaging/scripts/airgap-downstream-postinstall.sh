@@ -16,7 +16,10 @@ mkdir -p /etc/default
 # Set ownership
 chown -R "$AIRGAP_USER:$AIRGAP_GROUP" /var/lib/airgap
 chown -R "$AIRGAP_USER:$AIRGAP_GROUP" /var/log/airgap
-chmod 755 /var/lib/airgap /var/log/airgap
+chmod 755 /var/lib/airgap
+chmod 750 /var/log/airgap
+find /var/log/airgap -type d -exec chmod 750 {} +
+find /var/log/airgap -type f -exec chmod 640 {} +
 
 # Config directory (root-owned)
 chown root:root /etc/airgap

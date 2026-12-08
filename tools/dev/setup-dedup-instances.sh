@@ -54,7 +54,10 @@ fi
 
 # Set ownership
 chown -R airgap:airgap /opt/airgap "$STATE_BASE_DIR" "$LOG_DIR"
-chmod 755 "$CONFIG_DIR" "$STATE_BASE_DIR" "$LOG_DIR"
+chmod 755 "$CONFIG_DIR" "$STATE_BASE_DIR"
+chmod 750 "$LOG_DIR"
+find "$LOG_DIR" -type d -exec chmod 750 {} +
+find "$LOG_DIR" -type f -exec chmod 640 {} +
 
 # Create configuration files for each instance
 log_info "Creating configuration files for $NUM_INSTANCES instances..."
@@ -127,7 +130,8 @@ cat > "$LOG4J2_FILE" << 'EOF'
   <Appenders>
     <RollingFile name="FileAppender"
                  fileName="/var/log/airgap/dedup-${env:INSTANCE_ID:-default}.log"
-                 filePattern="/var/log/airgap/dedup-${env:INSTANCE_ID:-default}-%d{yyyy-MM-dd}.log.gz">
+                 filePattern="/var/log/airgap/dedup-${env:INSTANCE_ID:-default}-%d{yyyy-MM-dd}.log.gz"
+                 filePermissions="rw-r-----">
       <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss} %-5p [%t] %c{1}:%L - %m%n"/>
       <Policies>
         <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
