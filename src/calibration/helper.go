@@ -219,7 +219,9 @@ func (h *helper) handle(req Request) (Response, func(), bool) {
 			return Response{Error: err.Error()}, nil, false
 		}
 		h.stopTrial(true)
-		if p := req.Trial.Progress; p > 0 && p < 100 {
+		if req.Trial.Timing != nil {
+			h.logf("Starting calibration trial %s (~%d%% done, %s) with %v", req.Trial.ID, req.Trial.Progress, *req.Trial.Timing, req.Trial.Settings)
+		} else if p := req.Trial.Progress; p > 0 && p < 100 {
 			h.logf("Starting calibration trial %s (~%d%% done) with %v", req.Trial.ID, p, req.Trial.Settings)
 		} else {
 			h.logf("Starting calibration trial %s with %v", req.Trial.ID, req.Trial.Settings)

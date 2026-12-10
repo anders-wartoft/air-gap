@@ -814,6 +814,18 @@ or container images.
   profile. Do not treat an incomplete calibration as complete or include
   secrets in failure reasons. Successful profiles retain the version-1
   recommendation field names inside a status wrapper.
+- On startup, automatically read the `.partial.json` file alongside the
+  requested output and reuse successful profiles for the selected topics.
+  Retry failed and skipped profiles, and checkpoint each newly successful
+  stage atomically before proceeding. This allows a failed UDP stage to be
+  retried without repeating the legacy and confirmed TCP sweeps; the final
+  end-to-end UDP check still runs. Invalid partial files must stop startup
+  without being overwritten. A helper connection failure must not discard
+  previous successes. Reuse assumes the same installation because version-2
+  results do not store configuration or test options. Move the partial file
+  aside to measure everything again, especially after changing the machines,
+  topic routing, or Kafka calibration options. UDP options may be adjusted
+  while retaining successful TCP profiles.
 - The configuration utility also accepts existing version-1 files, applies
   successful profiles from partial results, and warns when it must retain
   previous or default values for missing profiles. When configuring an

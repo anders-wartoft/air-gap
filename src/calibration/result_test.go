@@ -1,6 +1,7 @@
 package calibration
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -104,5 +105,43 @@ func TestSetFailedRequiresReason(t *testing.T) {
 	r.SetFailed("a", UDP, "  ")
 	if got := r.Profile("a", UDP); got.Status != StatusFailed || strings.TrimSpace(got.Reason) == "" {
 		t.Fatalf("empty failure reason kept: %+v", got)
+	}
+}
+
+func TestParseResultAndReuseSelectedSuccesses(t *testing.T) {
+	previous := successfulResult()
+	previous.SetFailed("logs", UDP, "UDP loss")
+	data, err := json.Marshal(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseResult(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := NewResult([]string{"logs", "new"})
+	res.ReuseSuccesses(parsed)
+	if res.Profile("logs", LegacyTCP).Status != StatusSucceeded ||
+		res.Profile("logs", ConfirmedTCP).Status != StatusSucceeded ||
+		res.Profile("logs", UDP).Status != StatusSkipped ||
+		res.Profile("new", LegacyTCP).Status != StatusSkipped {
+		t.Fatalf("resumed result = %+v", res.profiles)
+	}
+	res.SetSuccess("logs", LegacyTCP, map[string]int64{"batchSize": 32})
+	if parsed.Profile("logs", LegacyTCP).Values["batchSize"] != 128 {
+		t.Fatal("resuming mutated the checkpoint")
+	}
+}
+
+func TestParseResultRejectsInvalidCheckpoint(t *testing.T) {
+	for _, data := range []string{
+		`{"schemaVersion":1,"legacyTcp":null,"confirmedTcp":null,"udp":null}`,
+		`{"schemaVersion":2,"topics":{"logs":{"legacyTcp":{"status":"success","values":{"batchSize":128}}}}}`,
+		`{"schemaVersion":2,"schemaVersion":2,"topics":{}}`,
+		`not json`,
+	} {
+		if _, err := ParseResult([]byte(data)); err == nil {
+			t.Fatalf("accepted invalid checkpoint: %s", data)
+		}
 	}
 }

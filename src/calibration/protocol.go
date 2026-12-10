@@ -33,8 +33,23 @@ type TrialSpec struct {
 	PayloadMinBytes int               `json:"payloadMinBytes"`
 	PayloadMaxBytes int               `json:"payloadMaxBytes"`
 	// Progress estimates the percentage of all calibration steps done when
-	// this trial starts; 0 means unknown. It is informational only.
-	Progress int `json:"progress,omitempty"`
+	// this trial starts; without Timing, 0 also means unknown.
+	Progress int          `json:"progress,omitempty"`
+	Timing   *TrialTiming `json:"timing,omitempty"`
+}
+
+// TrialTiming is a snapshot of run-wide timing supplied by upstream.
+type TrialTiming struct {
+	Elapsed   time.Duration  `json:"elapsed"`
+	Remaining *time.Duration `json:"remaining,omitempty"`
+}
+
+func (t TrialTiming) String() string {
+	s := fmt.Sprintf("elapsed %s", t.Elapsed.Round(time.Second))
+	if t.Remaining != nil {
+		s += fmt.Sprintf(", ~%s left", t.Remaining.Round(time.Second))
+	}
+	return s
 }
 
 // Count is the number of verified synthetic records a trial received, and

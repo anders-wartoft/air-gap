@@ -111,6 +111,20 @@
   progress percentage (`~N% done`), computed as started trials over the
   number of trials the options imply; retried trials can make the estimate
   run slightly ahead.
+- Calibration progress messages also show run-wide elapsed time and, after
+  three completed trials, approximate time remaining based on elapsed time
+  per completed trial. Retries do not count as extra completed steps, and
+  skipped steps are excluded from the remaining-work estimate. Downstream
+  displays the timing snapshot supplied by upstream when each trial starts;
+  startup, draining, and the UDP sweep can make the estimate vary.
+- `upstream --calibrate` automatically resumes successful profiles for the
+  selected topics from the `.partial.json` file beside its requested output.
+  Failed or skipped profiles are retried; successful profiles are checkpointed
+  atomically after each stage, so a UDP failure no longer requires repeating
+  the Kafka sweeps. Invalid checkpoints stop startup without overwriting them,
+  and helper connection failures preserve previously successful profiles.
+  Reuse assumes the same installation; move the partial file aside to force
+  fresh measurements after changing the installation or Kafka test settings.
 
 ## 0.2.3-SNAPSHOT
 

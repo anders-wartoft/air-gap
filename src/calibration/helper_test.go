@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -118,7 +119,10 @@ func TestHelperRunsTrialAndFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	dest, err := c.StartTrial(ctx, testSpec)
+	spec := testSpec
+	left := time.Minute
+	spec.Timing = &TrialTiming{Elapsed: 30 * time.Second, Remaining: &left}
+	dest, err := c.StartTrial(ctx, spec)
 	if err != nil || dest != "dest-logs" {
 		t.Fatalf("start = %q, %v", dest, err)
 	}
@@ -139,6 +143,40 @@ func TestHelperRunsTrialAndFinishes(t *testing.T) {
 	}
 	if trials := h.launcher.started(); len(trials) != 1 || !trials[0].isStopped() || trials[0].spec.Settings["numWorkers"] != "2" {
 		t.Fatalf("trials = %+v", trials)
+	} else if timing := trials[0].spec.Timing; timing == nil || timing.Elapsed != 30*time.Second ||
+		timing.Remaining == nil || *timing.Remaining != time.Minute {
+		t.Fatalf("trial timing did not survive the control protocol: %+v", timing)
+	}
+}
+
+func TestHelperLogsTiming(t *testing.T) {
+	left := 53 * time.Minute
+	for _, tt := range []struct {
+		name   string
+		timing *TrialTiming
+		want   string
+	}{
+		{"initial zero percent", &TrialTiming{}, "(~0% done, elapsed 0s)"},
+		{"elapsed only", &TrialTiming{Elapsed: 30 * time.Second}, "(~0% done, elapsed 30s)"},
+		{"estimated remaining", &TrialTiming{Elapsed: 24 * time.Minute, Remaining: &left}, "(~0% done, elapsed 24m0s, ~53m0s left)"},
+		{"older upstream", nil, "Starting calibration trial t1 with"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var message string
+			h := helper{ctx: context.Background(), opts: DefaultOptions(), cfg: HelperConfig{
+				Launcher: &fakeLauncher{},
+				Log: func(format string, args ...any) {
+					message = fmt.Sprintf(format, args...)
+				},
+			}}
+			spec := testSpec
+			spec.Timing = tt.timing
+			resp, _, _ := h.handle(Request{Op: "start", Trial: &spec})
+			defer h.stopTrial(true)
+			if !resp.OK || !strings.Contains(message, tt.want) {
+				t.Fatalf("response = %+v, message = %q, want %q", resp, message, tt.want)
+			}
+		})
 	}
 }
 

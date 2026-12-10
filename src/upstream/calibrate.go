@@ -121,6 +121,13 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 	if err != nil {
 		return err
 	}
+	resume, err := readCalibrationResume(a.output, topics, logf)
+	if err != nil {
+		return err
+	}
+	if resume.Complete() {
+		return saveCalibrationResult(resume, a.output, nil, logf)
+	}
 	if conf.certFile != "" || conf.keyFile != "" || conf.caFile != "" {
 		if _, err := kafka.SetTLSConfigParameters(conf.certFile, conf.keyFile, conf.caFile, conf.keyPasswordFile); err != nil {
 			return fmt.Errorf("Kafka TLS: %w", err)
@@ -152,15 +159,15 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 	if err != nil {
 		err = fmt.Errorf("calibration helper at %s: %w", addr, err)
 		res := calibration.NewResult(topics)
+		res.ReuseSuccesses(resume)
 		for _, t := range topics {
 			for _, p := range calibration.Profiles {
-				res.SetFailed(t, p, err.Error())
+				if res.Profile(t, p).Status != calibration.StatusSucceeded {
+					res.SetFailed(t, p, err.Error())
+				}
 			}
 		}
-		if path, werr := res.Write(a.output); werr == nil {
-			logf("partial result written to %s", path)
-		}
-		return err
+		return saveCalibrationResult(res, a.output, err, logf)
 	}
 	env := &calibrationEnv{conf: conf, props: props, exe: exe, kafka: kafkaOpts, o: client.Options(), log: logf}
 	defer env.close()
@@ -171,21 +178,52 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 		Env:     env,
 		Run:     randomToken(),
 		Log:     logf,
+		Resume:  resume,
+		Checkpoint: func(r *calibration.Result) error {
+			path, err := r.Write(a.output)
+			if err == nil {
+				logf("calibration checkpoint written to %s", path)
+			}
+			return err
+		},
 	})
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	if ferr := client.Finish(finishCtx); ferr != nil {
 		logf("stopping the calibration helper: %v", ferr)
 	}
 	cancel()
-	path, werr := res.Write(a.output)
-	if werr != nil {
-		return errors.Join(err, fmt.Errorf("write calibration result: %w", werr))
+	return saveCalibrationResult(res, a.output, err, logf)
+}
+
+func readCalibrationResume(output string, topics []string, logf func(string, ...any)) (*calibration.Result, error) {
+	res := calibration.NewResult(topics)
+	path := calibration.PartialPath(output)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return res, nil
 	}
 	if err != nil {
-		logf("partial result written to %s", path)
-		return err
+		return nil, fmt.Errorf("read calibration checkpoint %s: %w", path, err)
 	}
-	if rerr := os.Remove(calibration.PartialPath(a.output)); rerr != nil && !os.IsNotExist(rerr) {
+	previous, err := calibration.ParseResult(data)
+	if err != nil {
+		return nil, fmt.Errorf("read calibration checkpoint %s: %w", path, err)
+	}
+	res.ReuseSuccesses(previous)
+	logf("Loaded calibration checkpoint %s; reusing successful profiles for selected topics. Reuse assumes the same installation; move this file aside to recalibrate from scratch", path)
+	return res, nil
+}
+
+func saveCalibrationResult(res *calibration.Result, output string, runErr error, logf func(string, ...any)) error {
+	path, werr := res.Write(output)
+	if werr != nil {
+		return errors.Join(runErr, fmt.Errorf("write calibration result: %w", werr))
+	}
+	if runErr != nil {
+		logf("partial result written to %s", path)
+		return runErr
+	}
+	if rerr := os.Remove(calibration.PartialPath(output)); rerr != nil && !os.IsNotExist(rerr) {
 		logf("removing the stale partial result: %v", rerr)
 	}
 	logf("calibration result written to %s", path)

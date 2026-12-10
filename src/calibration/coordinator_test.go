@@ -3,6 +3,10 @@ package calibration
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +47,7 @@ type fakePipeline struct {
 	upstreamStops  int
 	udpRates       []int
 	progresses     []int
+	timings        []*TrialTiming
 }
 
 func newPipeline(t *testing.T) *fakePipeline {
@@ -81,6 +86,7 @@ func (p *fakePipeline) StartTrial(_ context.Context, spec TrialSpec) (string, er
 	p.stage(spec.Settings["transport"] + "/" + spec.Settings["tcpAckMode"])
 	p.helperStarts++
 	p.progresses = append(p.progresses, spec.Progress)
+	p.timings = append(p.timings, spec.Timing)
 	return "dest", nil
 }
 
@@ -289,12 +295,31 @@ func values(r *Result, profile string) map[string]int64 {
 
 func TestCalibrateCompleteRun(t *testing.T) {
 	p := newPipeline(t)
-	r, err := runCalibration(t, p, smallOptions(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var logs []string
+	r, err := Calibrate(ctx, CoordinatorConfig{Options: smallOptions(t), Topics: []string{"logs"}, Helper: p,
+		Env: p, Run: "run1", unit: testUnit, Log: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !r.Complete() {
 		t.Fatalf("incomplete result: %+v", r)
+	}
+	var sawETA bool
+	for _, line := range logs {
+		if strings.HasPrefix(line, "Kafka trial ") || strings.HasPrefix(line, "UDP rate ") ||
+			strings.HasPrefix(line, "UDP 1 workers ") || strings.HasPrefix(line, "UDP 2 workers ") {
+			if !strings.Contains(line, "% done, elapsed ") {
+				t.Fatalf("measurement log missing elapsed time: %s", line)
+			}
+			sawETA = sawETA || strings.Contains(line, " left)")
+		}
+	}
+	if !sawETA {
+		t.Fatal("upstream never logged estimated remaining time")
 	}
 	if got := values(r, LegacyTCP); got["kafkaChannelBufferSize"] != 32 || got["batchSize"] != 128 {
 		t.Fatalf("legacy = %v", got)
@@ -327,6 +352,146 @@ func TestCalibrateCompleteRun(t *testing.T) {
 		if want := min(99, 100*(i+1)/16); got != want {
 			t.Fatalf("progress = %v, trial %d got %d%% want %d%%", p.progresses, i+1, got, want)
 		}
+		timing := p.timings[i]
+		if timing == nil || timing.Elapsed < 0 {
+			t.Fatalf("trial %d timing = %+v", i+1, timing)
+		}
+		if (timing.Remaining != nil) != (i >= 3) {
+			t.Fatalf("trial %d ETA availability = %+v", i+1, timing)
+		}
+	}
+}
+
+func TestCalibrationTimeEstimate(t *testing.T) {
+	start := time.Now()
+	for _, tt := range []struct {
+		name      string
+		completed int
+		skipped   int
+		want      time.Duration
+		hasETA    bool
+	}{
+		{name: "warming up", completed: 2},
+		{name: "completed trials not rounded percent", completed: 3, want: 130 * time.Second, hasETA: true},
+		{name: "skipped steps", completed: 3, skipped: 4, want: 90 * time.Second, hasETA: true},
+		{name: "complete", completed: 16, hasETA: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := coordinator{started: start, plannedTrials: 16, completed: tt.completed, skipped: tt.skipped}
+			timing := c.timing(start.Add(30 * time.Second))
+			if timing.Elapsed != 30*time.Second || (timing.Remaining != nil) != tt.hasETA {
+				t.Fatalf("timing = %+v", timing)
+			}
+			if timing.Remaining != nil && *timing.Remaining != tt.want {
+				t.Fatalf("remaining = %s, want %s", *timing.Remaining, tt.want)
+			}
+		})
+	}
+}
+
+func TestCalibrateResumesKafkaAndRetriesUDP(t *testing.T) {
+	for _, status := range []string{StatusFailed, StatusSkipped} {
+		t.Run(status, func(t *testing.T) {
+			resume := successfulResult()
+			if status == StatusFailed {
+				resume.SetFailed("logs", UDP, "UDP loss")
+			} else {
+				resume.SetSkipped("logs", UDP, "not measured")
+			}
+			p := newPipeline(t)
+			var logs []string
+			checkpoints := 0
+			res, err := Calibrate(context.Background(), CoordinatorConfig{
+				Options: smallOptions(t), Topics: []string{"logs"}, Helper: p, Env: p, Run: "resumed",
+				unit: testUnit, Resume: resume,
+				Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+				Checkpoint: func(r *Result) error {
+					checkpoints++
+					if !r.Complete() {
+						t.Fatal("resumed UDP success did not complete the result")
+					}
+					return nil
+				},
+			})
+			if err != nil || !res.Complete() {
+				t.Fatalf("resumed calibration: %v", err)
+			}
+			if p.upstreamStarts != 1 || p.e2eStarts != 1 || p.helperStarts != 4 || checkpoints != 1 {
+				t.Fatalf("resumed trials: upstream=%d e2e=%d helper=%d checkpoints=%d",
+					p.upstreamStarts, p.e2eStarts, p.helperStarts, checkpoints)
+			}
+			for _, profile := range []string{LegacyTCP, ConfirmedTCP} {
+				if !reflect.DeepEqual(res.Profile("logs", profile), resume.Profile("logs", profile)) {
+					t.Fatalf("%s recommendations were not preserved", profile)
+				}
+			}
+			if p.progresses[0] != 81 || p.timings[0].Remaining != nil {
+				t.Fatalf("resumed progress/ETA = %d/%+v", p.progresses[0], p.timings[0])
+			}
+			if !strings.Contains(strings.Join(logs, "\n"), "Reusing successful calibration stage legacyTcp") {
+				t.Fatal("resumed stage was not logged")
+			}
+			if resume.Profile("logs", UDP).Status != status {
+				t.Fatal("calibration mutated the supplied checkpoint")
+			}
+		})
+	}
+}
+
+func TestCalibrateCheckpointsKafkaBeforeUDPFailure(t *testing.T) {
+	p := newPipeline(t)
+	p.udpCapacity = map[string]int{}
+	output := filepath.Join(t.TempDir(), "calibration.json")
+	res, err := Calibrate(context.Background(), CoordinatorConfig{
+		Options: smallOptions(t), Topics: []string{"logs"}, Helper: p, Env: p, Run: "run1", unit: testUnit,
+		Checkpoint: func(r *Result) error {
+			_, err := r.Write(output)
+			return err
+		},
+	})
+	if err == nil || res.Profile("logs", UDP).Status != StatusFailed {
+		t.Fatalf("UDP loss did not fail calibration: %v", err)
+	}
+	data, err := os.ReadFile(PartialPath(output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := ParseResult(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.Profile("logs", LegacyTCP).Status != StatusSucceeded ||
+		checkpoint.Profile("logs", ConfirmedTCP).Status != StatusSucceeded {
+		t.Fatal("successful Kafka stages were not checkpointed")
+	}
+}
+
+func TestCalibratePreservesResumeOnFatalError(t *testing.T) {
+	resume := successfulResult()
+	resume.SetFailed("logs", LegacyTCP, "retry")
+	resume.SetFailed("logs", UDP, "retry")
+	resume.SetSuccess("later", LegacyTCP, map[string]int64{"batchSize": 128, "kafkaChannelBufferSize": 32})
+	p := newPipeline(t)
+	p.noPartitions = true
+	res, err := Calibrate(context.Background(), CoordinatorConfig{
+		Options: smallOptions(t), Topics: []string{"logs", "later"}, Helper: p, Env: p,
+		Run: "run1", unit: testUnit, Resume: resume,
+	})
+	if err == nil || res.Profile("logs", ConfirmedTCP).Status != StatusSucceeded ||
+		res.Profile("later", LegacyTCP).Status != StatusSucceeded {
+		t.Fatalf("fatal error discarded successful profiles: %v, %+v", err, res.profiles)
+	}
+}
+
+func TestCalibrateStopsOnCheckpointError(t *testing.T) {
+	p := newPipeline(t)
+	failure := errors.New("disk full")
+	res, err := Calibrate(context.Background(), CoordinatorConfig{
+		Options: smallOptions(t), Topics: []string{"logs"}, Helper: p, Env: p, Run: "run1", unit: testUnit,
+		Checkpoint: func(*Result) error { return failure },
+	})
+	if !errors.Is(err, failure) || p.upstreamStarts != 4 || res.Profile("logs", LegacyTCP).Status != StatusSucceeded {
+		t.Fatalf("checkpoint error was not surfaced before the next stage: %v", err)
 	}
 }
 
@@ -371,6 +536,9 @@ func TestCalibrateRetriesRebalancedTrials(t *testing.T) {
 	}
 	if p.upstreamStarts != 13+2 {
 		t.Fatalf("upstream trials = %d, want 15", p.upstreamStarts)
+	}
+	if p.timings[4].Remaining != nil || p.timings[5].Remaining == nil {
+		t.Fatal("ETA counted rebalance retries as completed trials")
 	}
 
 	p = newPipeline(t)

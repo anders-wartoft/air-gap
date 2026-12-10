@@ -1,7 +1,12 @@
 package upstream
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +26,90 @@ func TestCalibrationArguments(t *testing.T) {
 		} else if name, _, _ := strings.Cut(bad[0], "="); strings.HasPrefix(name, "--") && name != "--output" && !strings.Contains(err.Error(), name) {
 			t.Errorf("%v: error does not name the argument: %v", bad, err)
 		}
+	}
+}
+
+func TestReadCalibrationResume(t *testing.T) {
+	output := filepath.Join(t.TempDir(), "custom.json")
+	logf := func(string, ...any) {}
+	res, err := readCalibrationResume(output, []string{"transfer"}, logf)
+	if err != nil || res.Profile("transfer", calibration.LegacyTCP).Status != calibration.StatusSkipped {
+		t.Fatalf("missing checkpoint: %+v, %v", res, err)
+	}
+	previous := calibration.NewResult([]string{"transfer", "other"})
+	previous.SetSuccess("transfer", calibration.LegacyTCP, map[string]int64{"batchSize": 32, "kafkaChannelBufferSize": 512})
+	previous.SetSuccess("transfer", calibration.ConfirmedTCP, map[string]int64{
+		"batchSize": 32, "kafkaChannelBufferSize": 512, "tcpAckMode": 32, "tcpAckMaxInFlight": 512,
+	})
+	previous.SetFailed("transfer", calibration.UDP, "UDP loss")
+	if _, err := previous.Write(output); err != nil {
+		t.Fatal(err)
+	}
+	var message string
+	res, err = readCalibrationResume(output, []string{"transfer"}, func(format string, args ...any) {
+		message = fmt.Sprintf(format, args...)
+	})
+	if err != nil || res.Profile("transfer", calibration.LegacyTCP).Status != calibration.StatusSucceeded ||
+		res.Profile("transfer", calibration.ConfirmedTCP).Status != calibration.StatusSucceeded ||
+		res.Profile("transfer", calibration.UDP).Status != calibration.StatusSkipped ||
+		strings.Contains(fmt.Sprint(res.Problems()), "other") || !strings.Contains(message, "Loaded calibration checkpoint") {
+		t.Fatalf("resume: %+v, %v, log=%s", res, err, message)
+	}
+	path := calibration.PartialPath(output)
+	if err := os.WriteFile(path, []byte("invalid checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCalibrationResume(output, []string{"transfer"}, logf); err == nil {
+		t.Fatal("malformed checkpoint did not stop calibration")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "invalid checkpoint" {
+		t.Fatal("malformed checkpoint was overwritten")
+	}
+}
+
+func TestCalibrateConnectionFailurePreservesSuccessfulProfiles(t *testing.T) {
+	old := config
+	t.Cleanup(func() { config = old })
+	dir := t.TempDir()
+	output := filepath.Join(dir, "calibration.json")
+	props := filepath.Join(dir, "upstream.properties")
+	if err := os.WriteFile(props, []byte("id=test\nnic=eth0\nsource=kafka\ntopic=transfer\ntargetIP=127.0.0.1\nbootstrapServers=127.0.0.1:9092\ngroupID=calibration-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := calibration.NewResult([]string{"transfer"})
+	res.SetSuccess("transfer", calibration.LegacyTCP, map[string]int64{"batchSize": 32, "kafkaChannelBufferSize": 512})
+	if _, err := res.Write(output); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var diagnostics bytes.Buffer
+	if err := calibrate(ctx, []string{props, "--output=" + output}, &diagnostics); !errors.Is(err, context.Canceled) {
+		t.Fatalf("connection failure lost the original error: %v\n%s", err, diagnostics.String())
+	}
+	restored, err := readCalibrationResume(output, []string{"transfer"}, func(string, ...any) {})
+	if err != nil || restored.Profile("transfer", calibration.LegacyTCP).Status != calibration.StatusSucceeded {
+		t.Fatalf("save discarded prior success: %v", err)
+	}
+}
+
+func TestCalibrateRejectsMalformedCheckpointBeforeConnecting(t *testing.T) {
+	old := config
+	t.Cleanup(func() { config = old })
+	dir := t.TempDir()
+	props := filepath.Join(dir, "upstream.properties")
+	output := filepath.Join(dir, "calibration.json")
+	if err := os.WriteFile(props, []byte("id=test\nnic=eth0\nsource=kafka\ntopic=transfer\ntargetIP=127.0.0.1\nbootstrapServers=127.0.0.1:9092\ngroupID=calibration-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(calibration.PartialPath(output), []byte("invalid checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics bytes.Buffer
+	err := calibrate(context.Background(), []string{props, "--output=" + output}, &diagnostics)
+	if err == nil || !strings.Contains(err.Error(), "read calibration checkpoint") ||
+		strings.Contains(diagnostics.String(), "connecting to the calibration helper") {
+		t.Fatalf("invalid checkpoint was not rejected before connecting: %v\n%s", err, diagnostics.String())
 	}
 }
 

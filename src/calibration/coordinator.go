@@ -67,6 +67,10 @@ type CoordinatorConfig struct {
 	Env     Env
 	Run     string
 	Log     func(format string, args ...any)
+	// Resume supplies previously successful profiles for the selected topics.
+	Resume *Result
+	// Checkpoint persists each newly successful profile before the next stage.
+	Checkpoint func(*Result) error
 
 	// unit is the length of a configured "second"; tests shorten it.
 	unit time.Duration
@@ -115,6 +119,10 @@ type coordinator struct {
 	trials int
 	// plannedTrials is the estimated total number of trials; see estimateTrials.
 	plannedTrials int
+	started       time.Time
+	completed     int
+	skipped       int
+	reused        int
 }
 
 func (c *coordinator) logf(format string, args ...any) {
@@ -136,11 +144,23 @@ func (c *coordinator) nextID() string {
 // progress messages can show a percentage. Lost-trial and rebalance retries
 // are not predictable and can push the actual count past the estimate.
 func estimateTrials(o Options, topics int) int {
-	kafka := len(o.Kafka.PollSizes) * len(o.Kafka.BatchSizes)
-	legacy := kafka * o.Kafka.Repetitions
-	confirmed := kafka * len(o.Kafka.AckModes) * len(o.Kafka.AckWindows) * o.Kafka.Repetitions
-	udp := 1 + len(o.UDP.WorkerCounts) + 1 // rate sweep, worker trials, end-to-end check
-	return topics * (legacy + confirmed + udp)
+	total := 0
+	for _, p := range Profiles {
+		total += profileTrials(o, p)
+	}
+	return topics * total
+}
+
+func profileTrials(o Options, profile string) int {
+	kafka := len(o.Kafka.PollSizes) * len(o.Kafka.BatchSizes) * o.Kafka.Repetitions
+	switch profile {
+	case ConfirmedTCP:
+		return kafka * len(o.Kafka.AckModes) * len(o.Kafka.AckWindows)
+	case UDP:
+		return 1 + len(o.UDP.WorkerCounts) + 1
+	default:
+		return kafka
+	}
 }
 
 // progress estimates the percentage of calibration steps done as started
@@ -150,7 +170,21 @@ func (c *coordinator) progress() int {
 	if c.plannedTrials <= 0 {
 		return 0
 	}
-	return min(99, 100*c.trials/c.plannedTrials)
+	return min(99, 100*(c.trials+c.reused)/c.plannedTrials)
+}
+
+func (c *coordinator) timing(now time.Time) TrialTiming {
+	t := TrialTiming{Elapsed: max(0, now.Sub(c.started))}
+	if c.completed >= 3 {
+		left := max(0, c.plannedTrials-c.completed-c.skipped-c.reused)
+		remaining := t.Elapsed / time.Duration(c.completed) * time.Duration(left)
+		t.Remaining = &remaining
+	}
+	return t
+}
+
+func (c *coordinator) progressMessage() string {
+	return fmt.Sprintf("~%d%% done, %s", c.progress(), c.timing(time.Now()))
 }
 
 // Calibrate runs the legacy TCP, confirmed TCP, and UDP stages for each
@@ -158,7 +192,15 @@ func (c *coordinator) progress() int {
 // stopped calibration.
 func Calibrate(ctx context.Context, cfg CoordinatorConfig) (*Result, error) {
 	c := &coordinator{cfg: cfg, o: cfg.Options, unit: cfg.unit, result: NewResult(cfg.Topics),
-		plannedTrials: estimateTrials(cfg.Options, len(cfg.Topics))}
+		plannedTrials: estimateTrials(cfg.Options, len(cfg.Topics)), started: time.Now()}
+	c.result.ReuseSuccesses(cfg.Resume)
+	for _, topic := range cfg.Topics {
+		for _, p := range Profiles {
+			if c.result.Profile(topic, p).Status == StatusSucceeded {
+				c.reused += profileTrials(c.o, p)
+			}
+		}
+	}
 	if c.unit == 0 {
 		c.unit = time.Second
 	}
@@ -166,7 +208,9 @@ func Calibrate(ctx context.Context, cfg CoordinatorConfig) (*Result, error) {
 		if err := c.calibrateTopic(ctx, topic); err != nil {
 			for _, rest := range cfg.Topics[i+1:] {
 				for _, p := range Profiles {
-					c.result.SetSkipped(rest, p, "calibration stopped: "+err.Error())
+					if c.result.Profile(rest, p).Status != StatusSucceeded {
+						c.result.SetSkipped(rest, p, "calibration stopped: "+err.Error())
+					}
 				}
 			}
 			return c.result, fmt.Errorf("calibration stopped: %w", err)
@@ -180,12 +224,24 @@ func Calibrate(ctx context.Context, cfg CoordinatorConfig) (*Result, error) {
 
 // runProfile records the outcome of one stage. It returns only fatal errors.
 func (c *coordinator) runProfile(topic, profile string, stage func() (map[string]int64, error)) (bool, error) {
-	c.logf("Calibration stage %s for topic %s (~%d%% done)", profile, topic, c.progress())
+	if pr := c.result.Profile(topic, profile); pr.Status == StatusSucceeded {
+		c.logf("Reusing successful calibration stage %s for topic %s: %v (%s)", profile, topic, pr.Values, c.progressMessage())
+		return true, nil
+	}
+	c.logf("Calibration stage %s for topic %s (%s)", profile, topic, c.progressMessage())
+	before := c.completed
 	values, err := stage()
+	planned := profileTrials(c.o, profile)
+	c.skipped += max(0, planned-(c.completed-before))
 	var pe *profileError
 	switch {
 	case err == nil:
 		c.result.SetSuccess(topic, profile, values)
+		if c.cfg.Checkpoint != nil {
+			if err := c.cfg.Checkpoint(c.result); err != nil {
+				return false, fmt.Errorf("checkpoint calibration result: %w", err)
+			}
+		}
 		c.logf("Calibration stage %s for topic %s succeeded: %v", profile, topic, values)
 		return true, nil
 	case errors.As(err, &pe):
@@ -201,15 +257,14 @@ func (c *coordinator) runProfile(topic, profile string, stage func() (map[string
 func (c *coordinator) calibrateTopic(ctx context.Context, topic string) error {
 	skipRest := func(after int, err error) error {
 		for _, p := range Profiles[after+1:] {
-			c.result.SetSkipped(topic, p, "calibration stopped: "+err.Error())
+			if c.result.Profile(topic, p).Status != StatusSucceeded {
+				c.result.SetSkipped(topic, p, "calibration stopped: "+err.Error())
+			}
 		}
 		return err
 	}
-	var legacy map[string]int64
 	ok, err := c.runProfile(topic, LegacyTCP, func() (map[string]int64, error) {
-		v, err := c.kafkaStage(ctx, topic, false)
-		legacy = v
-		return v, err
+		return c.kafkaStage(ctx, topic, false)
 	})
 	if err != nil {
 		return skipRest(0, err)
@@ -220,12 +275,15 @@ func (c *coordinator) calibrateTopic(ctx context.Context, topic string) error {
 		return skipRest(1, err)
 	}
 	if !ok {
-		c.result.SetSkipped(topic, UDP, "legacy TCP calibration did not succeed; the UDP stage uses its batch and poll sizes")
-		c.logf("Calibration stage %s for topic %s skipped: legacy TCP calibration did not succeed", UDP, topic)
+		if c.result.Profile(topic, UDP).Status != StatusSucceeded {
+			c.skipped += profileTrials(c.o, UDP)
+			c.result.SetSkipped(topic, UDP, "legacy TCP calibration did not succeed; the UDP stage uses its batch and poll sizes")
+			c.logf("Calibration stage %s for topic %s skipped: legacy TCP calibration did not succeed", UDP, topic)
+		}
 		return nil
 	}
 	_, err = c.runProfile(topic, UDP, func() (map[string]int64, error) {
-		return c.udpStage(ctx, topic, legacy)
+		return c.udpStage(ctx, topic, c.result.Profile(topic, LegacyTCP).Values)
 	})
 	return err
 }
@@ -255,7 +313,7 @@ func (c *coordinator) kafkaStage(ctx context.Context, topic string, confirmed bo
 			if err != nil {
 				return nil, err
 			}
-			c.logf("Kafka trial %v: %.0f records/second (~%d%% done)", params, eps, c.progress())
+			c.logf("Kafka trial %v: %.0f records/second (%s)", params, eps, c.progressMessage())
 			ms = append(ms, KafkaMeasurement{Params: params, EPS: eps})
 		}
 	}
@@ -310,14 +368,20 @@ func (c *coordinator) retryTrial(ctx context.Context, run func() (bool, error)) 
 func (c *coordinator) helperSpec(topic string, settings map[string]string, minBytes, maxBytes int) TrialSpec {
 	wire, source := c.cfg.Env.WireTopic(topic)
 	id := c.nextID()
+	timing := c.timing(time.Now())
 	return TrialSpec{ID: id, Run: c.cfg.Run, WireTopic: wire, SourceID: source, Settings: settings,
-		PayloadMinBytes: minBytes, PayloadMaxBytes: maxBytes, Progress: c.progress()}
+		PayloadMinBytes: minBytes, PayloadMaxBytes: maxBytes, Progress: c.progress(), Timing: &timing}
 }
 
 // withTrials runs body with a helper trial and, when upSettings is not nil,
 // an upstream Kafka trial, stopping both afterwards.
 func (c *coordinator) withTrials(ctx context.Context, topic string, spec TrialSpec, upSettings map[string]string,
 	body func(KafkaTrial) error) (rebalanced bool, err error) {
+	defer func() {
+		if err == nil && !rebalanced {
+			c.completed++
+		}
+	}()
 	if _, err := c.cfg.Helper.StartTrial(ctx, spec); err != nil {
 		return false, err
 	}
@@ -558,7 +622,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 				if err != nil {
 					return err
 				}
-				c.logf("UDP rate %d datagrams/second with %d workers: achieved %.0f, loss-free %v (~%d%% done)", rate, c.o.UDP.InitialWorkers, achieved, lossFree, c.progress())
+				c.logf("UDP rate %d datagrams/second with %d workers: achieved %.0f, loss-free %v (%s)", rate, c.o.UDP.InitialWorkers, achieved, lossFree, c.progressMessage())
 				sweep = append(sweep, RateMeasurement{Rate: rate, Achieved: achieved, LossFree: lossFree})
 				if !lossFree {
 					break
@@ -594,7 +658,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 		if err != nil {
 			return nil, err
 		}
-		c.logf("UDP %d workers at %d datagrams/second: achieved %.0f, loss-free %v (~%d%% done)", w, rate, m.Achieved, m.LossFree, c.progress())
+		c.logf("UDP %d workers at %d datagrams/second: achieved %.0f, loss-free %v (%s)", w, rate, m.Achieved, m.LossFree, c.progressMessage())
 		workers = append(workers, m)
 	}
 	chosen, err := SelectWorkers(workers, c.o.UDP.WorkerTiePreference)

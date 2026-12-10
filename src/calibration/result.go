@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"sitia.nu/airgap/src/configure"
 )
 
 // Profile names, in the order the stages run.
@@ -48,6 +50,41 @@ func NewResult(topics []string) *Result {
 		}
 	}
 	return r
+}
+
+// ParseResult reads a validated version-2 calibration result.
+func ParseResult(data []byte) (*Result, error) {
+	parsed, err := configure.ParseCalibration(data)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.SchemaVersion != 2 {
+		return nil, fmt.Errorf("resuming calibration requires schemaVersion 2")
+	}
+	var doc struct {
+		Topics map[string]map[string]*ProfileResult `json:"topics"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	r := NewResult(parsed.TopicNames())
+	r.profiles = doc.Topics
+	return r, nil
+}
+
+// ReuseSuccesses copies successful profiles for this result's selected topics.
+// Failed, skipped, and unrelated profiles are left for a new run.
+func (r *Result) ReuseSuccesses(previous *Result) {
+	if previous == nil {
+		return
+	}
+	for _, topic := range r.topics {
+		for _, p := range Profiles {
+			if pr := previous.Profile(topic, p); pr.Status == StatusSucceeded {
+				r.SetSuccess(topic, p, pr.Values)
+			}
+		}
+	}
 }
 
 // sanitizeReason keeps the first non-empty line, so multi-line error output

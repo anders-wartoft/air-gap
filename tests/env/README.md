@@ -227,6 +227,15 @@ results. Copy the file to the other host too if running the wizard there.
 These are container/network-path measurements, not certification of a
 production diode or differently sized staging host.
 
+To retry a failed calibration, restart the downstream helper and rerun the same
+upstream command with the same output path. Upstream automatically loads
+`calibration.partial.json`, reuses successful profiles for the selected topics,
+and retries failed or skipped profiles. Each successful stage is checkpointed;
+a failed UDP sweep does not require repeating successful TCP sweeps. Keep the
+partial file when changing UDP options to investigate loss. Move it aside to
+force a fresh run after changing the installation or Kafka calibration options.
+Malformed checkpoints stop startup without being overwritten.
+
 If changing the control port, set `control.port` in the options file on both
 sides to match downstream's `--control-port`. If changing the transport port,
 set `targetPort` in **both properties files** to downstream's `--port`.
