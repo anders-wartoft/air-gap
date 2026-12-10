@@ -160,6 +160,23 @@ func TestUpstreamTrialTracksAssignment(t *testing.T) {
 	}
 }
 
+func TestUpstreamTrialLogsProblemsDuringCalibration(t *testing.T) {
+	var messages []string
+	trial := upstreamTrial{topic: "transfer", ready: make(chan struct{}), log: func(format string, args ...any) {
+		messages = append(messages, fmt.Sprintf(format, args...))
+	}}
+	for _, severity := range []string{"WARN", "WARNING", "ERROR", "FATAL", "PANIC"} {
+		trial.onLine(calibration.LogLine{Severity: severity, Body: "delivery stalled"})
+		if got := messages[len(messages)-1]; got != fmt.Sprintf("upstream trial for topic transfer [%s]: delivery stalled", severity) {
+			t.Fatalf("diagnostic = %q", got)
+		}
+	}
+	trial.onLine(calibration.LogLine{Severity: "INFO", Body: "ordinary message"})
+	if len(messages) != 5 {
+		t.Fatalf("problem messages = %v", messages)
+	}
+}
+
 func TestTrialSettingsUseOneUndelayedThread(t *testing.T) {
 	e := &calibrationEnv{conf: TransferConfiguration{sendingThreads: []map[string]int{{"later": -60}, {"other": 0}}}}
 	got, err := e.trialSettings("src", map[string]string{"transport": "udp"})

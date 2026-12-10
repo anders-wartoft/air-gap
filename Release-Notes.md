@@ -74,6 +74,10 @@
 
 ### Combined Kafka/UDP calibration
 
+- Calibration now forwards upstream trial warnings/errors and downstream trial
+  warnings to the console, including the warning/error severity. ACK, Kafka,
+  and resource-pressure diagnostics are no longer hidden behind only a final
+  missing-record summary.
 - Added `tests/env/start-upstream.sh` and `start-downstream.sh` for calibration
   on two machines. Each starts a private test Kafka broker and a tools
   container with freshly built binaries, persistent host configuration/results,

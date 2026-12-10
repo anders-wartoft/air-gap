@@ -336,7 +336,7 @@ func (e *calibrationEnv) StartKafkaTrial(ctx context.Context, topic string, sett
 		keys = append(keys, k)
 	}
 	env := calibration.TrialEnvironment(os.Environ(), "AIRGAP_UPSTREAM_", keys)
-	t := &upstreamTrial{topic: topic, ready: make(chan struct{})}
+	t := &upstreamTrial{topic: topic, ready: make(chan struct{}), log: e.log}
 	t.proc, err = calibration.StartProcess(e.exe, []string{f.Name()}, env, f.Name(), t.onLine)
 	if err != nil {
 		os.Remove(f.Name())
@@ -470,6 +470,7 @@ type upstreamTrial struct {
 	topic string
 	proc  *calibration.Process
 	ready chan struct{}
+	log   func(string, ...any)
 
 	mu         sync.Mutex
 	assigned   []int32
@@ -479,6 +480,12 @@ type upstreamTrial struct {
 }
 
 func (t *upstreamTrial) onLine(line calibration.LogLine) {
+	switch line.Severity {
+	case "WARN", "WARNING", "ERROR", "FATAL", "PANIC":
+		if t.log != nil {
+			t.log("upstream trial for topic %s [%s]: %s", t.topic, line.Severity, line.Body)
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if strings.Contains(line.Body, "Failed to connect to TCP server") && t.tcpErr == nil {

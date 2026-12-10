@@ -218,8 +218,8 @@ func (t *downstreamTrial) start(l *trialLauncher, spec calibration.TrialSpec, st
 		}
 		mu.Unlock()
 		switch line.Severity {
-		case "ERROR", "FATAL", "PANIC":
-			l.log("trial %s: %s", spec.ID, line.Body)
+		case "WARN", "WARNING", "ERROR", "FATAL", "PANIC":
+			l.log("trial %s [%s]: %s", spec.ID, line.Severity, line.Body)
 		}
 	})
 	if err != nil {
