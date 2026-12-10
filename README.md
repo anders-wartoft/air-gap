@@ -1285,6 +1285,13 @@ Some problems that may arise are:
 
 ### Calibrating Kafka and UDP before installing a data diode
 
+For an isolated two-machine Docker setup with freshly built binaries, persistent
+configuration/results and disk-bounded test Kafka retention, use
+[`start-upstream.sh`](tests/env/start-upstream.sh) and
+[`start-downstream.sh`](tests/env/start-downstream.sh). Follow the
+[two-machine setup guide](tests/env/README.md#two-machine-calibration-environment)
+to run `airgap-configure` and calibration inside each machine's tools container.
+
 Run calibration once per hardware and network setup, in an isolated
 maintenance window before installing the diode, with the generated
 installation files. Stop the upstream and downstream services and run both

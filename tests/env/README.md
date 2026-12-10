@@ -83,6 +83,191 @@ The unnumbered package and chaos suites retain descriptive suite names;
 they also accept `COMPOSE_PROJECT_NAME` and image overrides in their Compose
 files.
 
+## Two-machine calibration environment
+
+Use `start-upstream.sh` and `start-downstream.sh` on separate machines when
+you want disposable test Kafka brokers rather than the staging installation's
+brokers. These scripts build **the current local source**, including uncommitted
+changes, for the Docker engine's Linux architecture. They start one Kafka broker
+and an idle tools container per machine. They do **not** automatically run the
+upstream/downstream application: run the wizard and then calibration explicitly,
+just as on staging.
+
+Requirements: Go matching `go.mod`, a working Docker engine, Docker Compose v2,
+and room for the broker data. Remote Docker engines are not supported: bind
+mounts must refer to the same filesystem as the launcher. Docker Desktop on
+macOS and Docker Engine on Linux are supported. These stacks use
+`airgap-stage-*` project names, so the numbered batch runner's `airgap-tc*`
+cleanup does not remove them.
+
+### Start each machine
+
+From the repository root, on the upstream machine:
+
+```bash
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream \
+  --data-dir /large-disk/airgap-upstream-kafka
+```
+
+On the downstream machine:
+
+```bash
+bash tests/env/start-downstream.sh --work-dir /data/airgap-downstream \
+  --data-dir /large-disk/airgap-downstream-kafka
+```
+
+Use directories writable by the current user, or prepare those directories
+before running. `--data-dir` must be a dedicated Kafka directory: a small init
+container sets **that directory's** ownership to Kafka's UID/GID `1000:1000`.
+It does not recursively change existing files. The tools container runs as
+the invoking user's UID/GID so generated configuration and results remain
+editable on the host. On SELinux hosts, the mounts use `:z`.
+
+Defaults, when options are omitted:
+
+| Setting | Default |
+| --- | --- |
+| Work directory | `tests/env/tmp/calibration-upstream` or `calibration-downstream` |
+| Broker data directory | `WORK_DIR/kafka-data` |
+| Host bind address | `0.0.0.0` (`--bind-address` overrides it) |
+| Transport ports | TCP **and** UDP 1234 (`--port` changes both) |
+| Calibration control | TCP 1236 (`--control-port` changes it) |
+| Kafka bootstrap inside either tools container | `kafka:9092`, plaintext |
+| Provisioned topics in each broker | `transfer` and `airgap-internal`, 10 partitions each |
+
+Kafka and its controller are **not published** to the host/network. Both
+`kafka:9092` names refer to their respective local Docker stack; do not use
+the other machine's staging Kafka hostname or TLS client settings.
+Published ports only forward traffic: the application/helper must be running
+inside the tools container before the ports serve requests.
+
+Restrict TCP 1236 and TCP/UDP 1234 to the peer machine in the host firewall
+and any network firewall/security group. The scripts do not change firewall
+rules. For example, with firewalld, select the receiving interface's actual
+zone and add peer-restricted rules for those three protocol/port combinations.
+Do not expose unauthenticated calibration control to an untrusted network.
+
+### Generate configuration
+
+The scripts create starter upstream/downstream properties only if that component
+has no generated properties/env files yet. They never overwrite your generated
+configuration. On either machine, run the wizard (upstream example):
+
+```bash
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream \
+  exec airgap-configure /airgap/work/config
+```
+
+Use these values:
+
+* Source: `kafka`; topic: `transfer`; transport: `udp`.
+* Kafka bootstrap for both sides: `kafka:9092`; leave Kafka TLS files empty.
+* Upstream destination: the **downstream host's reachable IP/DNS**, not
+  `localhost`, `kafka`, or a Docker-only container name.
+* Downstream bind address: **`0.0.0.0`**, not its host's external IP. That IP
+  is not assigned to the bridge-network container.
+* Network interface: **`eth0`** inside both containers, not the host NIC.
+* Shared target port: `1234`, or the downstream launcher's `--port`.
+* Keep topic translations empty for this simple `transfer`-to-`transfer` test.
+* Leave UDP authentication off for the calibration baseline. The existing
+  calibration does not measure authenticated/encrypted UDP overhead.
+
+The wizard writes a new generation (for example `upstream-2.properties`).
+Use the generation it actually prints, not necessarily `2`.
+Its native checks run inside the container with the freshly built binaries.
+For certificates/files used later, put them under `WORK_DIR/work/certs` and
+use `/airgap/work/certs/...` paths in configuration.
+
+Copy the generated `WORK_DIR/work/config/` contents to the other machine's
+`WORK_DIR/work/config/`. Both containers use `/airgap/work`, so the same
+properties paths work on either machine. Alternatively run the wizard on
+both and ensure topic names, destination address and transport port agree.
+
+### Run calibration
+
+Place the same optional JSON options file at `WORK_DIR/work/options.json`
+on each machine. For a smaller initial run:
+
+```json
+{
+  "topics": ["transfer"],
+  "kafka": {
+    "pollSizes": [32, 128],
+    "batchSizes": [128, 512],
+    "ackModes": [32],
+    "ackWindows": [256, 512],
+    "repetitions": 1,
+    "durationSeconds": 5
+  },
+  "udp": {"rates": [12000, 24000], "workerCounts": [2, 10]}
+}
+```
+
+Start downstream first, leaving its terminal open:
+
+```bash
+bash tests/env/start-downstream.sh --work-dir /data/airgap-downstream exec \
+  downstream --calibrate /airgap/work/config/downstream-2.properties \
+  --options=/airgap/work/options.json
+```
+
+Then upstream, in its own terminal:
+
+```bash
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream exec \
+  upstream --calibrate /airgap/work/config/upstream-2.properties \
+  --options=/airgap/work/options.json \
+  --output=/airgap/work/results/calibration.json
+```
+
+The result persists at `/data/airgap-upstream/work/results/calibration.json`;
+an incomplete run writes `calibration.partial.json` instead. Rerun the wizard
+and provide `/airgap/work/results/calibration.json` when it asks for calibration
+results. Copy the file to the other host too if running the wizard there.
+These are container/network-path measurements, not certification of a
+production diode or differently sized staging host.
+
+If changing the control port, set `control.port` in the options file on both
+sides to match downstream's `--control-port`. If changing the transport port,
+set `targetPort` in **both properties files** to downstream's `--port`.
+No Docker socket or repository tree is mounted into the tools container.
+
+### Storage, inspection and stopping
+
+The broker defaults to **1 GiB per partition**, **one-hour retention**, 16 MiB
+segments and a ten-second retention check. With the two supplied ten-partition
+topics, budget roughly 20 GiB plus active segments, metadata and deletion
+headroom; **at least 30 GiB free per machine is recommended**. Retention is
+asynchronous, **not a hard disk quota**. More topics/partitions, overrides, and
+Docker image/container storage need more space. The launcher warns when the
+data filesystem has less than 30 GiB free; on Docker Desktop also monitor
+the VM disk's free space.
+
+This short retention is for disposable synthetic data only. It can remove
+records needed by long or stalled runs; do not use these brokers for production.
+Calibration still injects records and advances group offsets. Existing data
+and topic-specific retention overrides are preserved across restarts.
+
+Use the same `--work-dir` for every subsequent command; saved settings retain
+the original data directory, ports and images:
+
+```bash
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream status
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream logs
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream kafka \
+  kafka-topics --bootstrap-server kafka:9092 --list
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream exec /bin/bash
+bash tests/env/start-upstream.sh --work-dir /data/airgap-upstream stop
+```
+
+Substitute `start-downstream.sh` and its work directory on the downstream host.
+`stop` removes only that stack's containers/network, **not Kafka data or work
+files**. No reset/delete command is provided. To rebuild with newer source,
+stop, then repeat the original start command, including any custom data/bind/port
+options. Starting over a running tools container is refused to protect active
+calibration sessions. Image overrides use the usual `KAFKA_IMAGE`,
+`UPSTREAM_BASE_IMAGE`, `DOWNSTREAM_BASE_IMAGE`, and `AIRGAP_BASE_IMAGE` settings.
+
 ## Platform and host requirements
 
 Docker Compose v2 is the reference runtime. The Compose files support Docker

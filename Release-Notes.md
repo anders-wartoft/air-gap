@@ -72,6 +72,12 @@
 
 ### Combined Kafka/UDP calibration
 
+- Added `tests/env/start-upstream.sh` and `start-downstream.sh` for calibration
+  on two machines. Each starts a private test Kafka broker and a tools
+  container with freshly built binaries, persistent host configuration/results,
+  published TCP/UDP transport and calibration-control ports, and bounded Kafka
+  retention. The broker data directory can be placed on a larger filesystem;
+  stopping the stack preserves all data.
 - `upstream --calibrate [upstream.properties] [--options=FILE] [--output=FILE]`
   now calibrates legacy TCP, confirmed TCP, and UDP in that order for each
   selected topic, using the installation's own properties. It works with the

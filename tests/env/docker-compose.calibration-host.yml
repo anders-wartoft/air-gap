@@ -1,0 +1,71 @@
+services:
+  storage:
+    image: ${AIRGAP_STAGE_KAFKA_IMAGE}
+    user: "0:0"
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - 'chown 1000:1000 /var/lib/kafka/data'
+    volumes:
+      - ${AIRGAP_STAGE_DATA_DIR:?data directory is required}:/var/lib/kafka/data:z
+  kafka:
+    image: ${AIRGAP_STAGE_KAFKA_IMAGE}
+    hostname: kafka
+    depends_on:
+      storage:
+        condition: service_completed_successfully
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_NUM_PARTITIONS: 10
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_BYTES: 1073741824
+      KAFKA_LOG_RETENTION_MS: 3600000
+      KAFKA_LOG_SEGMENT_BYTES: 16777216
+      KAFKA_LOG_ROLL_MS: 60000
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 10000
+      KAFKA_LOG_SEGMENT_DELETE_DELAY_MS: 1000
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - ${AIRGAP_STAGE_DATA_DIR}:/var/lib/kafka/data:z
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  tools:
+    image: ${AIRGAP_STAGE_IMAGE}
+    init: true
+    user: ${AIRGAP_STAGE_UID}:${AIRGAP_STAGE_GID}
+    working_dir: /airgap/work
+    environment:
+      PATH: /airgap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      HOME: /airgap/work
+    entrypoint: ["/bin/sleep", "infinity"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ${AIRGAP_STAGE_WORK_DIR}/bin:/airgap/bin:ro,z
+      - ${AIRGAP_STAGE_WORK_DIR}/work:/airgap/work:z
+    ports:
+      - "${AIRGAP_STAGE_BIND}:${AIRGAP_STAGE_PORT}:${AIRGAP_STAGE_PORT}/udp"
+      - "${AIRGAP_STAGE_BIND}:${AIRGAP_STAGE_PORT}:${AIRGAP_STAGE_PORT}/tcp"
+      - "${AIRGAP_STAGE_BIND}:${AIRGAP_STAGE_CONTROL_PORT}:${AIRGAP_STAGE_CONTROL_PORT}/tcp"
+    extra_hosts:
+      - host.docker.internal:host-gateway
