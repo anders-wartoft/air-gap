@@ -32,6 +32,15 @@ type ProfileResult struct {
 	Status string           `json:"status"`
 	Reason string           `json:"reason,omitempty"`
 	Values map[string]int64 `json:"values,omitempty"`
+	Events *EventCounts     `json:"events,omitempty"`
+}
+
+// EventCounts describes one measured run, not totals across a profile.
+// Percent is the percentage of sent logical records not verified downstream.
+type EventCounts struct {
+	Sent    int64   `json:"sent"`
+	Failed  int64   `json:"failed"`
+	Percent float64 `json:"percent"`
 }
 
 // Result holds the schema version 2 calibration outcome.
@@ -142,6 +151,10 @@ func (r *Result) Profile(topic, p string) ProfileResult {
 		return ProfileResult{Status: StatusSkipped, Reason: "not measured"}
 	}
 	out := *pr
+	if pr.Events != nil {
+		events := *pr.Events
+		out.Events = &events
+	}
 	if pr.Values != nil {
 		out.Values = map[string]int64{}
 		for k, v := range pr.Values {

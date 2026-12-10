@@ -3,10 +3,31 @@ package calibration
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+type observedRun struct {
+	values     map[string]int64
+	sent       int64
+	failed     int64
+	throughput float64
+}
+
+func (r observedRun) betterThan(other *observedRun) bool {
+	if other == nil {
+		return true
+	}
+	// Cross-multiply exactly: large record counts can overflow int64.
+	left := new(big.Int).Mul(big.NewInt(r.failed), big.NewInt(other.sent))
+	right := new(big.Int).Mul(big.NewInt(other.failed), big.NewInt(r.sent))
+	if cmp := left.Cmp(right); cmp != 0 {
+		return cmp < 0
+	}
+	return r.throughput > other.throughput
+}
 
 // KafkaMeasurement is one Kafka trial's throughput for a parameter set.
 type KafkaMeasurement struct {

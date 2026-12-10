@@ -518,6 +518,8 @@ func TestCalibrateNoPartitionsIsFatal(t *testing.T) {
 	}
 	if got := r.Profile("logs", LegacyTCP); got.Status != StatusFailed || !strings.Contains(got.Reason, "no partitions") {
 		t.Fatalf("legacy profile = %+v", got)
+	} else if got.Events != nil || got.Values != nil {
+		t.Fatal("startup failure fabricated diagnostic values or counts")
 	}
 	if got := r.Profile("logs", ConfirmedTCP); got.Status != StatusSkipped || got.Reason == "" {
 		t.Fatalf("confirmed profile = %+v", got)
@@ -566,6 +568,9 @@ func TestCalibrateLossyUDPFailsOnlyThatProfile(t *testing.T) {
 	}
 	if got := r.Profile("logs", UDP); got.Status != StatusFailed || !strings.Contains(got.Reason, "loss") {
 		t.Fatalf("udp = %+v", got)
+	} else if got.Events == nil || got.Events.Sent != 1000 || got.Events.Failed != 1 || got.Events.Percent != 0.1 ||
+		got.Values["datagramsPerSecond"] != 1000 || got.Values["numWorkers"] != 2 {
+		t.Fatalf("failed rate sweep did not retain measured rate/counts (excluding probes): %+v", got)
 	}
 	if r.Profile("logs", LegacyTCP).Status != StatusSucceeded || r.Profile("logs", ConfirmedTCP).Status != StatusSucceeded {
 		t.Fatal("kafka stages did not run after a UDP stage failure")
@@ -590,6 +595,9 @@ func TestCalibrateReportsMissingDelivery(t *testing.T) {
 	}
 	if got := r.Profile("logs", LegacyTCP); got.Status != StatusFailed || !strings.Contains(got.Reason, "routing") {
 		t.Fatalf("legacy = %+v", got)
+	} else if got.Events == nil || got.Events.Sent <= 0 || got.Events.Failed != got.Events.Sent || got.Events.Percent != 100 ||
+		got.Values["batchSize"] != 32 || got.Values["kafkaChannelBufferSize"] != 4 {
+		t.Fatalf("failed TCP trial lost its settings/counts: %+v", got)
 	}
 	if got := r.Profile("logs", UDP); got.Status != StatusSkipped || !strings.Contains(got.Reason, "legacy") {
 		t.Fatalf("udp without legacy Kafka recommendations = %+v", got)
@@ -608,12 +616,56 @@ func TestCalibrateEndToEndUDPLossFailsUDPProfile(t *testing.T) {
 	}
 	if got := r.Profile("logs", UDP); got.Status != StatusFailed || !strings.Contains(got.Reason, "end-to-end") {
 		t.Fatalf("udp = %+v", got)
+	} else if got.Events == nil || got.Events.Sent <= 0 || got.Events.Sent > 3200 || got.Events.Failed <= 0 ||
+		got.Events.Sent-got.Events.Failed != int64(len(p.delivered)) ||
+		got.Values["datagramsPerSecond"] != 3200 || got.Values["numWorkers"] != 2 {
+		t.Fatalf("end-to-end counts replaced by an earlier zero-loss synthetic run: %+v", got)
 	}
 	if r.Profile("logs", LegacyTCP).Status != StatusSucceeded || r.Profile("logs", ConfirmedTCP).Status != StatusSucceeded {
 		t.Fatal("kafka profiles lost after an end-to-end UDP failure")
 	}
 	if p.helperStarts != p.helperStops || p.upstreamStarts != p.upstreamStops {
 		t.Fatal("trials left running after an end-to-end failure")
+	}
+}
+
+func TestFailedProfileBestRunRoundTripsWithoutBeingResumed(t *testing.T) {
+	values := map[string]int64{"datagramsPerSecond": 2400, "bytesPerSecond": 3360000, "burstDatagrams": 32, "numWorkers": 2}
+	c := coordinator{o: DefaultOptions(), result: successfulResult(), started: time.Now()}
+	c.result.SetFailed("logs", UDP, "not measured")
+	ok, err := c.runProfile("logs", UDP, func() (map[string]int64, error) {
+		c.observe(values, 24000, 23992, time.Second)
+		values["numWorkers"] = 20
+		c.observe(values, 48000, 47900, time.Second)
+		return nil, failProfile("end-to-end UDP loss")
+	})
+	if ok || err != nil {
+		t.Fatalf("profile failure should remain nonfatal: %v, %v", ok, err)
+	}
+	got := c.result.Profile("logs", UDP)
+	if got.Events == nil || got.Events.Sent != 24000 || got.Events.Failed != 8 || got.Values["numWorkers"] != 2 {
+		t.Fatalf("best measured run = %+v", got)
+	}
+	output := filepath.Join(t.TempDir(), "calibration.json")
+	path, err := c.result.Write(output)
+	if err != nil || path != PartialPath(output) {
+		t.Fatalf("failed profile was not saved as partial: %q, %v", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseResult(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(parsed.Profile("logs", UDP), got) {
+		t.Fatal("checkpoint dropped best-run values or counts")
+	}
+	resumed := NewResult([]string{"logs"})
+	resumed.ReuseSuccesses(parsed)
+	if resumed.Profile("logs", UDP).Status != StatusSkipped || resumed.Profile("logs", UDP).Values != nil {
+		t.Fatal("diagnostic failed settings were resumed as validated success")
 	}
 }
 

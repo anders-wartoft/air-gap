@@ -74,6 +74,16 @@
 
 ### Combined Kafka/UDP calibration
 
+- Failed calibration profiles retain the best measured settings in `values`
+  and per-run logical-record counts in
+  `events: {"sent":100000,"failed":1,"percent":0.001}`. `percent` is
+  `100 * failed / sent`, where failed means not verified downstream by the
+  measurement deadline. Best runs minimize missing-record percentage, then
+  maximize verified throughput. UDP diagnostics describe the failed phase
+  (rate sweep, worker comparison, or final end-to-end check); probe records
+  are excluded. Failures before a usable measurement have no diagnostic
+  values or counts. Profiles remain failed, exit nonzero, and are not
+  automatically applied by `airgap-configure` or reused as successful.
 - Calibration now forwards upstream trial warnings/errors and downstream trial
   warnings to the console, including the warning/error severity. ACK, Kafka,
   and resource-pressure diagnostics are no longer hidden behind only a final

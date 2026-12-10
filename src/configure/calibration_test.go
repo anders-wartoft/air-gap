@@ -146,3 +146,58 @@ func TestParseCalibrationRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedCalibrationDiagnosticsAreNotApplied(t *testing.T) {
+	for _, profile := range []string{"confirmedTcp", "udp"} {
+		t.Run(profile, func(t *testing.T) {
+			values := `{"kafkaChannelBufferSize":512,"batchSize":512,"tcpAckMode":128,"tcpAckMaxInFlight":512}`
+			original := `"confirmedTcp":{"status":"failed","reason":"timeout"}`
+			if profile == "udp" {
+				values = `{"datagramsPerSecond":2400,"bytesPerSecond":3360000,"burstDatagrams":32,"numWorkers":2}`
+				original = `"udp":{"status":"success","values":{"datagramsPerSecond":12000,"bytesPerSecond":1000000,"burstDatagrams":16,"numWorkers":2}}`
+			}
+			diagnostic := `"` + profile + `":{"status":"failed","reason":"missing records","events":{"sent":100000,"failed":1,"percent":0.001},"values":` + values + `}`
+			c, err := ParseCalibration([]byte(strings.Replace(calibrationV2, original, diagnostic, 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := defaults(t)
+			if profile == "confirmedTcp" {
+				v["upstream"]["transport"], v["downstream"]["transport"] = "tcp", "tcp"
+				v["upstream"]["tcpAckMode"], v["downstream"]["tcpAckMode"] = "128", "128"
+			}
+			before := v["upstream"]["udpPacingDatagramsPerSecond"]
+			if profile == "confirmedTcp" {
+				before = v["downstream"]["batchSize"]
+			}
+			warnings, err := c.Apply("logs", v)
+			if err != nil || !strings.Contains(strings.Join(warnings, " "), "failed") {
+				t.Fatalf("failed profile did not warn: %v, %v", warnings, err)
+			}
+			after := v["upstream"]["udpPacingDatagramsPerSecond"]
+			if profile == "confirmedTcp" {
+				after = v["downstream"]["batchSize"]
+			}
+			if before != after {
+				t.Fatal("unvalidated best-run settings were applied")
+			}
+		})
+	}
+}
+
+func TestCalibrationRejectsInvalidDiagnosticCounts(t *testing.T) {
+	values := `,"values":{"kafkaChannelBufferSize":32,"batchSize":128,"tcpAckMode":128,"tcpAckMaxInFlight":512}`
+	for _, events := range []string{
+		`null`, `{}`, `{"sent":10}`, `{"failed":1}`, `{"sent":null,"failed":0,"percent":0}`,
+		`{"sent":10,"failed":null,"percent":0}`, `{"sent":0,"failed":0,"percent":0}`,
+		`{"sent":10,"failed":-1,"percent":-10}`, `{"sent":10,"failed":11,"percent":110}`,
+		`{"sent":1.5,"failed":0,"percent":0}`, `{"sent":10,"failed":1,"percent":1}`,
+		`{"sent":10,"failed":1,"percent":10,"unknown":0}`,
+	} {
+		raw := strings.Replace(calibrationV2, `"confirmedTcp":{"status":"failed","reason":"timeout"}`,
+			`"confirmedTcp":{"status":"failed","reason":"timeout","events":`+events+values+`}`, 1)
+		if _, err := ParseCalibration([]byte(raw)); err == nil {
+			t.Fatalf("accepted invalid events: %s", events)
+		}
+	}
+}

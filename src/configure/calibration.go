@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -157,7 +158,7 @@ func parseV2Profile(name profileName, raw json.RawMessage, present bool) (*profi
 	if !present {
 		return nil, fmt.Errorf("missing %s profile", name)
 	}
-	m, err := strictObject(raw, "status", "reason", "values")
+	m, err := strictObject(raw, "status", "reason", "values", "events")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
@@ -170,6 +171,27 @@ func parseV2Profile(name profileName, raw json.RawMessage, present bool) (*profi
 			return nil, fmt.Errorf("%s: invalid reason", name)
 		}
 	}
+	eventsRaw, hasEvents := m["events"]
+	if hasEvents {
+		events, err := strictObject(eventsRaw, "sent", "failed", "percent")
+		if err != nil {
+			return nil, fmt.Errorf("%s.events: %w", name, err)
+		}
+		var sent, failed *int64
+		var percent *float64
+		if json.Unmarshal(events["sent"], &sent) != nil || json.Unmarshal(events["failed"], &failed) != nil ||
+			json.Unmarshal(events["percent"], &percent) != nil || sent == nil || failed == nil || percent == nil ||
+			*sent <= 0 || *failed < 0 || *failed > *sent || *percent < 0 || *percent > 100 {
+			return nil, fmt.Errorf("%s.events: sent must be positive, failed in 0..sent, and percent in 0..100", name)
+		}
+		expected := 100 * (float64(*failed) / float64(*sent))
+		if math.Abs(*percent-expected) > math.Max(1e-12, expected*1e-9) {
+			return nil, fmt.Errorf("%s.events.percent must equal 100 * failed / sent", name)
+		}
+		if p.status == "skipped" || (p.status == "success" && *failed != 0) {
+			return nil, fmt.Errorf("%s: record counts conflict with status %q", name, p.status)
+		}
+	}
 	switch p.status {
 	case "success":
 		if p.values, err = parseProfileValues(name, m["values"]); err != nil {
@@ -179,8 +201,15 @@ func parseV2Profile(name profileName, raw json.RawMessage, present bool) (*profi
 		if strings.TrimSpace(p.reason) == "" {
 			return nil, fmt.Errorf("%s: a %s profile needs a reason", name, p.status)
 		}
-		if _, ok := m["values"]; ok {
-			return nil, fmt.Errorf("%s: a %s profile has no values", name, p.status)
+		if values, ok := m["values"]; ok {
+			if p.status != "failed" || !hasEvents {
+				return nil, fmt.Errorf("%s: only a measured failed profile may retain diagnostic values", name)
+			}
+			if p.values, err = parseProfileValues(name, values); err != nil {
+				return nil, err
+			}
+		} else if hasEvents {
+			return nil, fmt.Errorf("%s: record counts require measured values", name)
 		}
 	default:
 		return nil, fmt.Errorf("%s: unknown status %q", name, p.status)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -123,6 +124,33 @@ type coordinator struct {
 	completed     int
 	skipped       int
 	reused        int
+	best          *observedRun
+}
+
+func (c *coordinator) observe(values map[string]int64, sent, received int64, elapsed time.Duration) {
+	if sent <= 0 {
+		return
+	}
+	received = min(sent, max(0, received))
+	run := observedRun{values: maps.Clone(values), sent: sent, failed: sent - received}
+	if elapsed > 0 {
+		run.throughput = float64(received) / elapsed.Seconds()
+	}
+	if run.betterThan(c.best) {
+		c.best = &run
+	}
+}
+
+func (c *coordinator) setFailed(topic, profile, reason string) {
+	c.result.SetFailed(topic, profile, reason)
+	if c.best != nil {
+		pr := c.result.profile(topic, profile)
+		pr.Values = maps.Clone(c.best.values)
+		sent, failed := c.best.sent, c.best.failed
+		pr.Events = &EventCounts{Sent: sent, Failed: failed, Percent: 100 * (float64(failed) / float64(sent))}
+		c.logf("Best observed run for failed calibration stage %s for topic %s (not validated): %v; sent %d, failed %d (%g%%)",
+			profile, topic, pr.Values, sent, failed, pr.Events.Percent)
+	}
 }
 
 func (c *coordinator) logf(format string, args ...any) {
@@ -229,6 +257,7 @@ func (c *coordinator) runProfile(topic, profile string, stage func() (map[string
 		return true, nil
 	}
 	c.logf("Calibration stage %s for topic %s (%s)", profile, topic, c.progressMessage())
+	c.best = nil
 	before := c.completed
 	values, err := stage()
 	planned := profileTrials(c.o, profile)
@@ -245,11 +274,11 @@ func (c *coordinator) runProfile(topic, profile string, stage func() (map[string
 		c.logf("Calibration stage %s for topic %s succeeded: %v", profile, topic, values)
 		return true, nil
 	case errors.As(err, &pe):
-		c.result.SetFailed(topic, profile, pe.reason)
+		c.setFailed(topic, profile, pe.reason)
 		c.logf("Calibration stage %s for topic %s failed: %s", profile, topic, pe.reason)
 		return false, nil
 	default:
-		c.result.SetFailed(topic, profile, err.Error())
+		c.setFailed(topic, profile, err.Error())
 		return false, err
 	}
 }
@@ -543,6 +572,11 @@ func (c *coordinator) measureKafka(ctx context.Context, topic string, params map
 			if kt.Rebalanced() {
 				return nil
 			}
+			values := make(map[string]int64, len(params))
+			for k, v := range params {
+				values[k] = int64(v)
+			}
+			c.observe(values, int64(seq), final.Records, time.Since(start))
 			if final.Records < int64(seq) {
 				return deliveryFailure(final.Records, int64(seq), fmt.Sprintf("Kafka trial %v", params))
 			}
@@ -591,6 +625,7 @@ func (c *coordinator) sendMeasured(ctx context.Context, spec TrialSpec, topic st
 	if err != nil {
 		return 0, false, err
 	}
+	previous := *expected
 	*seq += uint64(sent.Records)
 	*expected += sent.Records
 	n, err := c.waitFor(ctx, spec.ID, *expected, c.seconds(c.o.UDP.DrainSeconds), nil)
@@ -601,7 +636,21 @@ func (c *coordinator) sendMeasured(ctx context.Context, spec TrialSpec, topic st
 	if sent.Elapsed > 0 {
 		achieved = float64(sent.Datagrams) / (float64(sent.Elapsed) / float64(c.unit))
 	}
+	workers, err := strconv.Atoi(spec.Settings["numWorkers"])
+	if err != nil {
+		return 0, false, fmt.Errorf("invalid UDP trial worker count: %w", err)
+	}
+	c.observe(c.udpValues(rate, workers), sent.Records, n.Records-previous, sent.Elapsed)
 	return achieved, n.Records >= *expected, nil
+}
+
+func (c *coordinator) udpValues(rate, workers int) map[string]int64 {
+	return map[string]int64{
+		"datagramsPerSecond": int64(rate),
+		"bytesPerSecond":     int64(rate) * int64(c.o.UDP.FrameBytes),
+		"burstDatagrams":     int64(c.o.UDP.BurstDatagrams),
+		"numWorkers":         int64(workers),
+	}
 }
 
 func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[string]int64) (map[string]int64, error) {
@@ -610,6 +659,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 	var sweep []RateMeasurement
 	err := c.retryTrial(ctx, func() (bool, error) {
 		sweep = nil
+		c.best = nil
 		spec := c.helperSpec(topic, c.udpSettings(batch, c.o.UDP.InitialWorkers), c.o.UDP.PayloadMinBytes, c.o.UDP.PayloadMaxBytes)
 		return c.withTrials(ctx, topic, spec, nil, func(KafkaTrial) error {
 			seq, err := c.probe(ctx, spec, topic)
@@ -640,6 +690,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 	}
 
 	var workers []WorkerMeasurement
+	c.best = nil
 	for _, w := range c.o.UDP.WorkerCounts {
 		var m WorkerMeasurement
 		err := c.retryTrial(ctx, func() (bool, error) {
@@ -665,12 +716,8 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 	if err != nil {
 		return nil, failProfile("UDP loss at %d datagrams/second with every worker count", rate)
 	}
-	values := map[string]int64{
-		"datagramsPerSecond": int64(rate),
-		"bytesPerSecond":     int64(rate) * int64(c.o.UDP.FrameBytes),
-		"burstDatagrams":     int64(c.o.UDP.BurstDatagrams),
-		"numWorkers":         int64(chosen.Workers),
-	}
+	values := c.udpValues(rate, chosen.Workers)
+	c.best = nil
 	if err := c.endToEnd(ctx, topic, legacy, values); err != nil {
 		return nil, err
 	}
@@ -696,7 +743,8 @@ func (c *coordinator) endToEnd(ctx context.Context, topic string, legacy, udp ma
 		spec := c.helperSpec(topic, c.udpSettings(legacy["batchSize"], int(udp["numWorkers"])), c.o.UDP.PayloadMinBytes, c.o.UDP.PayloadMaxBytes)
 		return c.withTrials(ctx, topic, spec, upSettings, func(kt KafkaTrial) error {
 			var seq uint64
-			deadline := time.Now().Add(timeout)
+			start := time.Now()
+			deadline := start.Add(timeout)
 			err := c.produce(ctx, topic, spec, &seq, uint64(want), func(n Count) (bool, error) {
 				if kt.Err() != nil {
 					return true, failProfile("end-to-end UDP check: upstream trial failed: %v", kt.Err())
@@ -710,6 +758,7 @@ func (c *coordinator) endToEnd(ctx context.Context, topic string, legacy, udp ma
 			if err != nil || kt.Rebalanced() {
 				return err
 			}
+			c.observe(udp, int64(seq), n.Records, time.Since(start))
 			if n.Records < want {
 				return failProfile("end-to-end UDP check: %d of %d records were missing at %d datagrams/second with %d workers",
 					want-n.Records, want, udp["datagramsPerSecond"], udp["numWorkers"])

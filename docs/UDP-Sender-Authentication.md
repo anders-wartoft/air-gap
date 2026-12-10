@@ -1016,6 +1016,19 @@ source topic name. Each topic has the three profile keys `legacyTcp`,
   field names and value constraints as the corresponding version-1 profile.
 - `{"status":"failed","reason":"..."}` or
   `{"status":"skipped","reason":"..."}`, with a nonempty reason.
+- Measured failures may also retain `values` plus
+  `"events":{"sent":100000,"failed":1,"percent":0.001}` for the best observed
+  run. These values have the same field names and constraints as the profile's
+  successful values, but are diagnostic, not validated recommendations.
+  `sent` counts logical records actually produced/sent in that run, not the
+  intended target or UDP datagrams; `failed` counts those not verified
+  downstream by the deadline. `percent` is `100 * failed / sent`.
+  Best means lowest failure percentage, then highest verified records per
+  second, among usable measurements made before the profile stopped.
+  UDP phases are compared separately; an end-to-end failure reports that
+  check, not an earlier loss-free synthetic sweep. Probe records, incomplete
+  measurements, and rebalanced Kafka attempts are not included. No record counts
+  are fabricated when failure prevents a usable measurement.
 
 At least one topic and all three profiles for each topic must be present.
 Reject unknown or duplicate keys, unsupported statuses, invalid values, and

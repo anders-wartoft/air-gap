@@ -1,9 +1,30 @@
 package calibration
 
 import (
+	"math"
 	"reflect"
 	"testing"
 )
+
+func TestObservedRunPrefersLowestLossThenVerifiedThroughput(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		run, previous observedRun
+		want          bool
+	}{
+		{"lower fraction despite more missing", observedRun{sent: 10000, failed: 2, throughput: 1}, observedRun{sent: 100, failed: 1, throughput: 100}, true},
+		{"higher fraction despite faster delivery", observedRun{sent: 100, failed: 1, throughput: 100}, observedRun{sent: 10000, failed: 2, throughput: 1}, false},
+		{"same fraction higher throughput", observedRun{sent: 200, failed: 2, throughput: 20}, observedRun{sent: 100, failed: 1, throughput: 10}, true},
+		{"exact tie retains previous", observedRun{sent: 200, failed: 2, throughput: 10}, observedRun{sent: 100, failed: 1, throughput: 10}, false},
+		{"large counts do not overflow", observedRun{sent: math.MaxInt64, failed: math.MaxInt64 - 2}, observedRun{sent: math.MaxInt64, failed: math.MaxInt64 - 1}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.run.betterThan(&tt.previous); got != tt.want {
+				t.Fatalf("better = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
 
 func kafkaRuns(params map[string]int, eps ...float64) []KafkaMeasurement {
 	var out []KafkaMeasurement
