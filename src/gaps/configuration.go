@@ -210,10 +210,21 @@ func checkConfiguration(config GapsConfiguration) GapsConfiguration {
 
 // logConfiguration prints the active configuration.
 func logConfiguration(config GapsConfiguration) {
+	Logger.Info(logging.Event(logging.EventConfigLoad), "Configuration:")
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Identity and source:")
+	Logger.Infof(configApplied("mode", config.mode), "  mode: %s", config.mode)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka:")
 	Logger.Infof(configApplied("bootstrapServers", config.bootstrapServers),
-		"bootstrapServers: %s", config.bootstrapServers)
-	Logger.Infof(configApplied("topic", config.topic), "topic:            %s", config.topic)
-	Logger.Infof(configApplied("groupID", config.groupID), "groupID:          %s", config.groupID)
-	Logger.Infof(configApplied("mode", config.mode), "mode:             %s", config.mode)
-	Logger.Infof(configApplied("logLevel", config.logLevel), "logLevel:         %s", config.logLevel)
+		"  bootstrapServers: %s", config.bootstrapServers)
+	Logger.Infof(configApplied("topic", config.topic), "  topic: %s", config.topic)
+	Logger.Infof(configApplied("groupID", config.groupID), "  groupID: %s", config.groupID)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka TLS:")
+	Logger.Infof(configApplied("certFile", config.certFile), "  certFile: %s", config.certFile)
+	Logger.Infof(configApplied("keyFile", config.keyFile), "  keyFile: %s", config.keyFile)
+	Logger.Info(configApplied("keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
+	Logger.Infof(configApplied("caFile", config.caFile), "  caFile: %s", config.caFile)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Logging:")
+	Logger.Infof(configApplied("logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
+	Logger.Infof(configApplied("logFileName", config.logFileName), "  logFileName: %s", config.logFileName)
+	Logger.LogConfigurationOptions()
 }

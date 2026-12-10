@@ -1,12 +1,61 @@
 package upstream
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"sitia.nu/airgap/src/logging"
 )
+
+func TestGroupedStartupConfiguration(t *testing.T) {
+	var buf bytes.Buffer
+	writer, level, format := logging.StdLogger.Writer(), Logger.GetLogLevel(), Logger.GetFormat()
+	logging.StdLogger.SetOutput(&buf)
+	Logger.SetLogLevel("INFO")
+	if err := Logger.SetFormat("text"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		logging.StdLogger.SetOutput(writer)
+		Logger.SetLogLevel(level)
+		if err := Logger.SetFormat(format); err != nil {
+			t.Error(err)
+		}
+	})
+	path := filepath.Join(t.TempDir(), "upstream.properties")
+	if err := os.WriteFile(path, []byte("logStatistics=5\ntargetIP=127.0.0.1\nlogFileName=from-file.log\ntopic=transfer\nlogLevel=INFO\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := ReadParameters(path, DefaultConfiguration())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AIRGAP_UPSTREAM_LOG_FILE_NAME", "from-environment.log")
+	conf = overrideConfiguration(conf)
+	conf = parseCommandLineOverrides([]string{"--logStatistics=7"}, conf)
+	logConfiguration(conf)
+
+	text := buf.String()
+	last := -1
+	for _, want := range []string{
+		"Configuration:", "Identity and source:", "Transport:", "targetIP: 127.0.0.1",
+		"Kafka:", "topic: transfer", "Logging:", "logLevel: INFO",
+		"logFileName: from-environment.log", "logStatistics: 7 seconds", "logFormat: text",
+	} {
+		index := strings.Index(text, want)
+		if index <= last {
+			t.Fatalf("missing or misplaced %q in %s", want, text)
+		}
+		last = index
+	}
+	if strings.Contains(text, "from-file.log") || strings.Contains(text, "logStatistics: 5") {
+		t.Fatalf("INFO output contains superseded values: %s", text)
+	}
+}
 
 func TestTCPShutdownTimeoutConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "upstream.properties")

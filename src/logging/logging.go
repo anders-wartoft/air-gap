@@ -181,6 +181,9 @@ func emit(level LogLevel, attrs Attrs, body string) {
 	if suppressRepeatedLocked(now, level, attrs, body) {
 		return
 	}
+	if level == FATAL && logFile != nil {
+		fmt.Fprintln(os.Stderr, formatTextRecord(level, body, nil))
+	}
 	writeEventLocked(now, level, body, attrs)
 }
 

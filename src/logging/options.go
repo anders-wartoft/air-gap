@@ -147,6 +147,34 @@ func currentSigningConfiguration() signingConfiguration {
 	return signingConfig
 }
 
+// LogConfigurationOptions prints the shared options in the caller's logging section.
+func (l *LoggerType) LogConfigurationOptions() {
+	emitMu.Lock()
+	format := logFormat
+	hash := "none"
+	if integrity.enabled {
+		hash = integrity.algorithm.name
+	}
+	chain := integrity.chainLen
+	signing := currentSigningConfiguration()
+	emitMu.Unlock()
+
+	for _, option := range []struct{ key, value string }{
+		{OptionFormat, format},
+		{OptionHash, hash},
+		{OptionHashChain, strconv.Itoa(chain)},
+		{OptionSigningCertificate, signing.certificatePath},
+		{OptionSigningKey, signing.keyPath},
+		{OptionSignerID, signing.signerID},
+		{OptionSigningEKU, signing.requiredEKU},
+	} {
+		l.Infof(Event(EventConfigApplied,
+			Str("airgap.config.setting", option.key),
+			Str("airgap.config.value", option.value),
+		), "  %s: %s", option.key, option.value)
+	}
+}
+
 // ApplyEnvironmentOptions applies the shared logging options that are set
 // through environment variables, overriding whatever the configuration file
 // said. The prefix is the binary specific one, for example "AIRGAP_UPSTREAM_".
@@ -159,7 +187,7 @@ func ApplyEnvironmentOptions(prefix string) error {
 			continue
 		}
 
-		Logger.Info(Event(EventConfigOverride,
+		Logger.Debug(Event(EventConfigOverride,
 			Str("airgap.config.setting", binding.option),
 			Str("airgap.config.source", name),
 			Str("airgap.config.value", value),

@@ -7,7 +7,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +19,81 @@ import (
 
 	"sitia.nu/airgap/src/version"
 )
+
+func TestFatalConsoleOutput(t *testing.T) {
+	const message = "fatal console test"
+	if method := os.Getenv("AIRGAP_TEST_FATAL_METHOD"); method != "" {
+		if err := Logger.SetFormat(os.Getenv("AIRGAP_TEST_FATAL_FORMAT")); err != nil {
+			t.Fatal(err)
+		}
+		if path := os.Getenv("AIRGAP_TEST_FATAL_FILE"); path != "" {
+			if err := Logger.SetLogFile(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		attrs := Event(EventDiagnostic)
+		Logger.Error(attrs, "nonfatal test message")
+		switch method {
+		case "Fatal":
+			Logger.Fatal(attrs, errors.New(message))
+		case "Fatalf":
+			Logger.Fatalf(attrs, "fatal %s test", "console")
+		case "Log":
+			Logger.Log(FATAL, attrs, message)
+		case "Panicf":
+			Logger.Panicf(attrs, "fatal %s test", "console")
+		}
+		t.Fatal("fatal logging returned without terminating")
+	}
+
+	for _, method := range []string{"Fatal", "Fatalf", "Log", "Panicf"} {
+		for _, format := range []string{FormatText, FormatOTel} {
+			for _, file := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/file=%t", method, format, file), func(t *testing.T) {
+					path := ""
+					if file {
+						path = filepath.Join(t.TempDir(), "fatal.log")
+					}
+					cmd := exec.Command(os.Args[0], "-test.run=^TestFatalConsoleOutput$")
+					cmd.Env = append(os.Environ(),
+						"AIRGAP_TEST_FATAL_METHOD="+method,
+						"AIRGAP_TEST_FATAL_FORMAT="+format,
+						"AIRGAP_TEST_FATAL_FILE="+path,
+					)
+					var console bytes.Buffer
+					cmd.Stderr = &console
+					err := cmd.Run()
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+						t.Fatalf("exit = %v, want status 1; stderr: %s", err, console.String())
+					}
+					if strings.Count(console.String(), message) != 1 {
+						t.Fatalf("expected fatal exactly once on stderr: %s", console.String())
+					}
+					if !file {
+						return
+					}
+					if strings.Contains(console.String(), "nonfatal test message") {
+						t.Fatalf("nonfatal record was echoed to stderr: %s", console.String())
+					}
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Count(string(data), message) != 1 {
+						t.Fatalf("expected fatal exactly once in file: %s", data)
+					}
+					if format == FormatOTel {
+						records := decodeOTLPLines(t, string(data))
+						if len(records) != 2 || records[1].severity != "FATAL" {
+							t.Fatalf("structured file output changed: %+v", records)
+						}
+					}
+				})
+			}
+		}
+	}
+}
 
 // resetLogging returns the package to its defaults and captures output.
 func resetLogging(t *testing.T) *bytes.Buffer {

@@ -2,6 +2,22 @@
 
 ## 0.2.4-SNAPSHOT
 
+### Startup configuration logging
+
+- Upstream, downstream, create, resend, and gaps now group their effective
+  startup settings by purpose, with logging and log-integrity settings together.
+  Upstream and downstream calibration use the same grouped summaries.
+- Per-setting parsing and override traces now use DEBUG rather than INFO;
+  configuration precedence and warning/error reporting are unchanged.
+- The downstream calibration shutdown message clarifies that result files
+  are written by upstream only; no separate downstream result is needed.
+- Across all Go applications, FATAL messages are also printed to stderr when
+  logging to a file, so a fatal exit cannot disappear into the log file.
+- `airgap-configure` now writes upstream, downstream, resend, and create
+  properties and environment files in the same logical groups and order as
+  their startup summaries. Prompt order, saved values, and `--minimal`
+  omission rules are unchanged.
+
 ### Breaking change: legacy UDP encryption removed
 
 - Removed the legacy unauthenticated UDP encryption and automatic

@@ -84,6 +84,7 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 	conf = overrideConfiguration(conf)
 	conf = checkConfiguration(conf)
 	config = conf
+	logConfiguration(conf)
 	if conf.certFile != "" || conf.keyFile != "" || conf.caFile != "" {
 		if _, err := kafka.SetTLSConfigParameters(conf.certFile, conf.keyFile, conf.caFile, conf.keyPasswordFile); err != nil {
 			return fmt.Errorf("Kafka TLS: %w", err)
@@ -118,7 +119,7 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 	if err != nil {
 		return fmt.Errorf("calibration helper: %w", err)
 	}
-	logf("calibration finished; helper stopped")
+	logf("calibration finished; helper stopped; result files are written by upstream only")
 	return nil
 }
 

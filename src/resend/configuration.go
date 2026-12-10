@@ -188,7 +188,7 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 				return result, fmt.Errorf("%s: %w", fileName, err)
 			}
 			logValue := result.udpAuth.LogValue(key)
-			Logger.Infof(configApplied(key, logValue), "%s: %s", key, logValue)
+			Logger.Debugf(configApplied(key, logValue), "%s: %s", key, logValue)
 			continue
 		}
 		if handled, err := result.setSourceSetting(key, value); handled {
@@ -215,27 +215,27 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			result.targetPort, err = strconv.Atoi(value)
 		case "logFileName":
 			result.logFileName = value
-			Logger.Infof(configApplied("logFileName", value), "logFileName: %s", value)
+			Logger.Debugf(configApplied("logFileName", value), "logFileName: %s", value)
 		case "bootstrapServers":
 			result.bootstrapServers = value
-			Logger.Infof(configApplied("bootstrapServers", value), "bootstrapServers: %s", value)
+			Logger.Debugf(configApplied("bootstrapServers", value), "bootstrapServers: %s", value)
 		case "topic":
 			result.topic = value
-			Logger.Infof(configApplied("topic", value), "topic: %s", value)
+			Logger.Debugf(configApplied("topic", value), "topic: %s", value)
 		case "groupID":
 			result.groupID = value
 		case "logLevel":
 			result.logLevel = strings.ToUpper(value)
-			Logger.Infof(configApplied("logLevel", value), "logLevel: %s", result.logLevel)
+			Logger.Debugf(configApplied("logLevel", value), "logLevel: %s", result.logLevel)
 		case "certFile":
 			result.certFile = value
-			Logger.Infof(configApplied("certFile", value), "certFile: %s", value)
+			Logger.Debugf(configApplied("certFile", value), "certFile: %s", value)
 		case "keyFile":
 			result.keyFile = value
-			Logger.Infof(configApplied("keyFile", value), "keyFile: %s", value)
+			Logger.Debugf(configApplied("keyFile", value), "keyFile: %s", value)
 		case "caFile":
 			result.caFile = value
-			Logger.Infof(configApplied("caFile", value), "caFile: %s", value)
+			Logger.Debugf(configApplied("caFile", value), "caFile: %s", value)
 		case "keyPasswordFile":
 			result.keyPasswordFile = value
 		case "limit":
@@ -251,13 +251,13 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			if result.logStatistics < 0 {
 				result.logStatistics = 0
 			}
-			Logger.Infof(configApplied("logStatistics", value), "logStatistics: %d", result.logStatistics)
+			Logger.Debugf(configApplied("logStatistics", value), "logStatistics: %d", result.logStatistics)
 		case "from":
 			result.from = value
-			Logger.Infof(configApplied("from", value), "from: %s", result.from)
+			Logger.Debugf(configApplied("from", value), "from: %s", result.from)
 		case "to":
 			result.to = value
-			Logger.Infof(configApplied("to", value), "to: %s", result.to)
+			Logger.Debugf(configApplied("to", value), "to: %s", result.to)
 		case "payloadSize":
 			if value == "auto" {
 				result.payloadSize = 0
@@ -279,7 +279,7 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 						"Error in config payloadSize. Illegal value: %d. Legal values are between 500 and %d", result.payloadSize, 65507-protocol.HEADER_SIZE)
 				}
 			}
-			Logger.Infof(configApplied("payloadSize", value), "payloadSize: %d", result.payloadSize)
+			Logger.Debugf(configApplied("payloadSize", value), "payloadSize: %d", result.payloadSize)
 		case "eps":
 			result.eps, err = strconv.ParseFloat(value, 64)
 			if err != nil {
@@ -289,7 +289,7 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			if result.eps < -1 {
 				result.eps = -1
 			}
-			Logger.Infof(configApplied("eps", value), "eps: %f", result.eps)
+			Logger.Debugf(configApplied("eps", value), "eps: %f", result.eps)
 		case "compressWhenLengthExceeds":
 			tmp, err := strconv.Atoi(value)
 			if err != nil {
@@ -301,7 +301,7 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 						"Error in config compressWhenLengthExceeds. Illegal value: %s. Legal values are a non-negative integer", value)
 				} else {
 					result.compressWhenLengthExceeds = tmp
-					Logger.Infof(configApplied("compressWhenLengthExceeds", value), "compressWhenLengthExceeds: %d", result.compressWhenLengthExceeds)
+					Logger.Debugf(configApplied("compressWhenLengthExceeds", value), "compressWhenLengthExceeds: %d", result.compressWhenLengthExceeds)
 				}
 			}
 		case "partitionStartValue":
@@ -315,7 +315,7 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 					"Error in config partitionStartValue. Illegal value: %s. Legal values are a non-negative integer", value)
 			}
 			result.partitionStartValue = v
-			Logger.Infof(configApplied("partitionStartValue", value), "partitionStartValue: %d", result.partitionStartValue)
+			Logger.Debugf(configApplied("partitionStartValue", value), "partitionStartValue: %d", result.partitionStartValue)
 		case "partitionStopValue":
 			v, err := strconv.Atoi(value)
 			if err != nil {
@@ -327,13 +327,13 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 					"Error in config partitionStopValue. Illegal value: %s. Legal values are a non-negative integer", value)
 			}
 			result.partitionStopValue = v
-			Logger.Infof(configApplied("partitionStopValue", value), "partitionStopValue: %d", result.partitionStopValue)
+			Logger.Debugf(configApplied("partitionStopValue", value), "partitionStopValue: %d", result.partitionStopValue)
 		case "inputFilterRules":
 			result.inputFilterRules = value
-			Logger.Infof(configApplied("inputFilterRules", value), "inputFilterRules: %s", value)
+			Logger.Debugf(configApplied("inputFilterRules", value), "inputFilterRules: %s", value)
 		case "inputFilterDefaultAction":
 			result.inputFilterDefaultAction = strings.ToLower(value)
-			Logger.Infof(configApplied("inputFilterDefaultAction", value), "inputFilterDefaultAction: %s", result.inputFilterDefaultAction)
+			Logger.Debugf(configApplied("inputFilterDefaultAction", value), "inputFilterDefaultAction: %s", result.inputFilterDefaultAction)
 		case "inputFilterTimeout":
 			tmp, err := strconv.Atoi(value)
 			if err != nil || tmp <= 0 {
@@ -341,9 +341,9 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 					"Error in config inputFilterTimeout. Illegal value: %s. Legal values are a positive integer (milliseconds)", value)
 			}
 			result.inputFilterTimeout = tmp
-			Logger.Infof(configApplied("inputFilterTimeout", value), "inputFilterTimeout: %d", result.inputFilterTimeout)
+			Logger.Debugf(configApplied("inputFilterTimeout", value), "inputFilterTimeout: %d", result.inputFilterTimeout)
 		default:
-			Logger.Infof(configInvalid(key, value), "Unknown configuration key: %s", key)
+			Logger.Debugf(configInvalid(key, value), "Unknown configuration key: %s", key)
 		}
 	}
 
@@ -365,7 +365,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	}
 	for _, name := range applied {
 		value := config.udpAuth.LogEnvironmentValue(strings.TrimPrefix(name, prefix))
-		Logger.Info(configOverride("environment", name, value), "Overriding UDP authentication configuration with environment variable "+name)
+		Logger.Debug(configOverride("environment", name, value), "Overriding UDP authentication configuration with environment variable "+name)
 	}
 	for setting, suffix := range map[string]string{
 		"sourceId": "SOURCE_ID", "sourceIdEnabled": "SOURCE_ID_ENABLED",
@@ -383,15 +383,15 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.prefix", prefix),
 	), "Checking configuration from environment variables...")
 	if id, ok := envoverride.Lookup(prefix, "ID"); ok {
-		Logger.Info(configOverride("environment", "id", id), "Overriding id with environment variable: "+prefix+"ID"+" with value: "+id)
+		Logger.Debug(configOverride("environment", "id", id), "Overriding id with environment variable: "+prefix+"ID"+" with value: "+id)
 		config.id = id
 	}
 	if nic, ok := envoverride.Lookup(prefix, "NIC"); ok {
-		Logger.Info(configOverride("environment", "nic", nic), "Overriding nic with environment variable: "+prefix+"NIC"+" with value: "+nic)
+		Logger.Debug(configOverride("environment", "nic", nic), "Overriding nic with environment variable: "+prefix+"NIC"+" with value: "+nic)
 		config.nic = nic
 	}
 	if targetIP, ok := envoverride.Lookup(prefix, "TARGET_IP"); ok {
-		Logger.Info(configOverride("environment", "targetIP", targetIP), "Overriding targetIP with environment variable: "+prefix+"TARGET_IP"+" with value: "+targetIP)
+		Logger.Debug(configOverride("environment", "targetIP", targetIP), "Overriding targetIP with environment variable: "+prefix+"TARGET_IP"+" with value: "+targetIP)
 		config.targetIP = targetIP
 	}
 	if targetPort, ok := envoverride.Lookup(prefix, "TARGET_PORT"); ok {
@@ -400,27 +400,27 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("targetPort", targetPort).With(errAttr(err)),
 				"Error parsing TARGET_PORT environment variable: %v", err)
 		}
-		Logger.Info(configOverride("environment", "targetPort", targetPort), "Overriding targetPort with environment variable: "+prefix+"TARGET_PORT"+" with value: "+targetPort)
+		Logger.Debug(configOverride("environment", "targetPort", targetPort), "Overriding targetPort with environment variable: "+prefix+"TARGET_PORT"+" with value: "+targetPort)
 		config.targetPort = value
 	}
 	if bootstrapServers, ok := envoverride.Lookup(prefix, "BOOTSTRAP_SERVERS"); ok {
-		Logger.Info(configOverride("environment", "bootstrapServers", bootstrapServers), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
+		Logger.Debug(configOverride("environment", "bootstrapServers", bootstrapServers), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
 		config.bootstrapServers = bootstrapServers
 	}
 	if topic, ok := envoverride.Lookup(prefix, "TOPIC"); ok {
-		Logger.Info(configOverride("environment", "topic", topic), "Overriding topic with environment variable: "+prefix+"TOPIC"+" with value: "+topic)
+		Logger.Debug(configOverride("environment", "topic", topic), "Overriding topic with environment variable: "+prefix+"TOPIC"+" with value: "+topic)
 		config.topic = topic
 	}
 	if groupID, ok := envoverride.Lookup(prefix, "GROUP_ID"); ok {
-		Logger.Info(configOverride("environment", "groupID", groupID), "Overriding groupID with environment variable: "+prefix+"GROUP_ID"+" with value: "+groupID)
+		Logger.Debug(configOverride("environment", "groupID", groupID), "Overriding groupID with environment variable: "+prefix+"GROUP_ID"+" with value: "+groupID)
 		config.groupID = groupID
 	}
 	if logLevel, ok := envoverride.Lookup(prefix, "LOG_LEVEL"); ok {
-		Logger.Info(configOverride("environment", "logLevel", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
+		Logger.Debug(configOverride("environment", "logLevel", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
 		config.logLevel = logLevel
 	}
 	if logFileName, ok := envoverride.Lookup(prefix, "LOG_FILE_NAME"); ok {
-		Logger.Info(configOverride("environment", "logFileName", logFileName), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
+		Logger.Debug(configOverride("environment", "logFileName", logFileName), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
 		config.logFileName = logFileName
 	}
 	if err := logging.ApplyEnvironmentOptions(prefix); err != nil {
@@ -431,30 +431,30 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "%v", err)
 	}
 	if certFile, ok := envoverride.Lookup(prefix, "CERT_FILE"); ok {
-		Logger.Info(configOverride("environment", "certFile", certFile), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
+		Logger.Debug(configOverride("environment", "certFile", certFile), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
 		config.certFile = certFile
 	}
 	if keyFile, ok := envoverride.Lookup(prefix, "KEY_FILE"); ok {
-		Logger.Info(configOverride("environment", "keyFile", keyFile), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
+		Logger.Debug(configOverride("environment", "keyFile", keyFile), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
 		config.keyFile = keyFile
 	}
 	if caFile, ok := envoverride.Lookup(prefix, "CA_FILE"); ok {
-		Logger.Info(configOverride("environment", "caFile", caFile), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
+		Logger.Debug(configOverride("environment", "caFile", caFile), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
 		config.caFile = caFile
 	}
 	if keyPasswordFile, ok := envoverride.Lookup(prefix, "KEY_PASSWORD_FILE"); ok {
-		Logger.Info(logging.Event(logging.EventConfigOverride,
+		Logger.Debug(logging.Event(logging.EventConfigOverride,
 			logging.Str("airgap.config.source", "environment"),
 			logging.Str("airgap.config.setting", "keyPasswordFile"),
 		), "Overriding keyPasswordFile with environment variable: "+prefix+"KEY_PASSWORD_FILE")
 		config.keyPasswordFile = keyPasswordFile
 	}
 	if limit, ok := envoverride.Lookup(prefix, "LIMIT"); ok {
-		Logger.Info(configOverride("environment", "limit", limit), "Overriding limit with environment variable: "+prefix+"LIMIT"+" with value: "+limit)
+		Logger.Debug(configOverride("environment", "limit", limit), "Overriding limit with environment variable: "+prefix+"LIMIT"+" with value: "+limit)
 		config.limit = strings.ToLower(limit)
 	}
 	if resendFileName, ok := envoverride.Lookup(prefix, "RESULT_FILE_NAME"); ok {
-		Logger.Info(configOverride("environment", "resendFileName", resendFileName), "Overriding resendFileName with environment variable: "+prefix+"RESULT_FILE_NAME"+" with value: "+resendFileName)
+		Logger.Debug(configOverride("environment", "resendFileName", resendFileName), "Overriding resendFileName with environment variable: "+prefix+"RESULT_FILE_NAME"+" with value: "+resendFileName)
 		config.resendFileName = resendFileName
 	}
 	if logStatistics, ok := envoverride.Lookup(prefix, "LOG_STATISTICS"); ok {
@@ -466,15 +466,15 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		if value < 0 {
 			value = 0
 		}
-		Logger.Info(configOverride("environment", "logStatistics", logStatistics), "Overriding logStatistics with environment variable: "+prefix+"LOG_STATISTICS"+" with value: "+logStatistics)
+		Logger.Debug(configOverride("environment", "logStatistics", logStatistics), "Overriding logStatistics with environment variable: "+prefix+"LOG_STATISTICS"+" with value: "+logStatistics)
 		config.logStatistics = value
 	}
 	if from, ok := envoverride.Lookup(prefix, "FROM"); ok {
-		Logger.Info(configOverride("environment", "from", from), "Overriding from with environment variable: "+prefix+"FROM"+" with value: "+from)
+		Logger.Debug(configOverride("environment", "from", from), "Overriding from with environment variable: "+prefix+"FROM"+" with value: "+from)
 		config.from = from
 	}
 	if to, ok := envoverride.Lookup(prefix, "TO"); ok {
-		Logger.Info(configOverride("environment", "to", to),
+		Logger.Debug(configOverride("environment", "to", to),
 			"Overriding to with environment vairable: "+prefix+"TO"+" with value: "+to)
 		config.to = to
 	}
@@ -498,7 +498,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 					"Error in config payloadSize. Illegal value: %d. Legal values must fit in uint16 (0-65535)", value)
 				os.Exit(1)
 			}
-			Logger.Info(configOverride("environment", "payloadSize", payloadSize), "Overriding payloadSize with environment variable: "+prefix+"PAYLOAD_SIZE"+" with value: "+payloadSize)
+			Logger.Debug(configOverride("environment", "payloadSize", payloadSize), "Overriding payloadSize with environment variable: "+prefix+"PAYLOAD_SIZE"+" with value: "+payloadSize)
 			// Safe: value is checked to fit in uint16 above, and Logger.Fatalf terminates execution if not.
 			// codeql[incorrect-integer-conversion]: value is checked and fatal error terminates on overflow
 			config.payloadSize = uint16(value)
@@ -513,12 +513,12 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		if value < -1 {
 			value = -1
 		}
-		Logger.Info(configOverride("environment", "eps", eps), "Overriding eps with environment variable: "+prefix+"EPS"+" with value: "+eps)
+		Logger.Debug(configOverride("environment", "eps", eps), "Overriding eps with environment variable: "+prefix+"EPS"+" with value: "+eps)
 		config.eps = value
 	}
 	if compressWhenLengthExceeds, ok := envoverride.Lookup(prefix, "COMPRESS_WHEN_LENGTH_EXCEEDS"); ok {
 		if compressWhenLengthExceedsInt, err := strconv.Atoi(compressWhenLengthExceeds); err == nil {
-			Logger.Info(configOverride("environment", "compressWhenLengthExceeds", compressWhenLengthExceeds), "Overriding compressWhenLengthExceeds with environment variable: "+prefix+"COMPRESS_WHEN_LENGTH_EXCEEDS"+" with value: "+compressWhenLengthExceeds)
+			Logger.Debug(configOverride("environment", "compressWhenLengthExceeds", compressWhenLengthExceeds), "Overriding compressWhenLengthExceeds with environment variable: "+prefix+"COMPRESS_WHEN_LENGTH_EXCEEDS"+" with value: "+compressWhenLengthExceeds)
 			config.compressWhenLengthExceeds = compressWhenLengthExceedsInt
 		}
 	}
@@ -532,7 +532,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("partitionStartValue", partitionStartValue),
 				"Error parsing PARTITION_START_VALUE environment variable: %s must be a non-negative integer", partitionStartValue)
 		}
-		Logger.Info(configOverride("environment", "partitionStartValue", partitionStartValue), "Overriding partitionStartValue with environment variable: "+prefix+"PARTITION_START_VALUE"+" with value: "+partitionStartValue)
+		Logger.Debug(configOverride("environment", "partitionStartValue", partitionStartValue), "Overriding partitionStartValue with environment variable: "+prefix+"PARTITION_START_VALUE"+" with value: "+partitionStartValue)
 		config.partitionStartValue = value
 	}
 	if partitionStopValue, ok := envoverride.Lookup(prefix, "PARTITION_STOP_VALUE"); ok {
@@ -545,15 +545,15 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("partitionStopValue", partitionStopValue),
 				"Error parsing PARTITION_STOP_VALUE environment variable: %s must be a non-negative integer", partitionStopValue)
 		}
-		Logger.Info(configOverride("environment", "partitionStopValue", partitionStopValue), "Overriding partitionStopValue with environment variable: "+prefix+"PARTITION_STOP_VALUE"+" with value: "+partitionStopValue)
+		Logger.Debug(configOverride("environment", "partitionStopValue", partitionStopValue), "Overriding partitionStopValue with environment variable: "+prefix+"PARTITION_STOP_VALUE"+" with value: "+partitionStopValue)
 		config.partitionStopValue = value
 	}
 	if inputFilterRules, ok := envoverride.Lookup(prefix, "INPUT_FILTER_RULES"); ok {
-		Logger.Info(configOverride("environment", "inputFilterRules", inputFilterRules), "Overriding inputFilterRules with environment variable: "+prefix+"INPUT_FILTER_RULES"+" with value: "+inputFilterRules)
+		Logger.Debug(configOverride("environment", "inputFilterRules", inputFilterRules), "Overriding inputFilterRules with environment variable: "+prefix+"INPUT_FILTER_RULES"+" with value: "+inputFilterRules)
 		config.inputFilterRules = inputFilterRules
 	}
 	if inputFilterDefaultAction, ok := envoverride.Lookup(prefix, "INPUT_FILTER_DEFAULT_ACTION"); ok {
-		Logger.Info(configOverride("environment", "inputFilterDefaultAction", inputFilterDefaultAction), "Overriding inputFilterDefaultAction with environment variable: "+prefix+"INPUT_FILTER_DEFAULT_ACTION"+" with value: "+inputFilterDefaultAction)
+		Logger.Debug(configOverride("environment", "inputFilterDefaultAction", inputFilterDefaultAction), "Overriding inputFilterDefaultAction with environment variable: "+prefix+"INPUT_FILTER_DEFAULT_ACTION"+" with value: "+inputFilterDefaultAction)
 		config.inputFilterDefaultAction = strings.ToLower(inputFilterDefaultAction)
 	}
 	if inputFilterTimeout, ok := envoverride.Lookup(prefix, "INPUT_FILTER_TIMEOUT"); ok {
@@ -562,7 +562,7 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("inputFilterTimeout", inputFilterTimeout),
 				"Error parsing INPUT_FILTER_TIMEOUT environment variable: %v", err)
 		}
-		Logger.Info(configOverride("environment", "inputFilterTimeout", inputFilterTimeout), "Overriding inputFilterTimeout with environment variable: "+prefix+"INPUT_FILTER_TIMEOUT"+" with value: "+inputFilterTimeout)
+		Logger.Debug(configOverride("environment", "inputFilterTimeout", inputFilterTimeout), "Overriding inputFilterTimeout with environment variable: "+prefix+"INPUT_FILTER_TIMEOUT"+" with value: "+inputFilterTimeout)
 		config.inputFilterTimeout = value
 	}
 
@@ -640,7 +640,7 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				config.caFile = value
 			case "keyPasswordFile":
 				config.keyPasswordFile = value
-				Logger.Info(configOverride("command-line", key, "[set]"),
+				Logger.Debug(configOverride("command-line", key, "[set]"),
 					"Overriding keyPasswordFile with command line argument: --keyPasswordFile=[set]")
 				continue
 			case "logLevel":
@@ -775,7 +775,7 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 					"Unknown command line override: %s", key)
 			}
 			if found {
-				Logger.Infof(configOverride("command-line", key, value),
+				Logger.Debugf(configOverride("command-line", key, value),
 					"Overriding %s with command line argument: --%s=%s", key, key, value)
 			}
 		}
@@ -829,7 +829,7 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("logLevel", result.logLevel),
 				"Error in config logLevel. Illegal value: %s. Legal values are TRACE, DEBUG, INFO, WARN, ERROR, FATAL", result.logLevel)
 		} else {
-			Logger.Infof(configApplied("logLevel", tmp),
+			Logger.Debugf(configApplied("logLevel", tmp),
 				"logLevel: %s", tmp)
 		}
 	}
@@ -901,13 +901,13 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("inputFilterRules", result.inputFilterRules).With(errAttr(err)),
 				"Error loading input filter rules: %v", err)
 		}
-		Logger.Info(configApplied("inputFilterRules", result.inputFilterRules),
+		Logger.Debug(configApplied("inputFilterRules", result.inputFilterRules),
 			"Input filtering is enabled")
-		Logger.Info(configApplied("inputFilterRules", result.inputFilterRules),
+		Logger.Debug(configApplied("inputFilterRules", result.inputFilterRules),
 			result.inputFilter.GetRulesSummary())
 	} else {
 		result.inputFilter = nil
-		Logger.Info(configApplied("inputFilterRules", result.inputFilterRules),
+		Logger.Debug(configApplied("inputFilterRules", result.inputFilterRules),
 			"No input filtering is enabled.")
 	}
 
@@ -922,32 +922,34 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 }
 
 func logConfiguration(config TransferConfiguration) {
-	Logger.Infof(configApplied("sourceIdEnabled", strconv.FormatBool(config.sourceIDEnabled)), "sourceIdEnabled: %t", config.sourceIDEnabled)
-	if config.sourceIDEnabled {
-		Logger.Infof(configApplied("sourceId", config.sourceID), "sourceId: %s", config.sourceID)
-	}
 	Logger.Info(logging.Event(logging.EventConfigApplied),
 		"Configuration:")
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Identity and source:")
+	Logger.Infof(configApplied("sourceIdEnabled", strconv.FormatBool(config.sourceIDEnabled)), "  sourceIdEnabled: %t", config.sourceIDEnabled)
+	if config.sourceIDEnabled {
+		Logger.Infof(configApplied("sourceId", config.sourceID), "  sourceId: %s", config.sourceID)
+	}
 	Logger.Infof(configApplied("id", config.id),
 		"  id: %s", config.id)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Transport:")
 	Logger.Infof(configApplied("nic", config.nic),
 		"  nic: %s", config.nic)
 	Logger.Infof(configApplied("targetIP", config.targetIP),
 		"  targetIP: %s", config.targetIP)
 	Logger.Infof(configApplied("targetPort", strconv.Itoa(config.targetPort)),
 		"  targetPort: %d", config.targetPort)
-	Logger.Infof(configApplied("logLevel", config.logLevel),
-		"  logLevel: %s", config.logLevel)
-	Logger.Infof(configApplied("logFileName", config.logFileName),
-		"  logFileName: %s", config.logFileName)
+	Logger.Infof(configApplied("payloadSize", strconv.Itoa(int(config.payloadSize))),
+		"  payloadSize: %d", config.payloadSize)
+	Logger.Infof(configApplied("compressWhenLengthExceeds", strconv.Itoa(config.compressWhenLengthExceeds)),
+		"  compressWhenLengthExceeds: %d bytes", config.compressWhenLengthExceeds)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka:")
 	Logger.Infof(configApplied("bootstrapServers", config.bootstrapServers),
 		"  bootstrapServers: %s", config.bootstrapServers)
 	Logger.Infof(configApplied("topic", config.topic),
 		"  topic: %s", config.topic)
 	Logger.Infof(configApplied("groupID", config.groupID),
 		"  groupID: %s", config.groupID)
-	Logger.Infof(configApplied("limit", config.limit),
-		"  limit: %s", config.limit)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka TLS:")
 	Logger.Infof(configApplied("certFile", config.certFile),
 		"  certFile: %s", config.certFile)
 	Logger.Infof(configApplied("keyFile", config.keyFile),
@@ -956,24 +958,17 @@ func logConfiguration(config TransferConfiguration) {
 		"  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile),
 		"  caFile: %s", config.caFile)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Delivery and selection:")
+	Logger.Infof(configApplied("limit", config.limit),
+		"  limit: %s", config.limit)
 	Logger.Infof(configApplied("resendFileName", config.resendFileName),
 		"  resendFileName: %s", config.resendFileName)
-	Logger.Infof(configApplied("logStatistics", strconv.Itoa(config.logStatistics)),
-		"  logStatistics: %d", config.logStatistics)
 	Logger.Infof(configApplied("from", config.from),
 		"  from: %s", config.from)
 	Logger.Infof(configApplied("to", config.to),
 		"  to: %s", config.to)
 	Logger.Infof(configApplied("eps", strconv.FormatFloat(config.eps, 'f', -1, 64)),
 		"  eps: %f", config.eps)
-	for _, key := range udpauth.Properties(udpauth.RoleSender) {
-		value := config.udpAuth.LogValue(key)
-		Logger.Infof(configApplied(key, value), "  %s: %s", key, value)
-	}
-	Logger.Infof(configApplied("payloadSize", strconv.Itoa(int(config.payloadSize))),
-		"  payloadSize: %d", config.payloadSize)
-	Logger.Infof(configApplied("compressWhenLengthExceeds", strconv.Itoa(config.compressWhenLengthExceeds)),
-		"  compressWhenLengthExceeds: %d bytes", config.compressWhenLengthExceeds)
 	Logger.Infof(configApplied("partition", strconv.Itoa(config.partition)),
 		"  partition: %d", config.partition)
 	Logger.Infof(configApplied("partitionStartValue", strconv.Itoa(config.partitionStartValue)),
@@ -984,12 +979,26 @@ func logConfiguration(config TransferConfiguration) {
 		"  offsetFrom: %d", config.offsetFrom)
 	Logger.Infof(configApplied("offsetTo", strconv.FormatInt(config.offsetTo, 10)),
 		"  offsetTo: %d", config.offsetTo)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Filtering:")
 	Logger.Infof(configApplied("inputFilterRules", config.inputFilterRules),
 		"  inputFilterRules: %s", config.inputFilterRules)
 	Logger.Infof(configApplied("inputFilterDefaultAction", config.inputFilterDefaultAction),
 		"  inputFilterDefaultAction: %s", config.inputFilterDefaultAction)
 	Logger.Infof(configApplied("inputFilterTimeout", strconv.Itoa(config.inputFilterTimeout)),
 		"  inputFilterTimeout: %dms", config.inputFilterTimeout)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  UDP security:")
+	for _, key := range udpauth.Properties(udpauth.RoleSender) {
+		value := config.udpAuth.LogValue(key)
+		Logger.Infof(configApplied(key, value), "  %s: %s", key, value)
+	}
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Logging:")
+	Logger.Infof(configApplied("logLevel", config.logLevel),
+		"  logLevel: %s", config.logLevel)
+	Logger.Infof(configApplied("logFileName", config.logFileName),
+		"  logFileName: %s", config.logFileName)
+	Logger.Infof(configApplied("logStatistics", strconv.Itoa(config.logStatistics)),
+		"  logStatistics: %d", config.logStatistics)
+	Logger.LogConfigurationOptions()
 }
 
 // validateUDPAuth checks the authenticated UDP settings. Resend always uses UDP.

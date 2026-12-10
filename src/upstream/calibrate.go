@@ -104,6 +104,7 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 		return err
 	}
 	config = conf
+	logConfiguration(conf)
 	if conf.source != "kafka" {
 		return errors.New("calibration requires source=kafka")
 	}

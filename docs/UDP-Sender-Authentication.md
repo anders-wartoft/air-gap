@@ -814,6 +814,11 @@ or container images.
   profile. Do not treat an incomplete calibration as complete or include
   secrets in failure reasons. Successful profiles retain the version-1
   recommendation field names inside a status wrapper.
+- Upstream is the sole writer of calibration results and checkpoints. The
+  downstream helper does not create, replace, or remove either JSON file.
+  Use the upstream result when generating both upstream and downstream
+  configuration; copy it to the other machine if needed. A partial result
+  left on downstream is not the outcome of the current helper run.
 - On startup, automatically read the `.partial.json` file alongside the
   requested output and reuse successful profiles for the selected topics.
   Retry failed and skipped profiles, and checkpoint each newly successful

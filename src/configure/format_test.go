@@ -210,6 +210,7 @@ func TestMinimalFormatsOmitDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	active, preserved, err := ParseProperties(props)
 	if err != nil {
 		t.Fatal(err)
@@ -247,5 +248,50 @@ func TestMinimalFormatsOmitDefaults(t *testing.T) {
 	}
 	if active, _, _ := ParseEnv(env); fmt.Sprint(active) != fmt.Sprint([]Entry{{"KAFKA_SECURITY_PROTOCOL", "SSL"}}) {
 		t.Errorf("dedup env:\n%s", env)
+	}
+}
+
+func TestMinimalFormatsOnlyIncludePopulatedSections(t *testing.T) {
+	c := Find("upstream")
+	values := c.Defaults()
+	values["id"] = "grouped"
+	values["logFileName"] = "/var/log/airgap/grouped.log"
+	values["tcpTLSCAFile"] = "/etc/airgap/ca.pem"
+	for name, render := range map[string]func(*Component, map[string]string, Options) ([]byte, error){
+		"properties": FormatProperties,
+		"env":        FormatEnv,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := render(c, values, Options{Minimal: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(data)
+			last := -1
+			for _, section := range []string{"Identity and source", "TCP and TLS", "Logging"} {
+				at := strings.Index(text, "\n# "+section+":\n")
+				if at <= last {
+					t.Fatalf("missing or misplaced section %s:\n%s", section, text)
+				}
+				last = at
+			}
+			for _, section := range []string{"Transport", "Kafka", "Kafka TLS", "UDP security"} {
+				if strings.Contains(text, "\n# "+section+":\n") {
+					t.Errorf("empty section %s was written:\n%s", section, text)
+				}
+			}
+			parse := ParseProperties
+			key := "tcpTLSCAFile"
+			if name == "env" {
+				parse, key = ParseEnv, c.Setting(key).Env
+			}
+			_, preserved, err := parse(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(preserved) != 1 || preserved[0] != (Entry{key, "/etc/airgap/ca.pem"}) {
+				t.Fatalf("inactive setting was not preserved: %v", preserved)
+			}
+		})
 	}
 }

@@ -82,6 +82,114 @@ func scanStrings(t *testing.T, dir string, funcs []string, cases bool) map[strin
 var camelKey = regexp.MustCompile(`^[a-z][A-Za-z0-9-]*$`)
 var envSuffix = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
+func TestGeneratedSettingsMatchStartupSections(t *testing.T) {
+	pattern := regexp.MustCompile(`"(  [^"\n]+:)"|config(?:Applied|Str|Int|Bool)\((?:logging\.\w+,\s*)?"([^"]+)"`)
+	for _, src := range parserSources {
+		path := filepath.Join(src.dir, "configuration.go")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, data, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var summary string
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "logConfiguration" {
+				summary = string(data[fset.Position(fn.Pos()).Offset:fset.Position(fn.End()).Offset])
+			}
+		}
+		if summary == "" {
+			t.Fatalf("%s has no startup configuration summary", src.component)
+		}
+		matches := pattern.FindAllStringSubmatch(summary, -1)
+		sections := map[string]bool{}
+		for _, match := range matches {
+			if match[1] != "" {
+				sections[strings.TrimSpace(match[1])] = true
+			}
+		}
+		c := Find(src.component)
+		for name, render := range map[string]func(*Component, map[string]string, Options) ([]byte, error){
+			"properties": FormatProperties,
+			"env":        FormatEnv,
+		} {
+			t.Run(src.component+"/"+name, func(t *testing.T) {
+				data, err := render(c, c.Defaults(), Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				type position struct {
+					line    int
+					section string
+				}
+				positions := map[string]position{}
+				section := ""
+				text := string(data)
+				for n, line := range strings.Split(text, "\n") {
+					if heading := strings.TrimPrefix(line, "# "); sections[heading] {
+						section = heading
+					}
+					line = strings.TrimPrefix(line, preservedPrefix)
+					key, _, ok := strings.Cut(line, "=")
+					if !ok {
+						continue
+					}
+					if name == "env" {
+						if s := c.settingByEnv(key); s != nil {
+							key = s.Key
+						}
+					}
+					if c.Setting(key) != nil {
+						if _, exists := positions[key]; exists {
+							t.Fatalf("duplicate assignment for %s", key)
+						}
+						positions[key] = position{n, section}
+					}
+				}
+				if len(positions) != len(c.Settings) {
+					t.Fatalf("wrote %d settings, want %d", len(positions), len(c.Settings))
+				}
+				last, lastHeader := -1, -1
+				seen := map[string]bool{}
+				for _, match := range matches {
+					if match[1] != "" {
+						section = strings.TrimSpace(match[1])
+						at := strings.Index(text, "\n# "+section+"\n")
+						if at <= lastHeader {
+							t.Fatalf("missing or misplaced section %s", section)
+						}
+						lastHeader = at
+						continue
+					}
+					key := match[2]
+					if c.Setting(key) == nil || seen[key] {
+						continue
+					}
+					seen[key] = true
+					pos := positions[key]
+					if pos.section != section || pos.line <= last {
+						t.Fatalf("%s is in %s at line %d; want startup order in %s after line %d",
+							key, pos.section, pos.line, section, last)
+					}
+					last = pos.line
+				}
+				for _, s := range c.Settings {
+					if s.Logging {
+						pos := positions[s.Key]
+						if pos.section != "Logging:" || pos.line <= last {
+							t.Fatalf("%s must follow component logging settings in Logging", s.Key)
+						}
+						last = pos.line
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestDeliverFilterExampleMatchesRuntime(t *testing.T) {
 	st := Find("upstream").Setting("deliverFilter")
 	f, err := filter.NewFilter(st.Sample)

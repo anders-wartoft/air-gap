@@ -139,27 +139,27 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			}
 		case "logFileName":
 			result.logFileName = value
-			Logger.Infof(configApplied("logFileName", value), "logFileName: %s", value)
+			Logger.Debugf(configApplied("logFileName", value), "logFileName: %s", value)
 		case "bootstrapServers":
 			result.bootstrapServers = value
-			Logger.Infof(configApplied("bootstrapServers", value), "bootstrapServers: %s", value)
+			Logger.Debugf(configApplied("bootstrapServers", value), "bootstrapServers: %s", value)
 		case "topic":
 			result.topic = value
-			Logger.Infof(configApplied("topic", value), "topic: %s", value)
+			Logger.Debugf(configApplied("topic", value), "topic: %s", value)
 		case "groupID":
 			result.groupID = value
 		case "logLevel":
 			result.logLevel = strings.ToUpper(value)
-			Logger.Infof(configApplied("logLevel", value), "logLevel: %s", result.logLevel)
+			Logger.Debugf(configApplied("logLevel", value), "logLevel: %s", result.logLevel)
 		case "certFile":
 			result.certFile = value
-			Logger.Infof(configApplied("certFile", value), "certFile: %s", value)
+			Logger.Debugf(configApplied("certFile", value), "certFile: %s", value)
 		case "keyFile":
 			result.keyFile = value
-			Logger.Infof(configApplied("keyFile", value), "keyFile: %s", value)
+			Logger.Debugf(configApplied("keyFile", value), "keyFile: %s", value)
 		case "caFile":
 			result.caFile = value
-			Logger.Infof(configApplied("caFile", value), "caFile: %s", value)
+			Logger.Debugf(configApplied("caFile", value), "caFile: %s", value)
 		case "keyPasswordFile":
 			result.keyPasswordFile = value
 		case "limit":
@@ -184,27 +184,27 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		logging.Str("airgap.config.prefix", prefix),
 	), "Checking configuration from environment variables...")
 	if bootstrapServers, ok := envoverride.Lookup(prefix, "BOOTSTRAP_SERVERS"); ok {
-		Logger.Info(configOverride("environment", "bootstrapServers", bootstrapServers), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
+		Logger.Debug(configOverride("environment", "bootstrapServers", bootstrapServers), "Overriding bootstrapServers with environment variable: "+prefix+"BOOTSTRAP_SERVERS"+" with value: "+bootstrapServers)
 		config.bootstrapServers = bootstrapServers
 	}
 	if topic, ok := envoverride.Lookup(prefix, "TOPIC"); ok {
-		Logger.Info(configOverride("environment", "topic", topic), "Overriding topic with environment variable: "+prefix+"TOPIC"+" with value: "+topic)
+		Logger.Debug(configOverride("environment", "topic", topic), "Overriding topic with environment variable: "+prefix+"TOPIC"+" with value: "+topic)
 		config.topic = topic
 	}
 	if groupID, ok := envoverride.Lookup(prefix, "GROUP_ID"); ok {
-		Logger.Info(configOverride("environment", "groupID", groupID), "Overriding groupID with environment variable: "+prefix+"GROUP_ID"+" with value: "+groupID)
+		Logger.Debug(configOverride("environment", "groupID", groupID), "Overriding groupID with environment variable: "+prefix+"GROUP_ID"+" with value: "+groupID)
 		config.groupID = groupID
 	}
 	if keyPasswordFile, ok := envoverride.Lookup(prefix, "KEY_PASSWORD_FILE"); ok {
-		Logger.Info(configOverride("environment", "keyPasswordFile", keyPasswordFile), "Overriding keyPasswordFile with environment variable: "+prefix+"KEY_PASSWORD_FILE")
+		Logger.Debug(configOverride("environment", "keyPasswordFile", keyPasswordFile), "Overriding keyPasswordFile with environment variable: "+prefix+"KEY_PASSWORD_FILE")
 		config.keyPasswordFile = keyPasswordFile
 	}
 	if logLevel, ok := envoverride.Lookup(prefix, "LOG_LEVEL"); ok {
-		Logger.Info(configOverride("environment", "logLevel", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
+		Logger.Debug(configOverride("environment", "logLevel", logLevel), "Overriding logLevel with environment variable: "+prefix+"LOG_LEVEL"+" with value: "+logLevel)
 		config.logLevel = logLevel
 	}
 	if logFileName, ok := envoverride.Lookup(prefix, "LOG_FILE_NAME"); ok {
-		Logger.Info(configOverride("environment", "logFileName", logFileName), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
+		Logger.Debug(configOverride("environment", "logFileName", logFileName), "Overriding logFileName with environment variable: "+prefix+"LOG_FILE_NAME"+" with value: "+logFileName)
 		config.logFileName = logFileName
 	}
 	if err := logging.ApplyEnvironmentOptions(prefix); err != nil {
@@ -215,23 +215,23 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "%v", err)
 	}
 	if certFile, ok := envoverride.Lookup(prefix, "CERT_FILE"); ok {
-		Logger.Info(configOverride("environment", "certFile", certFile), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
+		Logger.Debug(configOverride("environment", "certFile", certFile), "Overriding certFile with environment variable: "+prefix+"CERT_FILE"+" with value: "+certFile)
 		config.certFile = certFile
 	}
 	if keyFile, ok := envoverride.Lookup(prefix, "KEY_FILE"); ok {
-		Logger.Info(configOverride("environment", "keyFile", keyFile), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
+		Logger.Debug(configOverride("environment", "keyFile", keyFile), "Overriding keyFile with environment variable: "+prefix+"KEY_FILE"+" with value: "+keyFile)
 		config.keyFile = keyFile
 	}
 	if caFile, ok := envoverride.Lookup(prefix, "CA_FILE"); ok {
-		Logger.Info(configOverride("environment", "caFile", caFile), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
+		Logger.Debug(configOverride("environment", "caFile", caFile), "Overriding caFile with environment variable: "+prefix+"CA_FILE"+" with value: "+caFile)
 		config.caFile = caFile
 	}
 	if limit, ok := envoverride.Lookup(prefix, "LIMIT"); ok {
-		Logger.Info(configOverride("environment", "limit", limit), "Overriding limit with environment variable: "+prefix+"LIMIT"+" with value: "+limit)
+		Logger.Debug(configOverride("environment", "limit", limit), "Overriding limit with environment variable: "+prefix+"LIMIT"+" with value: "+limit)
 		config.limit = strings.ToLower(limit)
 	}
 	if resendFileName, ok := envoverride.Lookup(prefix, "RESEND_FILE_NAME"); ok {
-		Logger.Info(configOverride("environment", "resendFileName", resendFileName), "Overriding resendFileName with environment variable: "+prefix+"RESEND_FILE_NAME"+" with value: "+resendFileName)
+		Logger.Debug(configOverride("environment", "resendFileName", resendFileName), "Overriding resendFileName with environment variable: "+prefix+"RESEND_FILE_NAME"+" with value: "+resendFileName)
 		config.resendFileName = resendFileName
 	}
 
@@ -268,7 +268,7 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				config.caFile = value
 			case "keyPasswordFile":
 				config.keyPasswordFile = value
-				Logger.Info(configOverride("command-line", key, "[set]"),
+				Logger.Debug(configOverride("command-line", key, "[set]"),
 					"Overriding keyPasswordFile with command line argument: --keyPasswordFile=[set]")
 				continue
 			case "logLevel":
@@ -283,7 +283,7 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 					"Unknown command line override: %s", key)
 			}
 			if found {
-				Logger.Infof(configOverride("command-line", key, value),
+				Logger.Debugf(configOverride("command-line", key, value),
 					"Overriding %s with command line argument: --%s=%s", key, key, value)
 			}
 		}
@@ -320,7 +320,7 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 			Logger.Fatalf(configInvalid("logLevel", result.logLevel),
 				"Error in config logLevel. Illegal value: %s. Legal values are TRACE, DEBUG, INFO, WARN, ERROR, FATAL", result.logLevel)
 		} else {
-			Logger.Infof(configApplied("logLevel", tmp), "logLevel: %s", tmp)
+			Logger.Debugf(configApplied("logLevel", tmp), "logLevel: %s", tmp)
 		}
 	}
 	// if one of certFile, keyFile or caFile is given, they all must be
@@ -376,15 +376,20 @@ func checkConfiguration(result TransferConfiguration) TransferConfiguration {
 
 func logConfiguration(config TransferConfiguration) {
 	Logger.Info(logging.Event(logging.EventConfigApplied), "Configuration:")
-	Logger.Infof(configApplied("logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
-	Logger.Infof(configApplied("logFileName", config.logFileName), "  logFileName: %s", config.logFileName)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka:")
 	Logger.Infof(configApplied("bootstrapServers", config.bootstrapServers), "  bootstrapServers: %s", config.bootstrapServers)
 	Logger.Infof(configApplied("topic", config.topic), "  topic: %s", config.topic)
 	Logger.Infof(configApplied("groupID", config.groupID), "  groupID: %s", config.groupID)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Kafka TLS:")
 	Logger.Infof(configApplied("certFile", config.certFile), "  certFile: %s", config.certFile)
 	Logger.Infof(configApplied("keyFile", config.keyFile), "  keyFile: %s", config.keyFile)
 	Logger.Info(configApplied("keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile), "  caFile: %s", config.caFile)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Delivery and selection:")
 	Logger.Infof(configApplied("limit", config.limit), "  limit: %s", config.limit)
 	Logger.Infof(configApplied("resendFileName", config.resendFileName), "  resendFileName: %s", config.resendFileName)
+	Logger.Info(logging.Event(logging.EventConfigLoad), "  Logging:")
+	Logger.Infof(configApplied("logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
+	Logger.Infof(configApplied("logFileName", config.logFileName), "  logFileName: %s", config.logFileName)
+	Logger.LogConfigurationOptions()
 }
