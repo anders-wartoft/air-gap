@@ -144,11 +144,11 @@ a graceful-shutdown signal.
 
 ## UDP sender authentication
 
-- [x] Implement the interactive configuration utility described in the
+- [ ] Implement the interactive configuration utility described in the
   [UDP sender authentication specification](./UDP-Sender-Authentication.md),
   covering upstream, create, resend, downstream, and dedup.
-- [x] Implement the combined Kafka/UDP calibration and downstream helper
-  described in the same specification, with unit and Docker tests (TC-62).
+- [ ] Implement the combined Kafka/UDP calibration and downstream helper
+  described in the same specification, with unit and Docker tests.
 - [ ] Resolve the open choices in the
   [UDP sender authentication specification](./UDP-Sender-Authentication.md)
   with the project before implementation.
@@ -193,18 +193,3 @@ a graceful-shutdown signal.
   absence of observed crashes in the current release is encouraging but does
   not by itself establish the cause or confirm a fix.
 
-
-TCP throughput (TC-59)
-| TCP ACK mode | Kafka acks | Poll | Buffer | ACK window | Delivered EPS | MiB/s | Mean ms | p99 ms | Delivered records | Missing |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 1 | 32 | 128 | - | 98,112 | 93.57 | 101.8 | 863 | 31,431,851 | 0 |
-| 32 | all | 512 | 128 | 512 | 27,866 | 26.58 | 358.8 | 838 | 8,888,726 | 0 |
-
-UDP pacing comparison (TC-54, with an injected downstream stall)
-| UDP pacing | Delivered EPS | p99 latency (ms) | Missing records | Socket drops (datagrams) |
-|---|---:|---:|---:|---:|
-| Off | 79,663 | 1,114 | 0 | 0 |
-| On (fixed settings) | 10,028 | 1,799 | 0 | 0 |
-| On (calibrated) | 20,277 | 909 | 0 | 0 |
-| On (fixed + authenticated + encrypted, TC-60) | 9562 | 1882 | 0 | 0 |
-| On (calibrated + authenticated + encrypted, TC-60) | 20355 | 877 | 0 | 0 |
