@@ -32,6 +32,9 @@ type TrialSpec struct {
 	Settings        map[string]string `json:"settings"`
 	PayloadMinBytes int               `json:"payloadMinBytes"`
 	PayloadMaxBytes int               `json:"payloadMaxBytes"`
+	// Progress estimates the percentage of all calibration steps done when
+	// this trial starts; 0 means unknown. It is informational only.
+	Progress int `json:"progress,omitempty"`
 }
 
 // Count is the number of verified synthetic records a trial received, and

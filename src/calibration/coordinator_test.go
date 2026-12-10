@@ -42,6 +42,7 @@ type fakePipeline struct {
 	upstreamStarts int
 	upstreamStops  int
 	udpRates       []int
+	progresses     []int
 }
 
 func newPipeline(t *testing.T) *fakePipeline {
@@ -79,6 +80,7 @@ func (p *fakePipeline) StartTrial(_ context.Context, spec TrialSpec) (string, er
 	p.pending, p.released = nil, time.Now()
 	p.stage(spec.Settings["transport"] + "/" + spec.Settings["tcpAckMode"])
 	p.helperStarts++
+	p.progresses = append(p.progresses, spec.Progress)
 	return "dest", nil
 }
 
@@ -319,6 +321,12 @@ func TestCalibrateCompleteRun(t *testing.T) {
 	}
 	if strings.Trim(strings.Join(intsToStrings(p.udpRates), ","), ",") != "1000,2000,4000,8000,3200,3200" {
 		t.Fatalf("udp rates = %v", p.udpRates)
+	}
+	// 16 trials are estimated and started, so progress runs from 6% to a 99% cap.
+	for i, got := range p.progresses {
+		if want := min(99, 100*(i+1)/16); got != want {
+			t.Fatalf("progress = %v, trial %d got %d%% want %d%%", p.progresses, i+1, got, want)
+		}
 	}
 }
 

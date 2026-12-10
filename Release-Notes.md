@@ -65,6 +65,8 @@
 - RFC 4514 DN prompts and generated properties/env comments show how to use
   `airgap-cert-subject` to extract the sender or recipient DN from a certificate,
   including the sender DNs to place in the allowlist file.
+- Corrected the `deliverFilter` example to `1,3,5` and explained the required
+  three repetitions. Leave it empty to deliver the whole stream.
 - Go components accept `AIRGAP_<COMPONENT>_EMPTY_ENV_OVERRIDES=true`, which
   lets an empty environment variable override a properties value.
 - Docker testcase TC-61 runs upstream and downstream from generated
@@ -105,6 +107,10 @@
   `--load-calibration` accepts version-2 files.
 - Docker testcase TC-62 covers the combined run, TCP TLS without plaintext
   fallback, conflicting options, a missing helper, and invalid arguments.
+- Upstream and downstream calibration log messages include an estimated
+  progress percentage (`~N% done`), computed as started trials over the
+  number of trials the options imply; retried trials can make the estimate
+  run slightly ahead.
 
 ## 0.2.3-SNAPSHOT
 

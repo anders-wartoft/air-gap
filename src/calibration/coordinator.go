@@ -113,6 +113,8 @@ type coordinator struct {
 	unit   time.Duration
 	result *Result
 	trials int
+	// plannedTrials is the estimated total number of trials; see estimateTrials.
+	plannedTrials int
 }
 
 func (c *coordinator) logf(format string, args ...any) {
@@ -130,11 +132,33 @@ func (c *coordinator) nextID() string {
 	return "t" + strconv.Itoa(c.trials)
 }
 
+// estimateTrials predicts how many trials a full calibration starts, so
+// progress messages can show a percentage. Lost-trial and rebalance retries
+// are not predictable and can push the actual count past the estimate.
+func estimateTrials(o Options, topics int) int {
+	kafka := len(o.Kafka.PollSizes) * len(o.Kafka.BatchSizes)
+	legacy := kafka * o.Kafka.Repetitions
+	confirmed := kafka * len(o.Kafka.AckModes) * len(o.Kafka.AckWindows) * o.Kafka.Repetitions
+	udp := 1 + len(o.UDP.WorkerCounts) + 1 // rate sweep, worker trials, end-to-end check
+	return topics * (legacy + confirmed + udp)
+}
+
+// progress estimates the percentage of calibration steps done as started
+// trials over the estimated total, capped below 100 because retries can
+// exceed the estimate.
+func (c *coordinator) progress() int {
+	if c.plannedTrials <= 0 {
+		return 0
+	}
+	return min(99, 100*c.trials/c.plannedTrials)
+}
+
 // Calibrate runs the legacy TCP, confirmed TCP, and UDP stages for each
 // topic. It always returns a result; the error reports incomplete or
 // stopped calibration.
 func Calibrate(ctx context.Context, cfg CoordinatorConfig) (*Result, error) {
-	c := &coordinator{cfg: cfg, o: cfg.Options, unit: cfg.unit, result: NewResult(cfg.Topics)}
+	c := &coordinator{cfg: cfg, o: cfg.Options, unit: cfg.unit, result: NewResult(cfg.Topics),
+		plannedTrials: estimateTrials(cfg.Options, len(cfg.Topics))}
 	if c.unit == 0 {
 		c.unit = time.Second
 	}
@@ -156,7 +180,7 @@ func Calibrate(ctx context.Context, cfg CoordinatorConfig) (*Result, error) {
 
 // runProfile records the outcome of one stage. It returns only fatal errors.
 func (c *coordinator) runProfile(topic, profile string, stage func() (map[string]int64, error)) (bool, error) {
-	c.logf("Calibration stage %s for topic %s", profile, topic)
+	c.logf("Calibration stage %s for topic %s (~%d%% done)", profile, topic, c.progress())
 	values, err := stage()
 	var pe *profileError
 	switch {
@@ -231,7 +255,7 @@ func (c *coordinator) kafkaStage(ctx context.Context, topic string, confirmed bo
 			if err != nil {
 				return nil, err
 			}
-			c.logf("Kafka trial %v: %.0f records/second", params, eps)
+			c.logf("Kafka trial %v: %.0f records/second (~%d%% done)", params, eps, c.progress())
 			ms = append(ms, KafkaMeasurement{Params: params, EPS: eps})
 		}
 	}
@@ -285,8 +309,9 @@ func (c *coordinator) retryTrial(ctx context.Context, run func() (bool, error)) 
 
 func (c *coordinator) helperSpec(topic string, settings map[string]string, minBytes, maxBytes int) TrialSpec {
 	wire, source := c.cfg.Env.WireTopic(topic)
-	return TrialSpec{ID: c.nextID(), Run: c.cfg.Run, WireTopic: wire, SourceID: source, Settings: settings,
-		PayloadMinBytes: minBytes, PayloadMaxBytes: maxBytes}
+	id := c.nextID()
+	return TrialSpec{ID: id, Run: c.cfg.Run, WireTopic: wire, SourceID: source, Settings: settings,
+		PayloadMinBytes: minBytes, PayloadMaxBytes: maxBytes, Progress: c.progress()}
 }
 
 // withTrials runs body with a helper trial and, when upSettings is not nil,
@@ -533,7 +558,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 				if err != nil {
 					return err
 				}
-				c.logf("UDP rate %d datagrams/second with %d workers: achieved %.0f, loss-free %v", rate, c.o.UDP.InitialWorkers, achieved, lossFree)
+				c.logf("UDP rate %d datagrams/second with %d workers: achieved %.0f, loss-free %v (~%d%% done)", rate, c.o.UDP.InitialWorkers, achieved, lossFree, c.progress())
 				sweep = append(sweep, RateMeasurement{Rate: rate, Achieved: achieved, LossFree: lossFree})
 				if !lossFree {
 					break
@@ -569,7 +594,7 @@ func (c *coordinator) udpStage(ctx context.Context, topic string, legacy map[str
 		if err != nil {
 			return nil, err
 		}
-		c.logf("UDP %d workers at %d datagrams/second: achieved %.0f, loss-free %v", w, rate, m.Achieved, m.LossFree)
+		c.logf("UDP %d workers at %d datagrams/second: achieved %.0f, loss-free %v (~%d%% done)", w, rate, m.Achieved, m.LossFree, c.progress())
 		workers = append(workers, m)
 	}
 	chosen, err := SelectWorkers(workers, c.o.UDP.WorkerTiePreference)

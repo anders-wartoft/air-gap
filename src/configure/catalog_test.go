@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"sitia.nu/airgap/src/filter"
 	"sitia.nu/airgap/src/internal/tcpack"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/udpauth"
@@ -80,6 +81,17 @@ func scanStrings(t *testing.T, dir string, funcs []string, cases bool) map[strin
 
 var camelKey = regexp.MustCompile(`^[a-z][A-Za-z0-9-]*$`)
 var envSuffix = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+func TestDeliverFilterExampleMatchesRuntime(t *testing.T) {
+	st := Find("upstream").Setting("deliverFilter")
+	f, err := filter.NewFilter(st.Sample)
+	if err != nil {
+		t.Fatalf("wizard example %q is not a valid deliverFilter: %v", st.Sample, err)
+	}
+	if !f.Check(1) || f.Check(2) || !f.Check(3) {
+		t.Fatal("wizard example does not deliver the documented odd positions")
+	}
+}
 
 type parserSource struct {
 	component  string
