@@ -87,6 +87,7 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
             mkdir "$trial"
             echo "Kafka calibration: upstream=$poll downstream=$batch repetition=$repetition/$repeats $(calibration_progress)"
             if ! AIRGAP_TEST_LOG_DIR="$trial" TC52_BIN_DIR="$work" TC52_LOAD_BIN="$work/airgap-load" \
+                TC52_MACHINE_METADATA_FILE="$results/machines.json" \
                 TC52_PROTOCOLS=tcp TC52_TCP_ACK_MODE=0 TC52_TCP_ACK_MAX_IN_FLIGHT=256 \
                 TC52_ACK_COMPARISON=0 TC52_PACING_COMPARISON=0 TC52_KAFKA_POLL_SIZE="$poll" \
                 TC52_BATCH_SIZE="$batch" TC52_DURATION="$duration" TC52_WARMUP="$warmup" \
@@ -115,6 +116,7 @@ for (( repetition=1; repetition<=repeats; repetition++ )); do
                     mkdir "$trial"
                     echo "Confirmed TCP calibration: upstream=$poll downstream=$batch tcpAckMode=$ack window=$ack_window repetition=$repetition/$repeats $(calibration_progress)"
                     if ! AIRGAP_TEST_LOG_DIR="$trial" TC52_BIN_DIR="$work" TC52_LOAD_BIN="$work/airgap-load" \
+                        TC52_MACHINE_METADATA_FILE="$results/machines.json" \
                         TC52_PROTOCOLS=tcp TC52_TCP_ACK_MODE="$ack" TC52_TCP_ACK_MAX_IN_FLIGHT="$ack_window" \
                         TC52_ACK_COMPARISON=0 TC52_PACING_COMPARISON=0 TC52_KAFKA_POLL_SIZE="$poll" \
                         TC52_BATCH_SIZE="$batch" TC52_DURATION="$duration" TC52_WARMUP="$warmup" \
@@ -137,5 +139,6 @@ cp "$results/confirmed/confirmed.properties" "$results/confirmed/ack-comparison.
 unset AIRGAP_UPSTREAM_KAFKA_CHANNEL_BUFFER_SIZE AIRGAP_DOWNSTREAM_BATCH_SIZE AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS
 airgap_load_kafka_calibration "$results"
 airgap_load_ack_calibration "$results"
-python3 "$HERE/lib/calibration-file.py" save "$results/calibration.json"
+AIRGAP_CALIBRATION_MACHINES_FILE="$results/machines.json" \
+    python3 "$HERE/lib/calibration-file.py" save "$results/calibration.json"
 echo "Kafka calibration: $(calibration_progress)"

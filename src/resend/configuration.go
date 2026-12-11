@@ -80,11 +80,11 @@ type Stats struct {
 
 func defaultConfiguration() TransferConfiguration {
 	config := TransferConfiguration{}
-	config.id = "Resend"
+	config.id = "resend-1"
 	config.logLevel = "INFO"
 	config.logFileName = ""
 	config.limit = "all" // default: no limit
-	config.logStatistics = 0
+	config.logStatistics = 60
 	config.payloadSize = 1400            // default MTU (1500-protocol.HEADER_SIZE and some)
 	config.from = "1970-01-01T00:00:00Z" // default: read from the beginning of time
 	config.to = ""                       // default: read until the time this application started

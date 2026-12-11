@@ -50,6 +50,7 @@ class BatchRunnerTests(unittest.TestCase):
             'printf "batchSize=32\\n" > "$1/downstream.properties"\n'
             'printf "kafkaChannelBufferSize=512\\nbatchSize=32\\ntcpAckMode=64\\ntcpAckMaxInFlight=1024\\n" > "$1/confirmed.properties"\n'
             'echo "Kafka calibration trial progress"\n'
+            'printf \'{"upstream":{"hostname":"u-host","cores":20},"downstream":{"hostname":"d-host","cores":8}}\\n\' > "$1/machines.json"\n'
         )
         (self.runner / "calibrate-test-udp.sh").write_text(
             'printf "preflight\\n" >> pacing-calls\n'
@@ -226,6 +227,9 @@ class BatchRunnerTests(unittest.TestCase):
         path = self.root / "tuning/calibration.json"
         document = json.loads(path.read_text())
         self.assertEqual(document["confirmedTcp"]["tcpAckMaxInFlight"], 1024)
+        self.assertEqual(document["meta"]["upstream"]["cores"], 20)
+        self.assertEqual(document["meta"]["downstream"]["cores"], 8)
+        self.assertTrue(document["meta"]["UTC"].endswith("Z"))
         document["legacyTcp"]["kafkaChannelBufferSize"] = 64
         document["confirmedTcp"]["tcpAckMode"] = 128
         document["udp"]["numWorkers"] = 2

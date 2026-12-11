@@ -13,6 +13,14 @@ Each entry carries:
 
 If a cell is blank it means the spreadsheet left that cell blank.
 
+Current-feature reconciliation: **2026-12-11**, against the 0.2.4-SNAPSHOT
+implementation, release notes, and test definitions. Coverage references
+identify existing tests, not a claim that those tests were rerun for this
+documentation update. REQ-61 through REQ-63 cover configuration generation,
+combined calibration, and startup/error visibility. REQ-57 distinguishes the
+shipped authenticated-UDP profile from its still-unfulfilled security targets;
+REQ-58's unattended provisioning lifecycle remains pending.
+
 ---
 
 ## REQ-1 — Deliver to the existing receiver API
@@ -421,7 +429,9 @@ upstream warns at startup when it is not.
 * Implemented in: 0.1.2-SNAPSHOT
 * Covered by: TC-5
 * Notes: 0.1.2-SNAPSHOT ships env-var overrides for upstream and downstream.
-  Resend overrides tested later.
+  Resend overrides tested later. REQ-61 adds interactive generation for
+  upstream, downstream, resend, create, and dedup, including explicit empty
+  environment overrides for the Go components.
 
 ## REQ-23 — logrotate / SIGHUP
 
@@ -480,6 +490,9 @@ upstream warns at startup when it is not.
 
 * Implemented in: 0.1.4-SNAPSHOT
 * Covered by: TC-4
+
+REQ-63 additionally requires grouped effective startup settings and console
+visibility for fatal exits when Go applications log to a file.
 
 ## REQ-30 — Compression
 
@@ -650,6 +663,13 @@ five seconds; shutdown must continue to close idle connections promptly.
 >
 > Mutual authentication, session-key exchange, replay protection, and key
 > lifecycle requirements are specified in REQ-57.
+
+* Notes: The legacy unauthenticated UDP encryption/key-exchange path has been
+  removed. Current encrypted UDP uses explicit `udpAuthEnabled` configuration.
+  Active legacy encryption settings or nonempty legacy key paths are rejected;
+  `encryption=false`, empty legacy key paths, and a zero legacy key-rotation
+  interval remain accepted as inert compatibility settings. TC-60 covers the
+  current encrypted path; it does not establish full REQ-57 compliance.
 
 ## REQ-49 — SO_RXQ_OVFL kernel drop counter
 
@@ -1083,6 +1103,10 @@ logs for export, or change application exit behavior merely because OTel mode
 is enabled. Once a record has been written to the selected stream or file,
 shipping and retention are outside air-gap's responsibility.
 
+The format-independent FATAL stderr echo required by REQ-63 is an explicit
+exception to file-only output. It does not change the primary file's encoding
+or create a second integrity-chain event.
+
 Write or encoding failures must be reported explicitly through the existing
 logging/error path. They must not be represented as successful OTLP events and
 must not recursively loop forever.
@@ -1092,8 +1116,8 @@ must not recursively loop forever.
 Existing log-level filtering must apply before encoding: filtered events must
 not produce empty envelopes. Concurrent writers must produce complete,
 non-interleaved JSON lines, with no lost or duplicated application event caused
-by the formatter. The output order must be the order in which the logging
-framework accepts records for writing.
+by the formatter in the primary destination. The output order must be the
+order in which the logging framework accepts records for writing.
 
 Third-party library messages routed through the application's configured logger
 must use the selected format. Direct output written outside the application
@@ -1307,6 +1331,22 @@ query. The test must retain altered-body, altered-hash, and
 altered-signature indices as negative controls. Timestamp and severity
 mutations must also be retained as negative controls.
 
+### REQ-52.13 — Restricted log-file permissions
+
+* Implemented in: 0.2.4-SNAPSHOT
+* Covered by: Go logging test `TestSetLogFileUsesRestrictedPermissions` and Java
+  `LogFilePermissionsTest`; supplied packaging and Log4j configuration.
+
+Go applications must create log files with mode 0640 and newly needed parent
+directories with permissions no broader than 0750. Opening an existing regular
+log file must apply mode 0640, including when reopening after rotation. Failure
+to create, open, or set the required file permissions must be reported.
+
+Packaged systemd services must use `UMask=0027`. Supplied Java rolling-file
+configuration must request `rw-r-----` permissions. These defaults do not
+repair permissions on existing parent directories or replace deployment
+ownership and access-control checks.
+
 ## REQ-53 — Graceful upgrade of legacy gap records
 
 > After dedup is upgraded from a version that wrote gap records in the legacy
@@ -1464,7 +1504,12 @@ Acceptance criteria:
 > downstream must support multiple independently authorized upstreams. The
 > protocol must work over a one-way diode and must not depend on a return path.
 
-* Status: **Proposed; implementation and testcase coverage pending**.
+* Status: **Partially implemented; shipped profile differs from the original
+  target below**.
+* Implemented subset in: 0.2.4-SNAPSHOT
+* Covered by: TC-60 and unit tests in `src/udpauth`, `src/internal/udpauthrt`,
+  upstream, downstream, and resend. This is subset coverage, not acceptance
+  of every criterion below.
 * Scope: Upstream-to-downstream UDP data and protocol messages. TCP and Kafka
   security are unchanged.
 * Relationship: This refines the UDP crypto profile in REQ-48. Existing
@@ -1472,6 +1517,51 @@ Acceptance criteria:
   authenticated encryption is required. REQ-58 adds CA-issued identities and
   preprovisioned recipient certificates as an explicit trust option; it does
   not turn CA trust into exact-key pinning or vice versa.
+
+### Shipped profile and remaining acceptance gaps
+
+The following describes the current implementation, not fulfillment of the
+stronger target in REQ-57.01 through REQ-57.09:
+
+1. Authenticated UDP is opt-in on upstream, resend, and downstream, defaulting
+   to disabled. An authenticated listener rejects legacy data and exchanges.
+   The sender's full certificate subject DN is its identity; downstream
+   requires an explicit CA or exact-leaf-certificate pin trust mode. Pin mode
+   additionally requires a sender-DN allowlist. Sender DNs are not bound to
+   permitted Kafka `sourceId` values.
+   The sender encrypts to a provisioned recipient certificate; a one-way link
+   cannot prove recipient availability or possession of its private key.
+2. Traffic-key exchange uses RFC 9180 **HPKE Auth mode**, with
+   DHKEM(P-256, HKDF-SHA-256), HKDF-SHA-256, and AES-256-GCM, using non-CA P-256
+   leaf certificates permitting key agreement. Event fragments use
+   AES-256-GCM. This is not the externally signed HPKE base-mode exchange
+   required by REQ-57.02 and REQ-57.09; those criteria must not be marked
+   satisfied by the current implementation.
+3. STATUS is explicitly unauthenticated and unencrypted, size- and
+   rate-limited, labelled unauthenticated downstream, and confined to the
+   configured STATUS/internal topic. It must not change trust, keys, or data
+   routing. This differs from REQ-57.03's authenticated-control target.
+4. There is no UDP packet replay filter. Kafka deduplication can mitigate
+   duplicate events but does not fulfill REQ-57.05's protocol replay-window
+   criteria. Authentication does not establish exactly-once delivery.
+5. Directory-based certificate selection, reload, rotation, CA/CRL and pin
+   trust handling are implemented. Configurable expiry-age allowances can
+   admit expired leaf certificates with warnings, so strict validity must
+   not be assumed. Private keys currently support unencrypted PKCS#8 or SEC1
+   PEM; encrypted private keys are rejected. Permission warnings do not
+   establish REQ-58's encrypted-storage lifecycle.
+6. `airgap-cert-subject CERTIFICATE` supplies a correctly escaped RFC 4514
+   subject DN for provisioning; DN extraction is not trust verification.
+   TC-60 exercises real authenticated delivery, rejection of legacy and
+   untrusted senders, CA and pin modes, resend, and fixed/calibrated throughput.
+   Unit tests cover additional certificate, session, and malformed-input cases.
+   TC-60 does not itself cover rotation, expiry, imports, CRLs, or packet loss.
+
+The detailed target below remains pending wherever it differs from this
+snapshot; this update does not waive its security review or acceptance gates.
+See the [UDP profile](../../docs/UDP-Sender-Authentication.md) for wire and
+operational details. Draft features described there are not implementation
+evidence; in particular, encrypted-key support is not shipped.
 
 ### REQ-57.01 — Peer identity and authorization
 
@@ -1724,13 +1814,19 @@ Acceptance criteria:
 > not guarantee uninterrupted operation after compromise, clock failure, or
 > a cryptographic vulnerability.
 
-* Status: **Proposed; implementation and testcase coverage pending**.
+* Status: **Proposed lifecycle; not implemented as a complete requirement**.
 * Scope: Certificate provisioning and lifecycle for CA-based TCP TLS and
   authenticated UDP under REQ-57. Existing pinned TCP behavior under REQ-51,
   Kafka security, and explicitly configured plaintext operation are unchanged.
 * Notes: CA trust authenticates credentials, not unsigned plaintext events.
   UDP session establishment and packet authentication remain subject to
   REQ-57; no return channel across the diode may be assumed.
+* Current boundary: Authenticated UDP already supports provisioned CA/pin
+  directories, CRLs, and selection/rotation among installed certificates
+  (REQ-57). This does not provide the provisioning command, upstream issuing
+  intermediates, automatic local leaf issuance/renewal, or encrypted/hardware
+  private-key storage required below. TC-60 and certificate unit tests must
+  not be represented as five-year unattended lifecycle acceptance.
 
 ### REQ-58.01 — Provisioning command and trust hierarchy
 
@@ -1940,3 +2036,327 @@ Acceptance criteria:
 These checks do not prove that live Kafka buffers or unrelated processes
 fit every memory budget. Reclamation cannot free live or non-Go allocations;
 adequate fetch bounds and memory sizing remain necessary.
+
+## REQ-61 — Interactive configuration generation and calibration import
+
+> Operators must be able to generate mutually compatible component
+> configurations, retain earlier generations, and use successful calibration
+> measurements as editable defaults without applying failed measurements.
+
+* Status: **Implemented**.
+* Implemented in: 0.2.4-SNAPSHOT
+* Covered by: TC-61; unit tests in `src/configure`, `src/cmd/airgap-configure`,
+  and the component configuration-catalog tests.
+* Related: REQ-22, REQ-57, REQ-62, and REQ-63.
+
+### REQ-61.01 — Guided settings and compatibility
+
+1. `airgap-configure [--minimal] [DIRECTORY]`, defaulting to `./tmp`, must
+   require an existing readable/writable directory and reject an inaccessible
+   directory before prompting rather than create it.
+2. The utility must explain settings and defaults for upstream, resend,
+   downstream, create, and dedup. Enter accepts the offered default; invalid
+   values must be reported and offered for correction. Conditional settings
+   must follow the selected transport and security mode.
+3. Shared settings must be asked once and applied to the relevant components.
+   Compatibility checks must cover transport/ACK choices, UDP identities and
+   trust settings, receiver capacities, upstream/resend source identity,
+   dedup subscriptions to downstream output, and the dedup/create gap topic.
+   Role-specific differences must remain possible. Confirmed mismatches must
+   be corrected before writing; unverifiable routing must produce a warning.
+4. Fresh configurations must offer nonempty component-named identifiers:
+   instance IDs `upstream-1`, `downstream-1`, and `resend-1`; Kafka group IDs
+   `upstream-1`, `resend-1`, and `create-1`; and Kafka client ID `downstream-1`.
+   Empty saved identifiers must receive the same prompt defaults. Nonempty
+   saved identifiers and explicitly configured statistics intervals must
+   remain unchanged. Upstream/downstream/resend statistics default to 60
+   seconds, with explicit zero still disabling them.
+
+### REQ-61.02 — Generations, precedence, and safe persistence
+
+1. Defaults must come from each component's highest existing generated
+   generation, even when component generation numbers differ. An unreadable
+   or malformed selected file must fail explicitly, not cause fallback to an
+   older generation.
+2. When selected environment and properties files disagree, environment
+   values take precedence according to the component's override semantics.
+   Report disagreements without exposing secrets.
+3. A completed session must write nine files using one new generation number:
+   upstream, resend, downstream, and create each in `.properties` and `.env`
+   form, plus `dedup-N.env`. The number is one above the highest existing
+   matching generation, or 1 for an empty directory.
+4. Generated files must have mode 0600 and must not overwrite existing files.
+   Aborting the questionnaire writes no files. A write failure must report
+   the error and clean up only files created by that attempt, reporting any
+   cleanup failure.
+
+### REQ-61.03 — Formats, inactive settings, and minimal output
+
+1. Each generated Go-component properties or environment file must be usable
+   independently. Environment files must use assignments accepted by bash and
+   systemd `EnvironmentFile=`, quoting representable values correctly and
+   reporting unrepresentable values.
+2. Inactive conditional settings must remain recoverable using
+   `# airgap-configure: key=value` comments, without activating them in the
+   application. Preserve dedup's supported Kafka pass-through entries.
+3. Both formats must group and order settings like the corresponding startup
+   summary under REQ-63. Prompt order need not match output order.
+4. `--minimal` must omit active and preserved settings equal to their defaults
+   and omit empty section headings. Retain the empty-override opt-in and
+   dedup Kafka pass-through entries; a later run must recover effective values.
+5. Generated Go environment files must set
+   `AIRGAP_<COMPONENT>_EMPTY_ENV_OVERRIDES=true`, allowing an explicitly empty
+   environment value to replace a properties value. Installations without
+   that opt-in retain their previous empty-value behavior; ordinary parameter
+   validation still applies.
+
+### REQ-61.04 — Calibration defaults
+
+1. The interactive `calibration.file` prompt must accept validated version-1
+   and version-2 results, including partial results. Select the applicable
+   source topic and legacy TCP, confirmed TCP, or UDP profile according to the
+   chosen transport and ACK mode.
+2. Only successful profiles may supply tuning defaults. Failed/skipped
+   profiles must produce warnings and leave existing/default settings intact,
+   even when a failed profile contains diagnostic `values` and `events`.
+   Imported defaults remain editable.
+3. Invalid files must produce actionable errors and allow another path or
+   continuation without import. A first run without calibration may proceed
+   with defaults and a warning.
+
+### REQ-61.05 — Native validation and coverage boundary
+
+After saving, the utility must run the Go components' startup parameter checks
+against both generated formats in isolated subprocesses, without starting
+services. Inherited `AIRGAP_` variables must not contaminate those checks.
+Validation failures must identify the file, exit nonzero, and explicitly state
+that files were saved rather than claim nothing was written.
+
+The utility must explain that checks run on the current machine, may
+open/create configured log or output files, and do not test network
+connectivity. Dedup receives wizard validation only, with that limitation
+reported explicitly.
+
+TC-61 verifies generations, permissions, minimal output, and real delivery
+using generated upstream properties and downstream environment settings.
+It does not launch dedup. Unit tests cover import, compatibility, quoting,
+inactive-setting round trips, native-check behavior, and startup/output order.
+
+## REQ-62 — Combined Kafka/UDP calibration and diagnostic results
+
+> Operators must be able to measure their installation, observe calibration
+> progress, resume successful stages after interruption, and inspect the best
+> measured run even when a profile fails.
+
+* Status: **Implemented**.
+* Implemented in: 0.2.4-SNAPSHOT
+* Covered by: TC-62; unit tests in `src/calibration`, upstream/downstream
+  calibration tests, and `src/configure/calibration_test.go`.
+* Related: REQ-61; operational guidance in
+  [UDP calibration](../../docs/UDP-Sender-Authentication.md#calibration-options)
+  and the [test environment](../env/README.md).
+
+### REQ-62.01 — Roles, stage order, and safety boundary
+
+1. `upstream --calibrate [PROPERTIES] [--options=FILE] [--output=FILE]` must
+   coordinate trials with `downstream --calibrate [PROPERTIES]
+   [--options=FILE]`. For each selected topic, stages run in order:
+   `legacyTcp`, `confirmedTcp`, then `udp`. No single-stage mode is provided.
+2. Trials must use the installation's Kafka connections, routing, and
+   applicable TLS settings without rewriting its configuration files. A
+   configured TCP TLS failure must not trigger plaintext fallback.
+3. UDP must use the successful legacy TCP profile's Kafka poll and downstream
+   batch settings, compare downstream worker counts, and finish with real
+   Kafka-to-UDP-to-Kafka verification. If legacy TCP fails, UDP must be skipped
+   with a reason; confirmed TCP remains a separately measured profile.
+4. UDP calibration must warn that authentication, encryption, and compression
+   overhead are not measured. Its recommendations are not a production
+   capacity or zero-loss guarantee for authenticated/encrypted workloads.
+5. Calibration must warn that it writes synthetic records to configured
+   topics and can advance the configured consumer group's offsets. It is not
+   a side-effect-free production probe.
+
+### REQ-62.02 — Options and temporary helper control
+
+1. JSON options must configure candidate values, topics, durations, drain
+   periods, and helper connection/reconnection limits. Unknown fields,
+   unsupported arguments, invalid values, and conflicting shared options
+   must fail explicitly. The helper must reject `--output`.
+2. Missing helpers and disconnected trials must be subject to the configured
+   timeouts, with actionable errors rather than an indefinite wait.
+3. The helper's control connection, default TCP 1236, is unauthenticated.
+   Documentation must restrict it to a trusted isolated network and explain
+   removing temporary firewall/container exposure after calibration.
+   Normal non-calibration operation must not open this control listener.
+4. The helper must stop on successful completion and identify upstream as the
+   result-file owner. No separate downstream calibration result is required.
+   The two-machine test launchers must document persistent host results and
+   the temporary control and TCP/UDP data-port exposure.
+
+### REQ-62.03 — Verified measurements and recommendation selection
+
+1. Trials must verify received logical records downstream, not infer delivery
+   from successful send calls alone. A slow Kafka trial must continue while
+   delivery progresses; the configured no-progress drain deadline determines
+   a missing-record failure.
+2. Kafka selection must compare repeated median verified throughput and
+   prefer smaller settings within the configured near-best tolerance.
+   Confirmed TCP must measure ACK modes and in-flight windows independently
+   of the legacy TCP winner.
+3. The UDP rate sweep must find loss-free measurements before the first
+   lossy step and apply the configured safety margin. Worker selection must
+   use loss-free runs, treating throughput within 1% as tied and applying the
+   configured worker preference (fewer by default).
+4. Missing records in final end-to-end verification must fail the UDP
+   profile. Lossy diagnostic settings must never be labelled successful
+   recommendations merely because they were the best available run.
+
+### REQ-62.04 — Progress and trial diagnostics
+
+Both upstream and downstream trial-start messages must include an approximate
+percentage and run-wide elapsed time. The percentage uses started trials
+against the estimated total implied by topics/options, with reused successful
+work included; it remains below 100 while trials run. Retries may put the
+estimate ahead of actual completed work.
+
+After at least three completed trials, messages must include approximate time
+remaining based on elapsed time per completed trial. Retries must not count as
+extra completed work, and skipped/reused work must be excluded from remaining
+steps. Downstream displays the timing snapshot supplied by upstream.
+
+Trial warnings/errors from upstream and warnings from downstream must be
+forwarded to calibration console diagnostics with severity, so ACK, Kafka,
+and resource-pressure failures are not hidden by a final missing-record count.
+
+### REQ-62.05 — Complete and partial result ownership
+
+1. Upstream alone must persist the result, as version-2 JSON with a `topics`
+   object containing all three profile names for each selected source topic.
+   Each profile must have `status` equal to `success`, `failed`, or `skipped`.
+   Success requires valid `values`; failed/skipped profiles require a nonempty
+   `reason`.
+2. A complete result requires every selected profile to succeed. Complete
+   output defaults to `./tmp/calibration.json`. Incomplete runs must exit
+   nonzero and write the corresponding `.partial.json`, preserving any
+   existing complete output.
+3. Writes must replace files atomically with mode 0600. A fully successful
+   run must remove its obsolete partial checkpoint.
+4. New results/checkpoints must include informational `meta.UTC` with the first
+   run's UTC timestamp ending in `Z`, and separate `upstream`/`downstream`
+   machine objects. Each endpoint must report its own instance ID, hostname,
+   configured interface/IP, version/build, OS/architecture, processor model,
+   logical CPU count (`cores`), readable RAM in GiB (`RAM`), and exact total
+   RAM bytes (`ramBytes`). Hardware collection must support Linux and macOS.
+   CPU/RAM values describe the process/OS view, not physical core counts or
+   container quotas. Downstream details must travel over the helper handshake;
+   older helpers without metadata must produce a warning, not fail calibration.
+   Prefer the configured
+   interface's IPv4 address, falling back to IPv6; unavailable hostname/IP
+   information must be omitted with a warning, not fabricated. Resume must
+   preserve metadata, not reset creation time. Metadata must not influence
+   tuning or be treated as an installation fingerprint. Readers must still
+   accept existing files without metadata and older flat string metadata.
+   Machine fields must be strings except positive integer `cores`/`ramBytes`.
+
+The batch runner's version-1 `--save-calibration` output must also include
+metadata: `UTC` save time, separate upstream/downstream container machine
+snapshots collected during the Kafka preflight, and generator. The launching
+machine's details belong in `runner`, never substituted for missing endpoint
+data. Failed hardware/endpoint collection must warn and omit unavailable data.
+Hostname resolution must prefer a usable non-loopback IPv4 address, then IPv6;
+lookup failure must warn and omit unavailable information rather than prevent
+saving measurements. Both schema versions must remain importable with or
+without metadata, and the batch loader must preserve supplied metadata.
+
+### REQ-62.06 — Checkpoints and resume
+
+Successful profiles must be checkpointed before starting the next stage.
+On the next invocation, upstream must validate the partial file beside the
+requested output and reuse only successful profiles for the selected topics.
+Failed/skipped profiles must be retried; a helper connection failure must
+preserve earlier successes. A checkpoint-write failure must stop calibration.
+
+An invalid checkpoint must stop startup without overwriting it. Reuse assumes
+the same installation; no installation fingerprint is checked. Operators must
+be told to move the partial file aside after installation/test-setting changes
+to force fresh measurements. A complete output file alone must not trigger
+automatic reuse.
+
+### REQ-62.07 — Failed-profile best-run diagnostics
+
+When a usable measurement exists, a failed TCP or UDP profile must retain the
+best observed run's `values` and:
+
+```json
+"events": {
+  "sent": 100000,
+  "failed": 1,
+  "percent": 0.001
+}
+```
+
+`sent` counts logical records actually produced/sent in that run, not intended
+records, UDP datagrams, or totals across trials. `failed` counts those not
+verified downstream by the measurement deadline; it does not prove permanent
+loss. `percent` must equal `100 * failed / sent`.
+
+Best means lowest missing-record percentage, then highest verified throughput.
+UDP diagnostics must describe the failed phase (rate sweep, worker comparison,
+or final end-to-end check), not substitute an earlier successful phase.
+Probe records, incomplete measurements, and rebalanced Kafka attempts must
+not contaminate these counts. Failures before a usable measurement must not
+fabricate diagnostic values or counts.
+
+These profiles remain failed and cause a nonzero outcome. REQ-61 import and
+checkpoint resume must never apply/reuse them as successes. Parsers must reject
+unknown/duplicate keys, unsupported statuses, invalid profile values, and
+counts inconsistent with the status or percentage calculation.
+
+TC-62 verifies stage order, real delivery, unchanged installation files, TLS
+failure without fallback, option conflicts, helper timeouts, and argument
+rejection. Unit tests additionally cover progress/ETA, atomic persistence,
+resume, malformed checkpoints, failed-run selection/counts, and safe import.
+Neither test category certifies a particular Wi-Fi link or production load.
+
+## REQ-63 — Grouped effective startup settings and visible fatal exits
+
+> Operators must be able to find related effective settings together and see
+> a fatal termination reason without having to discover the configured log file.
+
+* Status: **Implemented**.
+* Implemented in: 0.2.4-SNAPSHOT
+* Covered by: upstream/downstream `TestGroupedStartupConfiguration`,
+  `src/configure` test `TestGeneratedSettingsMatchStartupSections`, and logging
+  tests `TestLogConfigurationOptionsShowsEffectiveValues` and
+  `TestFatalConsoleOutput`.
+* Related: REQ-22, REQ-29, REQ-52, and REQ-61.
+
+Acceptance criteria:
+
+1. Upstream, downstream, resend, create, and gaps must emit their effective
+   startup settings in applicable named groups, placing related transport,
+   Kafka/TLS, delivery/filtering, buffer/memory, recovery, UDP-security, and
+   logging settings together. Upstream/downstream calibration must use the
+   same summaries.
+2. Logging settings must include level/file/statistics and applicable format,
+   hashing, chaining, signing-certificate/key paths, signer identity, and EKU.
+   Paths and public settings may be shown; private keys, passwords, and other
+   secret values must not be printed.
+3. Per-setting parsing and override traces must be DEBUG, while the final
+   effective summary remains INFO. Grouping must not change override
+   precedence, validation, warnings/errors, or effective values. When file
+   logging is configured, the summary may be written there rather than to
+   the terminal.
+4. Generated upstream/downstream/resend/create properties and environment
+   files must use the same applicable groups and order as their summaries,
+   including shared logging settings. This does not impose that layout on
+   dedup or change questionnaire order.
+5. Across applications using the shared Go logger, a FATAL exit while file
+   logging is active must write the fatal record to the configured file and
+   echo a readable reason exactly once to stderr. Console-only logging must
+   not gain a duplicate. This applies to `Fatal`, `Fatalf`, `Log(FATAL, ...)`,
+   and `Panicf`; existing exit behavior must be preserved.
+6. The stderr echo must not change structured file encoding or produce a
+   second hash-chain/signature event. Nonfatal file records must not be
+   mirrored by this mechanism. Supplied Java dedup Log4j configurations
+   already provide console appenders; this Go mechanism does not replace them.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/calibration"
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/protocol"
 	"sitia.nu/airgap/src/udp"
@@ -126,6 +127,9 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 	if err != nil {
 		return err
 	}
+	if len(resume.Meta) == 0 {
+		resume.Meta = calibrationMetadata(conf, logf)
+	}
 	if resume.Complete() {
 		return saveCalibrationResult(resume, a.output, nil, logf)
 	}
@@ -170,6 +174,13 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 		}
 		return saveCalibrationResult(res, a.output, err, logf)
 	}
+	if _, preserved := resume.Meta["downstream"]; !preserved {
+		if machine := client.Machine(); len(machine) > 0 {
+			resume.Meta["downstream"] = machine
+		} else {
+			logf("WARNING: calibration helper did not report downstream machine metadata")
+		}
+	}
 	env := &calibrationEnv{conf: conf, props: props, exe: exe, kafka: kafkaOpts, o: client.Options(), log: logf}
 	defer env.close()
 	res, err := calibration.Calibrate(ctx, calibration.CoordinatorConfig{
@@ -194,6 +205,13 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 	}
 	cancel()
 	return saveCalibrationResult(res, a.output, err, logf)
+}
+
+func calibrationMetadata(conf TransferConfiguration, logf func(string, ...any)) calibrationmeta.Metadata {
+	return calibrationmeta.Metadata{
+		"UTC":      time.Now().UTC().Format(time.RFC3339),
+		"upstream": calibration.MachineMetadata(conf.id, conf.nic, BuildNumber, logf),
+	}
 }
 
 func readCalibrationResume(output string, topics []string, logf func(string, ...any)) (*calibration.Result, error) {

@@ -354,6 +354,20 @@ cases use standalone projects and their case-specific requirements.
 
 ## CI batch runs and machine-readable results
 
+Calibration files written by `--save-calibration` include a `meta` object with
+UTC creation time (`UTC`, ending in `Z`), separate `upstream` and `downstream`
+machine objects captured from the Kafka preflight containers, and `generator`.
+Each machine includes processor model, logical `cores`, readable `RAM` in GiB,
+numeric `ramBytes`, hostname, OS, and architecture when available. RAM is the
+OS-visible total, not a container's memory quota; CPU counts are logical, not
+physical cores. A separate `runner` object describes the launching machine.
+Its IP is resolved from the runner's hostname,
+preferring a non-loopback IPv4 address, then IPv6; unavailable information
+produces a warning and is omitted. This describes the machine running the
+batch, not the endpoint containers. Missing endpoint details are never filled
+with runner hardware. Older files without metadata or with flat string
+metadata remain supported, and metadata does not change imported tuning.
+
 Use `run-testcases.sh` for one case, a comma-separated selection, ranges, or
 all available cases. It continues after testcase failures:
 

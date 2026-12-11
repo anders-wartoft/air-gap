@@ -10,11 +10,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 // Calibration holds the recommendations from upstream --calibrate.
 type Calibration struct {
 	SchemaVersion int
+	Meta          calibrationmeta.Metadata
 	topics        map[string]*calibrationTopic
 }
 
@@ -230,12 +233,14 @@ func ParseCalibration(data []byte) (*Calibration, error) {
 	}
 	names := []profileName{legacyTCP, confirmedTCP, udpProfile}
 	c := &Calibration{SchemaVersion: head.SchemaVersion, topics: map[string]*calibrationTopic{}}
+	var metadata json.RawMessage
 	switch head.SchemaVersion {
 	case 1:
-		m, err := strictObject(data, "schemaVersion", "legacyTcp", "confirmedTcp", "udp")
+		m, err := strictObject(data, "schemaVersion", "meta", "legacyTcp", "confirmedTcp", "udp")
 		if err != nil {
 			return nil, fmt.Errorf("calibration file: %w", err)
 		}
+		metadata = m["meta"]
 		t := &calibrationTopic{profiles: map[profileName]*profile{}}
 		for _, n := range names {
 			raw, ok := m[string(n)]
@@ -245,10 +250,11 @@ func ParseCalibration(data []byte) (*Calibration, error) {
 		}
 		c.topics[""] = t
 	case 2:
-		m, err := strictObject(data, "schemaVersion", "topics")
+		m, err := strictObject(data, "schemaVersion", "meta", "topics")
 		if err != nil {
 			return nil, fmt.Errorf("calibration file: %w", err)
 		}
+		metadata = m["meta"]
 		var topics map[string]json.RawMessage
 		if err := json.Unmarshal(m["topics"], &topics); err != nil || len(topics) == 0 {
 			return nil, errors.New("calibration file: topics must be a non-empty object")
@@ -269,6 +275,12 @@ func ParseCalibration(data []byte) (*Calibration, error) {
 		}
 	default:
 		return nil, fmt.Errorf("calibration file: unsupported schemaVersion %d", head.SchemaVersion)
+	}
+	if metadata != nil {
+		var err error
+		if c.Meta, err = calibrationmeta.Parse(metadata); err != nil {
+			return nil, fmt.Errorf("calibration file: %w", err)
+		}
 	}
 	return c, nil
 }

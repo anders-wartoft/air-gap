@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 // ProtocolVersion is the calibration control protocol version.
@@ -78,6 +80,7 @@ type Response struct {
 	Destination string                     `json:"destination,omitempty"`
 	Partitions  int32                      `json:"partitions,omitempty"`
 	Count       *Count                     `json:"count,omitempty"`
+	Machine     calibrationmeta.Metadata   `json:"machine,omitempty"`
 }
 
 // RunningTrial is a downstream trial process started by a Launcher.

@@ -18,6 +18,62 @@ const calibrationV2 = `{"schemaVersion":2,"topics":{
          "confirmedTcp":{"status":"success","values":{"kafkaChannelBufferSize":512,"batchSize":32,"tcpAckMode":128,"tcpAckMaxInFlight":256}},
          "udp":{"status":"skipped","reason":"not selected"}}}}`
 
+func TestCalibrationMetadata(t *testing.T) {
+	for name, document := range map[string]string{"version1": calibrationV1, "version2": calibrationV2} {
+		t.Run(name, func(t *testing.T) {
+			testCalibrationMetadata(t, document)
+		})
+	}
+}
+
+func testCalibrationMetadata(t *testing.T, document string) {
+	t.Helper()
+	withMeta := func(meta string) []byte {
+		return []byte(strings.Replace(document, `{`, `{"meta":`+meta+`,`, 1))
+	}
+	c, err := ParseCalibration(withMeta(`{"created":"2026-12-11T10:33:43Z","hostname":"upstream-1","ip":"192.0.2.10","id":"measured-elsewhere","note":"lab"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Meta["hostname"] != "upstream-1" || c.Meta["note"] != "lab" {
+		t.Fatalf("metadata = %v", c.Meta)
+	}
+	v := defaults(t)
+	if _, err := c.Apply(c.TopicNames()[0], v); err != nil {
+		t.Fatal(err)
+	}
+	expected := "12000"
+	if c.SchemaVersion == 1 {
+		expected = "40000"
+	}
+	if v["upstream"]["id"] != "upstream-1" || v["upstream"]["udpPacingDatagramsPerSecond"] != expected {
+		t.Fatal("informational metadata changed imported settings")
+	}
+	for _, meta := range []string{
+		`null`, `[]`, `"host"`, `{"hostname":1}`, `{"hostname":null}`, `{"hostname":"a","hostname":"b"}`,
+		`{"upstream":null}`, `{"downstream":"host"}`, `{"upstream":{"cores":0}}`,
+		`{"upstream":{"cores":true}}`, `{"downstream":{"cores":2.5}}`,
+		`{"upstream":{"ramBytes":"64GB"}}`, `{"downstream":{"RAM":64}}`,
+		`{"upstream":{"processor":null}}`, `{"upstream":{"cores":8,"cores":16}}`,
+	} {
+		if _, err := ParseCalibration(withMeta(meta)); err == nil {
+			t.Errorf("accepted invalid metadata %s", meta)
+		}
+	}
+	nested, err := ParseCalibration(withMeta(`{"UTC":"2026-12-11T10:33:43Z","upstream":{"processor":"Sender CPU","RAM":"64.00 GiB","ramBytes":68719476736,"cores":20},"downstream":{"processor":"Receiver CPU","cores":8}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested.Meta["UTC"] != "2026-12-11T10:33:43Z" {
+		t.Fatalf("missing grouped metadata: %v", nested.Meta)
+	}
+	imported := defaults(t)
+	if _, err := nested.Apply(nested.TopicNames()[0], imported); err != nil ||
+		imported["upstream"]["udpPacingDatagramsPerSecond"] != expected {
+		t.Fatalf("grouped metadata changed tuning: %v, %v", imported, err)
+	}
+}
+
 func TestParseCalibrationV1(t *testing.T) {
 	c, err := ParseCalibration([]byte(calibrationV1))
 	if err != nil {

@@ -216,6 +216,15 @@ func settingValidator(st *Setting) func(string) error {
 func (s *session) askSetting(c *Component, st *Setting) error {
 	ref := Ref{Component: c.Name, Key: st.Key}
 	def := s.values[c.Name][st.Key]
+	if def == "" {
+		switch st.Key {
+		case "id", "groupID", "clientId":
+			def = st.Suggest
+			if def == "" {
+				def = st.Default
+			}
+		}
+	}
 	inherited := false
 	if st.SuggestFrom != nil {
 		if s.inheritedDefaults == nil {

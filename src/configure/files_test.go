@@ -22,7 +22,7 @@ func TestLoadEmptyDirectoryStartsAtGenerationOne(t *testing.T) {
 	if loaded.Next != 1 {
 		t.Fatalf("Next = %d", loaded.Next)
 	}
-	if loaded.Values["upstream"]["id"] != "default_upstream" || loaded.Values["dedup"]["GAP_TOPIC"] != "gaps" {
+	if loaded.Values["upstream"]["id"] != "upstream-1" || loaded.Values["dedup"]["GAP_TOPIC"] != "gaps" {
 		t.Fatalf("defaults not loaded: %v", loaded.Values["upstream"]["id"])
 	}
 }

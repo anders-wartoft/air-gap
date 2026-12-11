@@ -3,12 +3,15 @@ package calibration
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"sitia.nu/airgap/src/configure"
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 func successfulResult() *Result {
@@ -64,6 +67,53 @@ func TestWriteCompleteResultRoundTripsThroughConfigure(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
 		t.Fatalf("temporary files left behind: %v", entries)
+	}
+}
+
+func TestMetadataSurvivesPersistenceAndResume(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			r := successfulResult()
+			r.Meta = calibrationmeta.Metadata{
+				"created": "2026-12-11T10:33:43Z", "hostname": "upstream-1",
+				"ip": "192.0.2.10", "id": "sender-1", "interface": "eth1",
+				"version": "test-version", "build": "test-build", "os": "linux", "arch": "arm64",
+				"upstream":   calibrationmeta.Metadata{"processor": "Upstream CPU", "cores": json.Number("20"), "ramBytes": json.Number("68719476736"), "RAM": "64.00 GiB"},
+				"downstream": calibrationmeta.Metadata{"processor": "Downstream CPU", "cores": json.Number("8")},
+			}
+			if partial {
+				r.SetFailed("logs", UDP, "loss")
+			}
+			path, err := r.Write(filepath.Join(t.TempDir(), "calibration.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imported, err := configure.ParseCalibration(data)
+			if err != nil || !reflect.DeepEqual(imported.Meta, r.Meta) {
+				t.Fatalf("metadata lost on import: %v, %v", imported, err)
+			}
+			checkpoint, err := ParseResult(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumed := NewResult([]string{"logs"})
+			resumed.ReuseSuccesses(checkpoint)
+			if !reflect.DeepEqual(resumed.Meta, r.Meta) {
+				t.Fatalf("metadata changed on resume: %v", resumed.Meta)
+			}
+			resumed.Meta["hostname"] = "changed"
+			if checkpoint.Meta["hostname"] != "upstream-1" {
+				t.Fatal("resuming aliased the checkpoint metadata")
+			}
+			resumed.Meta["upstream"].(calibrationmeta.Metadata)["processor"] = "changed"
+			if checkpoint.Meta["upstream"].(calibrationmeta.Metadata)["processor"] != "Upstream CPU" {
+				t.Fatal("resuming aliased nested machine metadata")
+			}
+		})
 	}
 }
 

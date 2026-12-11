@@ -2,8 +2,33 @@
 
 ## 0.2.4-SNAPSHOT
 
+### Calibration metadata and configuration defaults
+
+- Batch-runner `--save-calibration` output now also includes UTC creation
+  time, runner hostname/IP, OS/architecture, and generator metadata. Version-1
+  files with metadata work with both the batch loader and configure import.
+- Upstream calibration results and partial checkpoints now include `meta`:
+  `UTC` creation time and separate `upstream`/`downstream` machine details:
+  ID, hostname, configured interface/IP, version/build, OS/architecture,
+  processor, logical `cores`, readable `RAM`, and exact numeric `ramBytes`.
+  Downstream reports its own details over the helper connection. Batch files
+  collect both endpoint containers and keep runner details under `runner`,
+  never substituting runner hardware for unavailable endpoint information.
+  RAM describes OS-visible total memory, not container quotas.
+  Resume preserves the original metadata.
+  Configure and the batch loader still accept older files without metadata.
+- Default instance IDs are now `upstream-1`, `downstream-1`, and `resend-1`.
+  The wizard also offers component-named Kafka group IDs, including `create-1`,
+  and `downstream-1` for the Kafka client ID, including when a saved ID is empty.
+  Nonempty saved IDs are preserved.
+- Upstream, downstream, and resend default to statistics every 60 seconds;
+  explicit `logStatistics=0` still disables them. Existing minimal files
+  that omitted the previous default inherit the new defaults.
+
 ### Startup configuration logging
 
+- TC-39 checks the effective instance ID in each configured application log,
+  rather than Docker console output, matching grouped startup logging.
 - Upstream, downstream, create, resend, and gaps now group their effective
   startup settings by purpose, with logging and log-integrity settings together.
   Upstream and downstream calibration use the same grouped summaries.

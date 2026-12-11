@@ -579,6 +579,7 @@ for id in "${IDS[@]}"; do
             overview "  Kafka calibration: FAILED; see kafka-calibration/preflight.log"
             exit 2
         fi
+        export AIRGAP_CALIBRATION_MACHINES_FILE="$calibration_run/results/machines.json"
         calibration_elapsed=$(( $(date +%s) - calibration_start_epoch ))
         message="Kafka calibration: completed in $(format_duration "$calibration_elapsed") (${calibration_elapsed}s)"
         echo "$message"

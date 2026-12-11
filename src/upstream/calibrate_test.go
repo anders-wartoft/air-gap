@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"sitia.nu/airgap/src/calibration"
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 func TestCalibrationArguments(t *testing.T) {
@@ -90,6 +93,68 @@ func TestCalibrateConnectionFailurePreservesSuccessfulProfiles(t *testing.T) {
 	restored, err := readCalibrationResume(output, []string{"transfer"}, func(string, ...any) {})
 	if err != nil || restored.Profile("transfer", calibration.LegacyTCP).Status != calibration.StatusSucceeded {
 		t.Fatalf("save discarded prior success: %v", err)
+	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	machine, ok := restored.Meta["upstream"].(calibrationmeta.Metadata)
+	if !ok || machine["hostname"] != hostname || machine["id"] != "test" {
+		t.Fatalf("missing metadata in failed calibration output: %v", restored.Meta)
+	}
+}
+
+func TestCalibrationMetadataUsesConfiguredInterface(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range interfaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(addrs) == 0 {
+			continue
+		}
+		var messages []string
+		start := time.Now().UTC().Truncate(time.Second)
+		meta := calibrationMetadata(TransferConfiguration{id: "sender-2", nic: iface.Name}, func(format string, args ...any) {
+			messages = append(messages, fmt.Sprintf(format, args...))
+		})
+		utc, ok := meta["UTC"].(string)
+		created, err := time.Parse(time.RFC3339, utc)
+		if !ok || err != nil || created.Before(start) || created.After(time.Now()) || !strings.HasSuffix(utc, "Z") {
+			t.Fatalf("invalid UTC creation time: %q, %v", utc, err)
+		}
+		machine := meta["upstream"].(calibrationmeta.Metadata)
+		ipText, _ := machine["ip"].(string)
+		ip := net.ParseIP(ipText)
+		if machine["cores"] == nil || machine["ramBytes"] == nil || machine["processor"] == nil {
+			t.Fatalf("missing hardware metadata: %v", meta)
+		}
+		found := false
+		for _, addr := range addrs {
+			if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.Equal(ip) {
+				found = true
+			}
+		}
+		if !found || len(messages) != 0 || machine["id"] != "sender-2" || machine["interface"] != iface.Name {
+			t.Fatalf("metadata did not use configured interface: %v; warnings: %v", meta, messages)
+		}
+		return
+	}
+	t.Fatal("no local interface with an IP address")
+}
+
+func TestCalibrationMetadataWarnsWhenInterfaceIsUnavailable(t *testing.T) {
+	var message string
+	meta := calibrationMetadata(TransferConfiguration{id: "test", nic: "airgap-nonexistent-interface"}, func(format string, args ...any) {
+		message = fmt.Sprintf(format, args...)
+	})
+	machine := meta["upstream"].(calibrationmeta.Metadata)
+	if machine["ip"] != nil || !strings.Contains(message, "WARNING") || !strings.Contains(message, "airgap-nonexistent-interface") {
+		t.Fatalf("missing explicit metadata warning: %v, %s", meta, message)
 	}
 }
 

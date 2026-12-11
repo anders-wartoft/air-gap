@@ -1,4 +1,6 @@
 import importlib.util
+from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -58,6 +60,8 @@ class KafkaCalibrationTests(unittest.TestCase):
             '"total_delivered":10100,"measured_records":10000,"outstanding":0,"p99_latency_ms":25}\\n\' '
             '> "$AIRGAP_TEST_LOG_DIR/tc52.fixture/tcp/summary.json"\n'
             'printf "0\\n" > "$AIRGAP_TEST_LOG_DIR/tc52.fixture/tcp/driver-exit.txt"\n'
+            'printf \'{"upstream":{"hostname":"u-host","cores":20},"downstream":{"hostname":"d-host","cores":8}}\\n\' '
+            '> "$TC52_MACHINE_METADATA_FILE"\n'
         )
         binaries = self.root / "stubs"
         binaries.mkdir()
@@ -87,6 +91,9 @@ class KafkaCalibrationTests(unittest.TestCase):
         confirmed = next(line for line in result.stdout.splitlines() if line.startswith("Confirmed TCP calibration:"))
         self.assertIn("20,0% Kafka calibration complete", confirmed)
         self.assertTrue((self.root / "results/calibration.json").is_file())
+        meta = json.loads((self.root / "results/calibration.json").read_text())["meta"]
+        self.assertEqual(meta["upstream"]["cores"], 20)
+        self.assertEqual(meta["downstream"]["hostname"], "d-host")
 
     def test_failed_trial_is_not_counted_as_complete(self):
         result = self.run_progress_calibration(fail_trial=2, repeats="1", modes="32")
@@ -274,7 +281,7 @@ class KafkaCalibrationTests(unittest.TestCase):
         confirmed = ok(kafkaChannelBufferSize=512, batchSize=128, tcpAckMode=32, tcpAckMaxInFlight=256)
         udp = ok(datagramsPerSecond=10000, bytesPerSecond=14000000, burstDatagrams=32, numWorkers=2)
         failed = dict(status="failed", reason="records were missing")
-        document = dict(schemaVersion=2, topics={
+        document = dict(schemaVersion=2, meta=dict(created="2026-12-11T10:33:43Z", hostname="upstream-1"), topics={
             "b": dict(legacyTcp=legacy, confirmedTcp=confirmed, udp=udp),
             "a": dict(legacyTcp=failed, confirmedTcp=confirmed, udp=udp),
             # Byte ordering puts "B" before "a" and "b".
@@ -285,11 +292,21 @@ class KafkaCalibrationTests(unittest.TestCase):
         kafka_only = calibration_file.load(path)
         self.assertIsNone(kafka_only["udp"])
         self.assertEqual(kafka_only["legacyTcp"], legacy["values"])
+        self.assertEqual(kafka_only["meta"], document["meta"])
         command = subprocess.run(["python3", str(HERE / "lib/calibration-file.py"), "load", str(path), "1"],
                                  capture_output=True, text=True, timeout=10)
         self.assertEqual(command.returncode, 0, command.stderr)
         self.assertEqual(command.stdout.strip(), "32 128 512 128 32 256 10000 14000000 32 2")
         self.assertIn("topic b", command.stderr)
+        for invalid in (None, [], "host", {"hostname": 1}, {"hostname": None}):
+            with self.subTest(meta=invalid):
+                document["meta"] = invalid
+                path.write_text(json.dumps(document))
+                with self.assertRaisesRegex(ValueError, "meta"):
+                    calibration_file.load(path, True)
+        del document["meta"]
+        path.write_text(json.dumps(document))
+        self.assertEqual(calibration_file.load(path, True)["udp"], udp["values"])
         document["topics"]["b"]["udp"] = failed
         path.write_text(json.dumps(document))
         with self.assertRaisesRegex(ValueError, "no topic"):
@@ -322,9 +339,134 @@ class KafkaCalibrationTests(unittest.TestCase):
         calibration_file.save(path, environment)
         document = calibration_file.load(path, True)
         self.assertEqual(document["udp"]["bytesPerSecond"], 3000000000)
+        meta = document["meta"]
+        created = datetime.fromisoformat(meta["UTC"].replace("Z", "+00:00"))
+        self.assertTrue(meta["UTC"].endswith("Z"))
+        self.assertLess(abs((datetime.now(timezone.utc) - created).total_seconds()), 10)
+        runner = meta["runner"]
+        self.assertTrue(runner["hostname"])
+        self.assertTrue(runner["os"])
+        self.assertTrue(runner["arch"])
+        self.assertGreater(runner["cores"], 0)
+        self.assertGreater(runner["ramBytes"], 0)
+        self.assertTrue(runner["processor"])
+        command = subprocess.run(["python3", str(HERE / "lib/calibration-file.py"), "load", str(path), "1"],
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(command.stdout.strip(), "32 128 512 128 32 256 10000 3000000000 32 2")
+        for invalid in (None, [], {"created": 123}, {"hostname": None}):
+            with self.subTest(meta=invalid), self.assertRaisesRegex(ValueError, "meta"):
+                calibration_file.validate(dict(document, meta=invalid))
         document["unexpected"] = 1
         with self.assertRaises(ValueError):
             calibration_file.validate(document)
+
+    def test_batch_metadata_prefers_ipv4_and_reports_lookup_failures(self):
+        def address(ip):
+            return (0, 0, 0, "", (ip, 0))
+        with patch.object(calibration_file.socket, "gethostname", return_value="runner-1"), \
+                patch.object(calibration_file.socket, "getaddrinfo", return_value=[
+                    address("::1"), address("2001:db8::1"), address("192.0.2.10"), address("127.0.0.1")]):
+            meta = calibration_file.batch_metadata()
+        self.assertEqual(meta["runner"]["hostname"], "runner-1")
+        self.assertEqual(meta["runner"]["ip"], "192.0.2.10")
+        with patch.object(calibration_file.socket, "gethostname", return_value="runner-1"), \
+                patch.object(calibration_file.socket, "getaddrinfo", return_value=[address("2001:db8::1")]):
+            self.assertEqual(calibration_file.batch_metadata()["runner"]["ip"], "2001:db8::1")
+        for addresses in ([address("127.0.0.1")], OSError("lookup unavailable")):
+            with self.subTest(addresses=addresses), \
+                    patch.object(calibration_file.socket, "gethostname", return_value="runner-1"), \
+                    patch.object(calibration_file.socket, "getaddrinfo") as lookup, \
+                    patch.object(calibration_file.sys, "stderr", new_callable=io.StringIO) as errors:
+                if isinstance(addresses, OSError):
+                    lookup.side_effect = addresses
+                else:
+                    lookup.return_value = addresses
+                meta = calibration_file.batch_metadata()
+                self.assertNotIn("ip", meta["runner"])
+                self.assertEqual(meta["runner"]["hostname"], "runner-1")
+                self.assertIn("warning", errors.getvalue())
+
+    def test_hardware_metadata_linux_and_macos(self):
+        for system, cpuinfo, processor in (
+            ("Linux", "processor: 0\nmodel name: Lab CPU\n", "Lab CPU"),
+            ("Linux", "processor: 0\nHardware: Lab ARM\n", "Lab ARM"),
+            ("Linux", "processor: 0\nCPU implementer: 0x61\nCPU part: 0x000\n", "ARM implementer 0x61, part 0x000"),
+            ("Darwin", "", "Apple M4"),
+        ):
+            def read_text(path):
+                return "MemFree: 1 kB\nMemTotal: 16777216 kB\n" if str(path) == "/proc/meminfo" else cpuinfo
+            def sysctl(command, **kwargs):
+                self.assertEqual(kwargs["timeout"], 2)
+                return subprocess.CompletedProcess(command, 0, "17179869184\n" if command[-1] == "hw.memsize" else "Apple M4\n")
+            with self.subTest(system=system, processor=processor), \
+                    patch.object(calibration_file.platform, "system", return_value=system), \
+                    patch.object(calibration_file.os, "cpu_count", return_value=10), \
+                    patch.object(calibration_file.Path, "read_text", read_text), \
+                    patch.object(calibration_file.subprocess, "run", side_effect=sysctl):
+                self.assertEqual(calibration_file.hardware_metadata(), {
+                    "cores": 10, "ramBytes": 17179869184, "RAM": "16.00 GiB", "processor": processor,
+                })
+
+    def test_hardware_metadata_warns_and_preserves_available_fields(self):
+        for memory in ("MemTotal: 0 kB", "MemTotal: -1 kB", "MemTotal: 1 MB", "MemFree: 1 kB"):
+            def read_text(path):
+                return memory if str(path) == "/proc/meminfo" else "model name: Lab CPU\n"
+            with self.subTest(memory=memory), \
+                    patch.object(calibration_file.platform, "system", return_value="Linux"), \
+                    patch.object(calibration_file.os, "cpu_count", return_value=2), \
+                    patch.object(calibration_file.Path, "read_text", read_text), \
+                    patch.object(calibration_file.sys, "stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(calibration_file.hardware_metadata(), {"cores": 2, "processor": "Lab CPU"})
+                self.assertIn("ramBytes", errors.getvalue())
+        with patch.object(calibration_file.platform, "system", return_value="Darwin"), \
+                patch.object(calibration_file.os, "cpu_count", return_value=None), \
+                patch.object(calibration_file.subprocess, "run", side_effect=subprocess.TimeoutExpired("sysctl", 2)), \
+                patch.object(calibration_file.sys, "stderr", new_callable=io.StringIO) as errors:
+            self.assertEqual(calibration_file.hardware_metadata(), {})
+            for name in ("cores", "ramBytes", "processor"):
+                self.assertIn(name, errors.getvalue())
+
+    def test_capture_and_save_distinct_endpoint_machines(self):
+        machines_path = self.root / "machines.json"
+        def capture(command, **kwargs):
+            side = command[8]
+            self.assertIn(side, ("upstream", "downstream"))
+            self.assertEqual(command[:3], ["docker", "compose", "-p"])
+            self.assertEqual(kwargs["timeout"], 15)
+            output = (f"{side}-host\nx86_64\n{20 if side == 'upstream' else 8}\n"
+                      "\n__MEMINFO__\nMemTotal: 67108864 kB\n"
+                      f"\n__CPUINFO__\nprocessor: 0\nmodel name: {side} CPU\n")
+            return subprocess.CompletedProcess(command, 0, output)
+        with patch.object(calibration_file.subprocess, "run", side_effect=capture):
+            calibration_file.capture_machines(machines_path, "test-project", "compose.yml")
+        meta = calibration_file.batch_metadata({"AIRGAP_CALIBRATION_MACHINES_FILE": str(machines_path)})
+        self.assertEqual(meta["upstream"]["cores"], 20)
+        self.assertEqual(meta["downstream"]["cores"], 8)
+        self.assertEqual(meta["upstream"]["processor"], "upstream CPU")
+        self.assertEqual(meta["downstream"]["hostname"], "downstream-host")
+        self.assertEqual(meta["upstream"]["RAM"], "64.00 GiB")
+        calibration_file.validate_metadata({"meta": meta})
+        for invalid in (
+            {"upstream": None}, {"downstream": "host"}, {"upstream": {"cores": True}},
+            {"upstream": {"cores": 1.5}}, {"upstream": {"cores": 0}},
+            {"downstream": {"ramBytes": "64GB"}}, {"downstream": {"RAM": 64}},
+        ):
+            with self.subTest(meta=invalid), self.assertRaisesRegex(ValueError, "meta"):
+                calibration_file.validate_metadata({"meta": invalid})
+
+    def test_capture_failure_does_not_substitute_runner_hardware(self):
+        machines_path = self.root / "machines.json"
+        with patch.object(calibration_file.subprocess, "run", side_effect=OSError("Docker unavailable")), \
+                patch.object(calibration_file.sys, "stderr", new_callable=io.StringIO) as errors:
+            calibration_file.capture_machines(machines_path, "test-project", "compose.yml")
+            meta = calibration_file.batch_metadata({"AIRGAP_CALIBRATION_MACHINES_FILE": str(machines_path)})
+            self.assertNotIn("upstream", meta)
+            self.assertNotIn("downstream", meta)
+            self.assertIn("runner", meta)
+            self.assertIn("capturing upstream", errors.getvalue())
+            self.assertIn("capturing downstream", errors.getvalue())
+            self.assertIn("not substituted", errors.getvalue())
 
     def test_ack_table_checks_delivery_and_writes_both_profile_settings(self):
         for mode, name in ((0, "tcp-legacy"), (128, "tcp-confirmed")):

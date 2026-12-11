@@ -359,7 +359,8 @@ The air-gap system provides detailed statistics logging to help you monitor thro
 
 ### Enabling Statistics
 
-To enable statistics logging, configure the `logStatistics` parameter in your upstream or downstream configuration file:
+Upstream, downstream, and resend log statistics every 60 seconds by default.
+To set the interval explicitly, configure `logStatistics`:
 
 ```bash
 logStatistics=60
@@ -370,7 +371,7 @@ This configures the application to log statistics every 60 seconds. Set to `0` t
 You can also override this setting using an environment variable:
 
 ```bash
-export UPSTREAM_LOG_STATISTICS=60
+export AIRGAP_UPSTREAM_LOG_STATISTICS=60
 ```
 
 ### Statistics Fields

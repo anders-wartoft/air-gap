@@ -115,6 +115,7 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 		ReconnectTimeout:   time.Duration(o.Control.ReconnectTimeoutSeconds) * time.Second,
 		Launcher:           launcher,
 		Log:                logf,
+		Machine:            calibration.MachineMetadata(conf.id, conf.nic, BuildNumber, logf),
 	})
 	if err != nil {
 		return fmt.Errorf("calibration helper: %w", err)

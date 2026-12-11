@@ -108,7 +108,7 @@ func DefaultConfiguration() TransferConfiguration {
 	config.sourceID = "default"
 	config.source = "random"
 	config.logLevel = "INFO"
-	config.id = "default_upstream"
+	config.id = "upstream-1"
 	config.transport = "udp"
 	config.logFileName = ""
 	config.translations = make(map[string]string)
@@ -118,7 +118,7 @@ func DefaultConfiguration() TransferConfiguration {
 	}
 	config.eps = -1 // default: no throttle
 	config.udpPacingBurstDatagrams = 32
-	config.logStatistics = 0             // default: no statistics
+	config.logStatistics = 60
 	config.compressWhenLengthExceeds = 0 // default: no compression
 	config.inputFilterTimeout = 100      // default: 100ms regex timeout
 	config.partitionStartValue = 0

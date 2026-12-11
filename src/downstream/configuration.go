@@ -193,13 +193,13 @@ func (c TransferConfiguration) udpWorkers() int {
 func defaultConfiguration() TransferConfiguration {
 	config := TransferConfiguration{}
 	config.logLevel = "INFO"
-	config.id = "default_downstream"
+	config.id = "downstream-1"
 	config.target = "kafka"
 	config.transport = "udp" // default UDP for backward compatibility
 	config.logFileName = ""
 	config.mtu = 0 // default auto
 	config.translations = make(map[string]string)
-	config.logStatistics = 0         // default no logging
+	config.logStatistics = 60
 	config.numReceivers = 10         // legacy worker-count fallback
 	config.channelBufferSize = 16384 // default channel buffer size of 16384 bytes
 	config.batchSize = 32            // default batching of 32 messages

@@ -333,6 +333,10 @@ EOF
         (( SECONDS < deadline )) || { echo "TC-52 upstream did not become ready" >&2; exit 1; }
         sleep 1
     done
+    if [[ -n "${TC52_MACHINE_METADATA_FILE:-}" && ! -s "$TC52_MACHINE_METADATA_FILE" ]]; then
+        python3 "$HERE/lib/calibration-file.py" capture-machines \
+            "$TC52_MACHINE_METADATA_FILE" "$PROJECT" "$HERE/docker-compose.tc52.yml"
+    fi
     if (( ack_mode > 0 )); then
         for role in upstream downstream; do
             grep -Fq "TCP ACK settings: mode=$ack_mode maxInFlight=$TC52_TCP_ACK_MAX_IN_FLIGHT " "$TC52_RESULTS/$role-ready.log" || {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"sitia.nu/airgap/src/configure"
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 // Profile names, in the order the stages run.
@@ -45,6 +46,7 @@ type EventCounts struct {
 
 // Result holds the schema version 2 calibration outcome.
 type Result struct {
+	Meta     calibrationmeta.Metadata
 	topics   []string
 	profiles map[string]map[string]*ProfileResult
 }
@@ -77,6 +79,7 @@ func ParseResult(data []byte) (*Result, error) {
 		return nil, err
 	}
 	r := NewResult(parsed.TopicNames())
+	r.Meta = parsed.Meta.Clone()
 	r.profiles = doc.Topics
 	return r, nil
 }
@@ -87,6 +90,7 @@ func (r *Result) ReuseSuccesses(previous *Result) {
 	if previous == nil {
 		return
 	}
+	r.Meta = previous.Meta.Clone()
 	for _, topic := range r.topics {
 		for _, p := range Profiles {
 			if pr := previous.Profile(topic, p); pr.Status == StatusSucceeded {
@@ -200,8 +204,9 @@ func (r *Result) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		SchemaVersion int                                  `json:"schemaVersion"`
+		Meta          calibrationmeta.Metadata             `json:"meta,omitempty"`
 		Topics        map[string]map[string]*ProfileResult `json:"topics"`
-	}{2, topics})
+	}{SchemaVersion: 2, Meta: r.Meta, Topics: topics})
 }
 
 // PartialPath is where an incomplete result is written instead of output.

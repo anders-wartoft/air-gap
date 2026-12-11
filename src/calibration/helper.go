@@ -9,6 +9,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 // HelperConfig configures the downstream calibration helper.
@@ -18,6 +20,7 @@ type HelperConfig struct {
 	ReconnectTimeout   time.Duration
 	Launcher           Launcher
 	Log                func(format string, args ...any)
+	Machine            calibrationmeta.Metadata
 }
 
 type helperTrial struct {
@@ -207,7 +210,7 @@ func (h *helper) handle(req Request) (Response, func(), bool) {
 		}
 		h.opts = merged
 		h.mu.Unlock()
-		return Response{OK: true, Options: h.cfg.Options.Shared()}, nil, false
+		return Response{OK: true, Options: h.cfg.Options.Shared(), Machine: h.cfg.Machine}, nil, false
 	case "start":
 		if req.Trial == nil {
 			return Response{Error: "missing trial"}, nil, false

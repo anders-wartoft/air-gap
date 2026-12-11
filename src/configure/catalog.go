@@ -637,11 +637,11 @@ const kafkaKeyHelp = "Local PEM private-key file matching the Kafka client certi
 const kafkaCAHelp = "Local PEM bundle of trusted CA certificates used to verify Kafka broker certificates. Broker certificates must be valid for their advertised DNS names or IP addresses (SAN) and serverAuth. Configure this together with certFile and keyFile; this implementation does not support a CA-only Kafka TLS configuration. Leave all three empty for plaintext Kafka."
 const kafkaPasswordHelp = "Local text file containing the passphrase for the encrypted Kafka private key. Enter the filename, never the password itself; for example /etc/stream/certs/client.key.pwd. Restrict it to the service account. Leave empty only when no encrypted client key is used."
 
-func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest, inheritFrom string) []Setting {
+func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest, inheritFrom, groupSuggest string) []Setting {
 	return []Setting{
 		setting("bootstrapServers", "", "Kafka bootstrap addresses as host:port[,host:port], without http:// or kafka://. Use the source cluster for upstream/resend. Each advertised broker address must be reachable; typically 9092 is plaintext and 9093 is TLS, but ask the Kafka administrator.", active(activeIf), suggestFrom(inheritFrom, "bootstrapServers"), check(validBootstrapServers), sample("kafka:9092")),
 		setting("topic", "", "Source Kafka topic or comma-separated topic list. Existing records are allowed. Leave empty only when selecting topics with topicPattern; empty does not mean that the Kafka topic must contain no data.", suggest(topicSuggest), suggestFrom(inheritFrom, "topic"), sample("transfer")),
-		setting("groupID", "", "Kafka consumer group name used to track reader offsets. Coordinate groups with existing deployments to avoid unexpectedly resuming from another reader's committed offsets.", active(activeIf), sample("airgap-source")),
+		setting("groupID", "", "Kafka consumer group name used to track reader offsets. Coordinate groups with existing deployments to avoid unexpectedly resuming from another reader's committed offsets.", active(activeIf), suggest(groupSuggest), sample("airgap-source")),
 		setting("certFile", "", kafkaCertHelp, active(activeIf), suggestFrom(inheritFrom, "certFile"), sample("/etc/stream/certs/client.crt")),
 		setting("keyFile", "", kafkaKeyHelp, active(activeIf), suggestFrom(inheritFrom, "keyFile"), secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, active(activeIf), suggestFrom(inheritFrom, "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),
@@ -687,7 +687,7 @@ func upstreamComponent() *Component {
 	pinned := all(tls, is("tcpTLSAuthMode", "pinned"))
 	notPinned := all(tls, isNot("tcpTLSAuthMode", "pinned"))
 	s := []Setting{
-		setting("id", "default_upstream", "Instance name used in logs and status messages.", sample("upstream-1")),
+		setting("id", "upstream-1", "Instance name used in logs and status messages.", sample("upstream-2")),
 		setting("source", "random", "Event source: kafka, or random for test traffic.", choices("random", "kafka"), suggest("kafka")),
 		setting("transport", "udp", "Transport to downstream: udp (through a diode) or tcp.", choices("udp", "tcp"), fold),
 		setting("nic", "", "Local network interface connected to the downstream transport, such as eth1 on Linux or en0 on macOS. This is an interface name, not an IP address; it is used for interface/MTU selection.", sample("eth1")),
@@ -695,7 +695,7 @@ func upstreamComponent() *Component {
 		setting("targetPort", "0", "Downstream port to send to.", rng(0, 65535), suggest("1234"), sample("1234")),
 		setting("payloadSize", "auto", "Maximum payload per datagram: auto, or bytes.", rng(0, 65535), autoValue, sample("1400")),
 	}
-	s = append(s, kafkaClientSettings(kafkaOnly, "transfer", "")...)
+	s = append(s, kafkaClientSettings(kafkaOnly, "transfer", "", "upstream-1")...)
 	s = append(s,
 		setting("topicPattern", "", "Optional Go regular expression selecting multiple source topics, such as ^app-.*. Requires sourceIdEnabled=true and an empty topic setting (enter - there). For a single existing topic such as transfer, leave this empty.", check(validRegexp), active(kafkaOnly), sample("^app-.*")),
 		setting("topicTranslations", "", `JSON map renaming topics on the wire, such as {"in":"out"}.`, jsonValue, check(validTranslations)),
@@ -707,7 +707,7 @@ func upstreamComponent() *Component {
 		setting("partitionStartValue", "0", "Deprecated: first Kafka partition number handled by this upstream.", atLeast(0), deprecated, active(kafkaOnly)),
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/upstream.log")),
-		setting("logStatistics", "0", "Seconds between statistics log records; 0 disables them.", rng(0, math.MaxInt32-1)),
+		setting("logStatistics", "60", "Seconds between statistics log records; 0 disables them.", rng(0, math.MaxInt32-1)),
 		setting("eps", "-1", "Maximum events per second; -1 disables throttling. This is an event-rate limit, separate from UDP datagram/byte pacing. Use calibration to choose a sustainable rate.", float, check(validEPS)),
 		setting("compressWhenLengthExceeds", "0", "Compress payloads longer than this many bytes; 0 disables compression.", atLeast(0)),
 		setting("inputFilterRules", "", "Input filter rules file or expression.", sample("/etc/airgap/filter.rules")),
@@ -778,18 +778,18 @@ func (c *Component) withAliasEnv(name, key string) *Component {
 func resendComponent() *Component {
 	always := func(map[string]string) bool { return true }
 	s := []Setting{
-		setting("id", "Resend", "Instance name used in logs.", sample("resend-1")),
+		setting("id", "resend-1", "Instance name used in logs.", sample("resend-2")),
 		setting("nic", "", "Local interface used by resend. Normally this is the same diode-facing interface as upstream, so its answer is offered as the default.", suggestFrom("upstream", "nic"), sample("eth1")),
 		setting("targetIP", "", "Downstream destination IP address or hostname for resent events. Normally use the same receiver as upstream; its answer is offered as the default.", suggestFrom("upstream", "targetIP"), check(validHost), sample("192.0.2.10")),
 		setting("targetPort", "0", "Downstream UDP port to send to.", rng(0, 65535), suggest("1234"), sample("1234")),
 	}
-	s = append(s, kafkaClientSettings(always, "", "upstream")...)
+	s = append(s, kafkaClientSettings(always, "", "upstream", "resend-1")...)
 	s = append(s,
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/resend.log")),
 		setting("limit", "all", "Resend all gaps, or only the first.", choices("all", "first"), fold),
 		setting("resendFileName", "", "Gap file produced by create, listing what to resend.", env("RESULT_FILE_NAME"), sample("/var/lib/airgap/resend.json")),
-		setting("logStatistics", "0", "Seconds between statistics log records; 0 disables them.", atLeast(0)),
+		setting("logStatistics", "60", "Seconds between statistics log records; 0 disables them.", atLeast(0)),
 		setting("from", "1970-01-01T00:00:00Z", "Include resend records from this RFC 3339 timestamp. The default includes all available history; records must still match gaps from the resend file. Specify a timezone, such as Z for UTC.", check(validResendFrom), sample("2026-01-01T00:00:00Z")),
 		setting("to", "", "Include resend records up to this RFC 3339 timestamp. Empty means now, captured once at the start of this resend run, not the from timestamp and not a continually moving cutoff. Enter - to clear a previously configured cutoff.", check(validTimestamp), sample("2026-02-01T00:00:00Z")),
 		setting("payloadSize", "1400", "Maximum payload per datagram: auto, 0, or 500..65459 bytes.", kind(KindInt), autoValue, check(validResendPayload), sample("1200")),
@@ -812,7 +812,7 @@ func downstreamComponent() *Component {
 	pinned := all(tcpOnly, is("tcpTLSAuthMode", "pinned"))
 	notPinned := all(tcpOnly, isNot("tcpTLSAuthMode", "pinned"))
 	s := []Setting{
-		setting("id", "default_downstream", "Instance name used in logs and status messages.", sample("downstream-1")),
+		setting("id", "downstream-1", "Instance name used in logs and status messages.", sample("downstream-2")),
 		setting("transport", "udp", "Transport from upstream: udp or tcp.", choices("udp", "tcp")),
 		setting("target", "kafka", "Delivery target: kafka, cmd (stdout), or null (discard).", choices("kafka", "cmd", "null")),
 		setting("nic", "", "Network interface to listen on.", sample("eth1")),
@@ -820,7 +820,7 @@ func downstreamComponent() *Component {
 		setting("targetPort", "0", "Port to listen on; must match upstream.", rng(0, 65535), suggest("1234"), sample("1234")),
 		setting("mtu", "auto", "MTU of the receiving interface: auto, or bytes.", rng(0, 65535), autoValue, active(udpOnly), sample("1500")),
 		setting("bootstrapServers", "", "Destination Kafka cluster receiving delivered records. Enter host:port[,host:port] without a URL scheme; use addresses reachable from downstream, not the upstream source cluster.", check(validBootstrapServers), sample("kafka:9092")),
-		setting("clientId", "", "Kafka client ID.", sample("downstream-1")),
+		setting("clientId", "", "Kafka client ID.", suggest("downstream-1"), sample("downstream-2")),
 		setting("certFile", "", kafkaCertHelp, sample("/etc/stream/certs/client.crt")),
 		setting("keyFile", "", kafkaKeyHelp, secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, sample("/etc/stream/certs/ca-certificate.crt")),
@@ -832,7 +832,7 @@ func downstreamComponent() *Component {
 		setting("rawDefaultPartitions", "1", "Partitions of automatically created raw topics.", rng(1, math.MaxInt32)),
 		setting("logLevel", "INFO", "Log level.", choices(logLevels...), fold, sample("DEBUG")),
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/downstream.log")),
-		setting("logStatistics", "0", "Seconds between statistics log records (0..60); 0 disables them.", rng(0, 60)),
+		setting("logStatistics", "60", "Seconds between statistics log records (0..60); 0 disables them.", rng(0, 60)),
 		setting("numReceivers", "", "Deprecated: use numWorkers.", atLeast(0), omitEmpty, deprecated, active(udpOnly), sample("5")),
 		setting("numWorkers", "", "UDP worker goroutines; tune with calibration.", atLeast(1), omitEmpty, suggest("10"), active(udpOnly), sample("4")),
 		setting("channelBufferSize", "16384", "Internal channel buffer size.", atLeast(1)),
@@ -874,7 +874,7 @@ func createComponent() *Component {
 		setting("logFileName", "", "Log file; empty logs to the console.", sample("/var/log/airgap/create.log")),
 		setting("bootstrapServers", "", "Kafka cluster containing dedup's gap-report topic. Usually this is downstream's Kafka cluster, so its answer is the default. Enter host:port[,host:port] without a URL scheme.", suggestFrom("downstream", "bootstrapServers"), check(validBootstrapServers), sample("kafka:9092")),
 		setting("topic", "", "Gap topic written by dedup.", suggest("gaps"), sample("gaps")),
-		setting("groupID", "", "Kafka consumer group used by create while collecting gap reports; choose a name reserved for this recovery workflow.", sample("airgap-create")),
+		setting("groupID", "", "Kafka consumer group used by create while collecting gap reports; choose a name reserved for this recovery workflow.", suggest("create-1"), sample("airgap-create")),
 		setting("certFile", "", kafkaCertHelp, suggestFrom("downstream", "certFile"), sample("/etc/stream/certs/client.crt")),
 		setting("keyFile", "", kafkaKeyHelp, suggestFrom("downstream", "keyFile"), secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, suggestFrom("downstream", "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),

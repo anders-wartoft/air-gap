@@ -109,7 +109,7 @@ compose up -d upstream
 wait_for_payload
 for role in upstream downstream; do
     compose logs --no-color "$role" > "$WORK/$role-startup.log"
-    if ! grep -qE 'id: tcp#1$' "$WORK/$role-startup.log"; then
+    if ! grep -qE 'id: tcp#1$' "$WORK/$role.log"; then
         report_check "$role instance ID" "exactly tcp#1" "missing or incorrect value" 1
     fi
 done

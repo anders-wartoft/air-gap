@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 type fakeTrial struct {
@@ -78,6 +80,8 @@ func startHelper(t *testing.T, local Options, first, reconnect time.Duration) *h
 	go func() {
 		h.done <- ServeHelper(ctx, ln, HelperConfig{
 			Options: local, FirstClientTimeout: first, ReconnectTimeout: reconnect, Launcher: h.launcher,
+			Machine: calibrationmeta.Metadata{"hostname": "downstream-host", "processor": "Downstream CPU",
+				"cores": json.Number("8"), "ramBytes": json.Number("34359738368"), "RAM": "32.00 GiB"},
 		})
 	}()
 	return h
@@ -119,6 +123,14 @@ func TestHelperRunsTrialAndFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	machine := c.Machine()
+	if machine["hostname"] != "downstream-host" || machine["cores"] != json.Number("8") {
+		t.Fatalf("downstream machine metadata did not survive hello: %v", machine)
+	}
+	machine["hostname"] = "changed"
+	if c.Machine()["hostname"] != "downstream-host" {
+		t.Fatal("machine getter exposed mutable client metadata")
+	}
 	spec := testSpec
 	left := time.Minute
 	spec.Timing = &TrialTiming{Elapsed: 30 * time.Second, Remaining: &left}

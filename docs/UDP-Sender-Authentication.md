@@ -1014,7 +1014,65 @@ Implementation choices not fixed above:
 ### Calibration result schema
 
 Version 2 has `schemaVersion: 2` and a `topics` object keyed by configured
-source topic name. Each topic has the three profile keys `legacyTcp`,
+source topic name. New upstream results also have an informational `meta`
+object, for example:
+
+```json
+"meta": {
+  "UTC": "2026-12-11T10:33:43Z",
+  "upstream": {
+    "ip": "192.0.2.10",
+    "hostname": "upstream-1",
+    "id": "upstream-1",
+    "interface": "eth1",
+    "version": "0.2.4-SNAPSHOT",
+    "build": "400",
+    "os": "linux",
+    "arch": "amd64",
+    "processor": "Example sender CPU",
+    "RAM": "64.00 GiB",
+    "ramBytes": 68719476736,
+    "cores": 20
+  },
+  "downstream": {
+    "hostname": "downstream-1",
+    "processor": "Example receiver CPU",
+    "RAM": "32.00 GiB",
+    "ramBytes": 34359738368,
+    "cores": 8
+  }
+}
+```
+
+`UTC` is the first run's UTC timestamp, including the `Z` timezone.
+Each endpoint collects its own hardware, ID, hostname, version/build, OS, and
+configured interface/IP. Downstream reports its information in the helper
+handshake; older helpers without it cause a warning, not a failed calibration.
+IPs prefer IPv4 and otherwise use IPv6. In containers these are container IPs,
+not necessarily the host's public address. Unavailable hostname/IP information
+or hardware fields are omitted with a warning rather than fabricated or
+allowed to stop calibration. Linux and macOS hardware queries are supported.
+If Linux ARM exposes no model name, processor type uses its reported
+implementer/part identifiers rather than guessing a marketing name.
+`cores` counts logical CPUs visible to the process, not physical cores.
+`RAM` uses GiB; `ramBytes` is the exact OS-visible total. VM/container values
+may describe the guest/shared kernel rather than physical host capacity and
+do not represent cgroup memory limits or CPU quotas.
+Metadata is retained through checkpoints and resume, is not an installation
+fingerprint, and never changes imported tuning values. Readers accept files
+without `meta` and the older flat string metadata (`created`, `hostname`, etc.).
+New machine objects use strings except for positive integer `cores` and
+`ramBytes`; unknown string fields remain accepted.
+
+The batch runner's version-1 `--save-calibration` files also include `meta`,
+with `UTC`, separately captured `upstream`/`downstream` container information,
+and `generator`. A separate `runner` object describes the machine launching
+the batch; its IP comes from hostname resolution, not an application interface.
+Endpoint snapshots come from the Kafka preflight's running containers.
+Unavailable endpoint information is warned about and omitted, never replaced
+with runner hardware. Both schema versions are accepted by configure.
+
+Each topic has the three profile keys `legacyTcp`,
 `confirmedTcp`, and `udp`. Each profile is one of:
 
 - `{"status":"success","values":{...}}`, with the same recommendation

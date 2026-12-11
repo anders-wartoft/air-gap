@@ -113,6 +113,17 @@ func TestSessionWritesDefaultsOnEnter(t *testing.T) {
 	if readValues(t, dir)["upstream"]["topic"] != "transfer" {
 		t.Fatal("answer not written")
 	}
+	values := readValues(t, dir)
+	for _, component := range []string{"upstream", "downstream", "resend"} {
+		if values[component]["id"] != component+"-1" || values[component]["logStatistics"] != "60" {
+			t.Errorf("%s generated defaults = %v", component, values[component])
+		}
+	}
+	for _, ref := range []Ref{{"upstream", "groupID"}, {"resend", "groupID"}, {"create", "groupID"}, {"downstream", "clientId"}} {
+		if values[ref.Component][ref.Key] != ref.Component+"-1" {
+			t.Errorf("%s generated identifier = %q", ref, values[ref.Component][ref.Key])
+		}
+	}
 }
 
 func TestSessionPreservesDeprecatedPartitionStartWithoutPrompting(t *testing.T) {
@@ -134,6 +145,31 @@ func TestSessionPreservesDeprecatedPartitionStartWithoutPrompting(t *testing.T) 
 		if got := values[component]["partitionStartValue"]; got != want {
 			t.Errorf("%s.partitionStartValue = %q, want preserved %q", component, got, want)
 		}
+	}
+}
+
+func TestSessionOffersDefaultsForEmptyIdentifiers(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "upstream-1.properties", "id=\nsource=kafka\ntopic=transfer\ngroupID=\nlogStatistics=0\n")
+	writeFile(t, dir, "downstream-1.properties", "id=\nclientId=\n")
+	writeFile(t, dir, "resend-1.properties", "id=\ngroupID=\n")
+	writeFile(t, dir, "create-1.properties", "groupID=\n")
+	s := &script{answers: map[string][]string{}}
+	if _, err := Run(dir, Options{}, s.ask, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	values := readValues(t, dir)
+	for _, ref := range []Ref{
+		{"upstream", "id"}, {"downstream", "id"}, {"resend", "id"},
+		{"upstream", "groupID"}, {"resend", "groupID"}, {"create", "groupID"}, {"downstream", "clientId"},
+	} {
+		want := ref.Component + "-1"
+		if !strings.Contains(s.lastPrompt(ref.String()), "["+want+"]") || values[ref.Component][ref.Key] != want {
+			t.Errorf("%s offered %q and wrote %q, want %q", ref, s.lastPrompt(ref.String()), values[ref.Component][ref.Key], want)
+		}
+	}
+	if values["upstream"]["logStatistics"] != "0" {
+		t.Fatal("identifier fallback changed explicitly disabled statistics")
 	}
 }
 
@@ -262,7 +298,11 @@ func TestSessionExplainsAndValidatesLogHash(t *testing.T) {
 
 func TestSessionReloadsAndIncrementsGeneration(t *testing.T) {
 	dir := t.TempDir()
-	first := &script{answers: map[string][]string{"upstream.topic": {"transfer"}, "upstream.id": {"up-a"}, "shared.gapTopic": {"holes"}}}
+	first := &script{answers: map[string][]string{
+		"upstream.topic": {"transfer"}, "upstream.id": {"up-a"}, "shared.gapTopic": {"holes"},
+		"upstream.groupID": {"existing-reader"}, "create.groupID": {"existing-create"},
+		"upstream.logStatistics": {"0"}, "downstream.clientId": {"existing-writer"},
+	}}
 	if _, err := Run(dir, Options{}, first.ask, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +321,10 @@ func TestSessionReloadsAndIncrementsGeneration(t *testing.T) {
 	v := readValues(t, dir)
 	if v["upstream"]["id"] != "up-a" || v["downstream"]["id"] != "down-b" || v["dedup"]["GAP_TOPIC"] != "holes" || v["create"]["topic"] != "holes" {
 		t.Fatalf("values = %q %q %q %q", v["upstream"]["id"], v["downstream"]["id"], v["dedup"]["GAP_TOPIC"], v["create"]["topic"])
+	}
+	if v["upstream"]["groupID"] != "existing-reader" || v["create"]["groupID"] != "existing-create" ||
+		v["upstream"]["logStatistics"] != "0" || v["downstream"]["clientId"] != "existing-writer" {
+		t.Fatal("new suggestions replaced saved identifiers or explicitly disabled statistics")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "upstream-1.properties")); err != nil {
 		t.Fatal("older generation must be kept")

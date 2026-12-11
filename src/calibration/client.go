@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"time"
+
+	"sitia.nu/airgap/src/internal/calibrationmeta"
 )
 
 // ClientConfig configures the upstream side of the control connection.
@@ -32,6 +35,7 @@ type Client struct {
 	conn      net.Conn
 	reader    *bufio.Reader
 	abandoned bool
+	machine   calibrationmeta.Metadata
 }
 
 const anotherClient = "another calibration client"
@@ -51,6 +55,13 @@ func (c *Client) Options() Options {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.opts.clone()
+}
+
+// Machine returns the downstream helper's reported machine information.
+func (c *Client) Machine() calibrationmeta.Metadata {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.machine.Clone()
 }
 
 // dial connects and says hello, retrying until timeout. Errors reported by
@@ -106,6 +117,7 @@ func (c *Client) hello(ctx context.Context, deadline time.Time) error {
 	}
 	conn.SetDeadline(time.Time{})
 	c.conn, c.reader, c.opts = conn, reader, merged
+	c.machine = resp.Machine.Clone()
 	return nil
 }
 
@@ -122,8 +134,13 @@ func exchange(conn net.Conn, reader *bufio.Reader, req Request) (Response, error
 		return Response{}, err
 	}
 	var resp Response
-	if err := json.Unmarshal(line, &resp); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(line)))
+	decoder.UseNumber()
+	if err := decoder.Decode(&resp); err != nil {
 		return Response{}, fmt.Errorf("invalid calibration helper response: %w", err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return Response{}, errors.New("invalid calibration helper response: unexpected data after JSON")
 	}
 	return resp, nil
 }
