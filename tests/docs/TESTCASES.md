@@ -7087,3 +7087,33 @@ cover REQ-62.02 startup port checks without Kafka:
 `go test ./src/downstream -run TestCalibrationTrialRepeatedWarnings` verifies
 that the plaintext TCP and missing-memory-limit warnings appear once across
 trials, including TCP shutdown, while other warnings and errors remain visible.
+
+## TC-64 — UDP encryption without sender certificates
+
+* Covers: REQ-64.
+* Status: **Implemented**. TC-6 remains retired; its legacy protocol must not
+  be restored.
+* Run `bash tests/env/run-testcase.sh 64` for certificate and raw-key delivery
+  and resend through real upstream, downstream, Kafka and resend processes.
+  Run `go test -race ./src/udpauth ./src/configure ./src/internal/udpauthrt`
+  for protocol, key lifecycle and configuration checks. The existing TC-60
+  pinned- and CA-sender process tests cover authenticated-mode regressions.
+
+Checks:
+
+1. Provision a P-256 recipient certificate and matching private key, then run
+   upstream, resend and downstream with encryption-only explicitly enabled.
+   Verify delivery, retransmission, fragmentation and opaque UDP payloads.
+2. Repeat with a pinned raw P-256 public key and matching private key; reject
+   missing, malformed, incompatible and mismatched keys without plaintext
+   fallback. Confirm private material is never copied upstream.
+3. Verify wrong recipient keys, altered ciphertext and malformed key exchanges
+   are rejected. An authenticated-only receiver must reject encryption-only
+   exchanges, and encryption-only mode must not claim sender authentication.
+4. Verify overlapping pre-issued certificates switch only after their
+   `notBefore`, and that one active raw key is rotated using the documented
+   coordinated manual procedure.
+5. Confirm startup warnings describe unauthenticated senders and replay, and
+   existing plaintext and authenticated UDP regression tests still pass.
+
+Post-quantum/hybrid tests are separate future work under draft REQ-65.

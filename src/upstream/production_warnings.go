@@ -45,5 +45,7 @@ func (c TransferConfiguration) WarnProductionConfiguration(phase string) {
 		}
 	} else if !c.udpAuth.Enabled {
 		warn("udpAuthEnabled", false, "UDP transport sends unauthenticated, unencrypted event payloads.")
+	} else if c.udpAuth.Mode == "encryption-only" {
+		warn("udpAuthMode", c.udpAuth.Mode, "UDP senders are not authenticated; anyone with the recipient public key can inject events, and replay is not prevented.")
 	}
 }

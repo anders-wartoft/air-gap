@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -328,6 +329,16 @@ func TestCalibrateCompleteRun(t *testing.T) {
 		got["tcpAckMaxInFlight"] != 512 || got["tcpAckMode"] != 32 {
 		t.Fatalf("confirmed = %v", got)
 	}
+	for key, want := range map[string]float64{"legacyTcpMedianEPS.logs": 1700, "confirmedTcpMedianEPS.logs": 2000} {
+		text, ok := r.Meta[key].(string)
+		if !ok {
+			t.Fatalf("%s missing from metadata: %v", key, r.Meta)
+		}
+		got, err := strconv.ParseFloat(text, 64)
+		if err != nil || math.Abs(got-want) > 1 {
+			t.Fatalf("%s = %q, want approximately %.0f", key, text, want)
+		}
+	}
 	// Loss-free up to 4000 with two workers, minus the 20% margin; one worker
 	// cannot keep up with 3200 datagrams per second.
 	if got := values(r, UDP); got["datagramsPerSecond"] != 3200 || got["bytesPerSecond"] != 3200*1400 ||
@@ -359,6 +370,39 @@ func TestCalibrateCompleteRun(t *testing.T) {
 		if (timing.Remaining != nil) != (i >= 3) {
 			t.Fatalf("trial %d ETA availability = %+v", i+1, timing)
 		}
+	}
+}
+
+func TestKafkaProfileStoresSelectedMedianEPS(t *testing.T) {
+	p := newPipeline(t)
+	p.eps = func(up, _ map[string]string) float64 {
+		if up["kafkaChannelBufferSize"] == "4" {
+			return 9600
+		}
+		return 10000
+	}
+	o := smallOptions(t)
+	o.Kafka.Repetitions = 2
+	c := coordinator{
+		cfg: CoordinatorConfig{Helper: p, Env: p, Run: "median"},
+		o:   o, unit: testUnit, result: NewResult([]string{"logs"}), started: time.Now(),
+	}
+	ok, err := c.runProfile("logs", LegacyTCP, func() (map[string]int64, error) {
+		return c.kafkaStage(context.Background(), "logs", false)
+	})
+	if err != nil || !ok {
+		t.Fatalf("calibration failed: %v", err)
+	}
+	if got := c.result.Profile("logs", LegacyTCP).Values; got["kafkaChannelBufferSize"] != 4 {
+		t.Fatalf("wrong selected profile: %v", got)
+	}
+	text, ok := c.result.Meta["legacyTcpMedianEPS.logs"].(string)
+	if !ok {
+		t.Fatalf("missing selected throughput: %v", c.result.Meta)
+	}
+	eps, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.Abs(eps-9600) > 1 {
+		t.Fatalf("selected median EPS = %q, want approximately 9600 (not 10000)", text)
 	}
 }
 
@@ -463,6 +507,9 @@ func TestCalibrateCheckpointsKafkaBeforeUDPFailure(t *testing.T) {
 	if checkpoint.Profile("logs", LegacyTCP).Status != StatusSucceeded ||
 		checkpoint.Profile("logs", ConfirmedTCP).Status != StatusSucceeded {
 		t.Fatal("successful Kafka stages were not checkpointed")
+	}
+	if checkpoint.Meta["legacyTcpMedianEPS.logs"] == nil || checkpoint.Meta["confirmedTcpMedianEPS.logs"] == nil {
+		t.Fatalf("checkpoint lost successful throughput measurements: %v", checkpoint.Meta)
 	}
 }
 

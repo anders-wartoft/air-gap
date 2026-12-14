@@ -14,6 +14,7 @@ import (
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/properties"
 	"sitia.nu/airgap/src/internal/tcpack"
+	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
 	"sitia.nu/airgap/src/udpauth"
@@ -52,39 +53,40 @@ func configInvalid(setting, value string) logging.Attrs {
 
 // TransferConfiguration struct definition
 type TransferConfiguration struct {
-	id                     string            // unique id for this downstream
-	nic                    string            // network interface card to bind the listener to
-	targetIP               string            // local IP address to listen on
-	targetPort             int               // local port to listen on
-	bootstrapServers       string            // Kafka bootstrap servers to deliver to
-	topic                  string            // default Kafka topic when the message carries none
-	sourceIDEnabled        bool              // interpret four-part IDs as source identities
-	rawTopicPrefix         string            // namespace for source-specific raw topics
-	rawDefaultPartitions   int32             // initial partition count for source-specific raw topics
-	mtu                    uint16            // maximum transmission unit used to size the UDP read buffer
-	target                 string            // delivery target: kafka, file or console
-	transport              string            // Transport protocol: udp or tcp (default: udp)
-	logLevel               string            // log level: DEBUG, INFO, WARN, ERROR, FATAL
-	logFileName            string            // log file name, redirect logging to a file from the console
-	certFile               string            // Certificate to use to communicate with Kafka with TLS
-	keyFile                string            // Key file to use for TLS
-	caFile                 string            // CA file to use for TLS
-	clientID               string            // Kafka client id reported to the broker
-	topicTranslations      string            // topic translations in JSON format
-	translations           map[string]string // map from input topic to output topic
-	logStatistics          int32             //  How often to log statistics in seconds. 0 means no logging
-	numReceivers           int               // Deprecated worker-count fallback for existing configurations.
-	numReceiversConfigured bool
-	numWorkers             int    // UDP workers; zero uses the legacy fallback.
-	channelBufferSize      int    // Size of the channel buffer between UDP receiver and Kafka writer
-	memoryLimitBytes       int64  // Explicit memory budget; zero uses a finite cgroup limit.
-	batchSize              int    // Number of messages to batch together
-	kafkaRetryInterval     int    // milliseconds between transient Kafka startup failures
-	producerCompression    string // Kafka producer compression codec: none, gzip, snappy, lz4 or zstd
-	readBufferMultiplier   uint16 // Multiplier for the read buffer size
-	rcvBufSize             int    // Size of the OS receive buffer for UDP sockets
-	keyPasswordFile        string // File containing the password to decrypt the key file
-	maximumDecompressSize  int    // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
+	id                               string // unique id for this downstream
+	nic                              string // network interface card to bind the listener to
+	targetIP                         string // local IP address to listen on
+	targetPort                       int    // local port to listen on
+	bootstrapServers                 string // Kafka bootstrap servers to deliver to
+	topic                            string // default Kafka topic when the message carries none
+	sourceIDEnabled                  bool   // interpret four-part IDs as source identities
+	rawTopicPrefix                   string // namespace for source-specific raw topics
+	rawDefaultPartitions             int32  // initial partition count for source-specific raw topics
+	mtu                              uint16 // maximum transmission unit used to size the UDP read buffer
+	target                           string // delivery target: kafka, file or console
+	transport                        string // Transport protocol: udp or tcp (default: udp)
+	logLevel                         string // log level: DEBUG, INFO, WARN, ERROR, FATAL
+	logFileName                      string // log file name, redirect logging to a file from the console
+	certFile                         string // Certificate to use to communicate with Kafka with TLS
+	keyFile                          string // Key file to use for TLS
+	caFile                           string // CA file to use for TLS
+	kafkaTLSRequireHybridKeyExchange bool
+	clientID                         string            // Kafka client id reported to the broker
+	topicTranslations                string            // topic translations in JSON format
+	translations                     map[string]string // map from input topic to output topic
+	logStatistics                    int32             //  How often to log statistics in seconds. 0 means no logging
+	numReceivers                     int               // Deprecated worker-count fallback for existing configurations.
+	numReceiversConfigured           bool
+	numWorkers                       int    // UDP workers; zero uses the legacy fallback.
+	channelBufferSize                int    // Size of the channel buffer between UDP receiver and Kafka writer
+	memoryLimitBytes                 int64  // Explicit memory budget; zero uses a finite cgroup limit.
+	batchSize                        int    // Number of messages to batch together
+	kafkaRetryInterval               int    // milliseconds between transient Kafka startup failures
+	producerCompression              string // Kafka producer compression codec: none, gzip, snappy, lz4 or zstd
+	readBufferMultiplier             uint16 // Multiplier for the read buffer size
+	rcvBufSize                       int    // Size of the OS receive buffer for UDP sockets
+	keyPasswordFile                  string // File containing the password to decrypt the key file
+	maximumDecompressSize            int    // maximum number of bytes to decompress before the packet is dropped; -1 means no limit
 	// Security limits - protect the downstream listening port from DoS
 	maxCacheEntries      int // Maximum in-flight fragment-reassembly entries (OOM protection)
 	maxNrMessages        int // Maximum nrMessages value accepted in a single packet
@@ -93,18 +95,19 @@ type TransferConfiguration struct {
 	tcpShutdownTimeoutMs int  // overall TCP shutdown budget in milliseconds
 	enableRxqOvfl        bool // Enable SO_RXQ_OVFL to track socket-level packet drops (has small performance overhead)
 	// TCP TLS settings
-	tcpTLSCertFile          string // server certificate file for TCP TLS
-	tcpTLSKeyFile           string // server private key file for TCP TLS
-	tcpTLSKeyPasswordFile   string // password file for encrypted TCP TLS key
-	tcpTLSCAFile            string // CA certificate to verify client certs (mTLS)
-	tcpTLSClientAuth        string // client auth mode: "none" (default), "allow", "require"
-	tcpTLSClientCNRegex     string // regex to match client Common Name (used with allow/require)
-	tcpTLSCipherSuites      string // TLS protocol policy: empty or "TLS1.3" = TLS 1.3 only; comma-separated TLS 1.2 cipher names = TLS 1.2 with those suites
-	tcpTLSAuthMode          string // TCP peer authentication mode: "ca" (default, CA-issued certificates) or "pinned" (exact SHA-256 public-key fingerprints, no CA)
-	tcpTLSTrustedKeysDir    string // directory with JSON trust entries for pinned mode; holds the public keys of the upstream clients we accept
-	tcpTLSAutomaticRotation bool   // allow installing a new client pin presented by an already authenticated peer (default false)
-	tcpTLSPinIdleSeconds    int    // deactivate unused overlapping pins in memory after this many idle seconds; 0 (default) disables aging
-	udpAuth                 udpauth.Settings
+	tcpTLSCertFile                 string // server certificate file for TCP TLS
+	tcpTLSKeyFile                  string // server private key file for TCP TLS
+	tcpTLSKeyPasswordFile          string // password file for encrypted TCP TLS key
+	tcpTLSCAFile                   string // CA certificate to verify client certs (mTLS)
+	tcpTLSClientAuth               string // client auth mode: "none" (default), "allow", "require"
+	tcpTLSClientCNRegex            string // regex to match client Common Name (used with allow/require)
+	tcpTLSCipherSuites             string // TLS protocol policy: empty or "TLS1.3" = TLS 1.3 only; comma-separated TLS 1.2 cipher names = TLS 1.2 with those suites
+	tcpTLSRequireHybridKeyExchange bool   // require X25519MLKEM768 for TCP TLS
+	tcpTLSAuthMode                 string // TCP peer authentication mode: "ca" (default, CA-issued certificates) or "pinned" (exact SHA-256 public-key fingerprints, no CA)
+	tcpTLSTrustedKeysDir           string // directory with JSON trust entries for pinned mode; holds the public keys of the upstream clients we accept
+	tcpTLSAutomaticRotation        bool   // allow installing a new client pin presented by an already authenticated peer (default false)
+	tcpTLSPinIdleSeconds           int    // deactivate unused overlapping pins in memory after this many idle seconds; 0 (default) disables aging
+	udpAuth                        udpauth.Settings
 }
 
 // Builder pattern setters for TransferConfiguration
@@ -369,6 +372,11 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 		case "caFile":
 			result.caFile = value
 			Logger.Debugf(configStr(logging.EventConfigParse, "caFile", value), "caFile: %s", value)
+		case "kafkaTLSRequireHybridKeyExchange":
+			result.kafkaTLSRequireHybridKeyExchange, err = kafka.ParseHybridKeyExchange(value)
+			if err != nil {
+				return result, err
+			}
 		case "topicTranslations":
 			// Json like {"inputTopic1":"outputTopic1","inputTopic2":"outputTopic2"}
 			result.topicTranslations = value
@@ -535,6 +543,11 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 		case "tcpTLSCipherSuites":
 			result.tcpTLSCipherSuites = value
 			Logger.Debugf(configStr(logging.EventConfigParse, "tcpTLSCipherSuites", value), "tcpTLSCipherSuites: %s", value)
+		case "tcpTLSRequireHybridKeyExchange":
+			if value != "true" && value != "false" {
+				return result, fmt.Errorf("invalid tcpTLSRequireHybridKeyExchange; expected true or false")
+			}
+			result.tcpTLSRequireHybridKeyExchange = value == "true"
 		case "tcpTLSAuthMode":
 			result.tcpTLSAuthMode = value
 		case "tcpTLSTrustedKeysDir":
@@ -564,9 +577,14 @@ func readConfigurationFile(fileName string, result TransferConfiguration, strict
 }
 
 func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
+	prefix := "AIRGAP_DOWNSTREAM_"
+	hybrid, err := kafka.HybridKeyExchangeFromEnvironment(config.kafkaTLSRequireHybridKeyExchange, prefix+"KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE")
+	if err != nil {
+		Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", ""), err)
+	}
+	config.kafkaTLSRequireHybridKeyExchange = hybrid
 	Logger.Info(logging.Event(logging.EventConfigOverride), "Checking configuration from environment variables...")
 
-	prefix := "AIRGAP_DOWNSTREAM_"
 	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
 		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
 	}
@@ -956,6 +974,12 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		), "Overriding tcpTLSCipherSuites with environment variable: "+prefix+"TCP_TLS_CIPHER_SUITES with value: "+v)
 		config.tcpTLSCipherSuites = v
 	}
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_REQUIRE_HYBRID_KEY_EXCHANGE"); ok {
+		if v != "true" && v != "false" {
+			Logger.Fatal(configInvalid("tcpTLSRequireHybridKeyExchange", v), "invalid TCP_TLS_REQUIRE_HYBRID_KEY_EXCHANGE; expected true or false")
+		}
+		config.tcpTLSRequireHybridKeyExchange = v == "true"
+	}
 	return config
 }
 
@@ -992,6 +1016,7 @@ func logConfiguration(config TransferConfiguration) {
 			Logger.Infof(configStr(logging.EventConfigApplied, "tcpTLSClientCNRegex", config.tcpTLSClientCNRegex), "  tcpTLSClientCNRegex: %s", config.tcpTLSClientCNRegex)
 		}
 		Logger.Infof(configStr(logging.EventConfigApplied, "tcpTLSAuthMode", config.tcpTLSAuthMode), "  tcpTLSAuthMode: %s", config.tcpTLSAuthMode)
+		Logger.Infof(configBool(logging.EventConfigApplied, "tcpTLSRequireHybridKeyExchange", config.tcpTLSRequireHybridKeyExchange), "  tcpTLSRequireHybridKeyExchange: %t", config.tcpTLSRequireHybridKeyExchange)
 		Logger.Infof(configBool(logging.EventConfigApplied, "tcpTLSAutomaticRotation", config.tcpTLSAutomaticRotation), "  tcpTLSAutomaticRotation: %t", config.tcpTLSAutomaticRotation)
 		Logger.Infof(configInt(logging.EventConfigApplied, "tcpTLSPinIdleSeconds", int64(config.tcpTLSPinIdleSeconds)), "  tcpTLSPinIdleSeconds: %d", config.tcpTLSPinIdleSeconds)
 		Logger.Infof(configStr(logging.EventConfigApplied, "tcpTLSTrustedKeysDir", config.tcpTLSTrustedKeysDir), "  tcpTLSTrustedKeysDir: %s", config.tcpTLSTrustedKeysDir)
@@ -1021,6 +1046,7 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configStr(logging.EventConfigApplied, "keyFile", config.keyFile), "  keyFile: %s", config.keyFile)
 	Logger.Info(configStr(logging.EventConfigApplied, "keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configStr(logging.EventConfigApplied, "caFile", config.caFile), "  caFile: %s", config.caFile)
+	Logger.Infof(configBool(logging.EventConfigApplied, "kafkaTLSRequireHybridKeyExchange", config.kafkaTLSRequireHybridKeyExchange), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Buffers and memory:")
 	Logger.Infof(configInt(logging.EventConfigApplied, "numWorkers", int64(config.udpWorkers())), "  numWorkers: %d", config.udpWorkers())
 	Logger.Infof(configInt(logging.EventConfigApplied, "channelBufferSize", int64(config.channelBufferSize)), "  channelBufferSize: %d", config.channelBufferSize)
@@ -1136,6 +1162,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			config.keyFile = value
 		case "caFile":
 			config.caFile = value
+		case "kafkaTLSRequireHybridKeyExchange":
+			parsed, err := kafka.ParseHybridKeyExchange(value)
+			if err != nil {
+				Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", value), err)
+			}
+			config.kafkaTLSRequireHybridKeyExchange = parsed
 		case "keyPasswordFile":
 			config.keyPasswordFile = value
 		case "topicTranslations":
@@ -1263,6 +1295,11 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 			config.tcpTLSClientCNRegex = value
 		case "tcpTLSCipherSuites":
 			config.tcpTLSCipherSuites = value
+		case "tcpTLSRequireHybridKeyExchange":
+			if value != "true" && value != "false" {
+				Logger.Fatal(configInvalid("tcpTLSRequireHybridKeyExchange", value), "invalid --tcpTLSRequireHybridKeyExchange; expected true or false")
+			}
+			config.tcpTLSRequireHybridKeyExchange = value == "true"
 		case "tcpTLSAuthMode":
 			config.tcpTLSAuthMode = value
 		case "tcpTLSTrustedKeysDir":

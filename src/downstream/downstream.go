@@ -421,6 +421,12 @@ func logStatistics(stopChan <-chan struct{}, receiver TransportReceiver) {
 
 // Main launches the downstream application
 func Main(build string) {
+	BuildNumber = build
+	Logger.Infof(logging.Event(logging.EventAppStart), "Downstream version: %s starting up...", version.GitVersion)
+	Logger.Infof(logging.Event(logging.EventAppStart,
+		logging.Str("airgap.build.number", BuildNumber),
+	), "Build number: %s", BuildNumber)
+
 	if len(os.Args) > 1 && os.Args[1] == "--calibrate" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err := calibrateHelper(ctx, os.Args[2:], os.Stderr)
@@ -437,12 +443,6 @@ func Main(build string) {
 		}
 		return
 	}
-	BuildNumber = build
-	Logger.Infof(logging.Event(logging.EventAppStart), "Downstream version: %s starting up...", version.GitVersion)
-	Logger.Infof(logging.Event(logging.EventAppStart,
-		logging.Str("airgap.build.number", BuildNumber),
-	), "Build number: %s", BuildNumber)
-
 	var fileName string
 	var overrideArgs []string
 	// Parse command line: first non-dashed argument is the property file, --key=value args are overrides.
@@ -481,6 +481,7 @@ func Main(build string) {
 	}
 	configuration = checkConfiguration(configuration)
 	config = configuration
+	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
 
 	if config.logFileName != "" {
 		Logger.Infof(logging.Event(logging.EventAppStart,

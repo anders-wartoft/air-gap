@@ -138,10 +138,11 @@ func build(t *testing.T, factory Factory, properties string) (*tls.Config, error
 }
 
 // exchange uses real TLS and an application round trip in both directions.
-func exchange(config *tls.Config, peer identity, server bool) error {
+func exchange(config *tls.Config, peer identity, server bool, peerGroups ...tls.CurveID) error {
 	listenerConfig, dialConfig := config, &tls.Config{
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
 		Certificates:       []tls.Certificate{peer.certificate},
+		CurvePreferences:   peerGroups,
 		InsecureSkipVerify: true, // The fixture isolates verification by the endpoint under test.
 	}
 	if !server {
@@ -190,6 +191,30 @@ func exchange(config *tls.Config, peer identity, server bool) error {
 		return err
 	}
 	return serverErr
+}
+
+func HybridKeyExchange(t *testing.T, factory Factory, server bool) {
+	t.Helper()
+	local, peer := newIdentity(t, nil, false), newIdentity(t, nil, false)
+	role := "server"
+	if server {
+		role = "client"
+	}
+	dir := t.TempDir()
+	entry(t, dir, "peer", role, peer)
+	config, err := build(t, factory, properties(local, dir, server)+"tcpTLSRequireHybridKeyExchange=true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(config.CurvePreferences) != 1 || config.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("pinned TLS does not require the hybrid group: %v", config.CurvePreferences)
+	}
+	if err := exchange(config.Clone(), peer, server, tls.X25519MLKEM768); err != nil {
+		t.Fatalf("hybrid peer rejected: %v", err)
+	}
+	if err := exchange(config.Clone(), peer, server, tls.X25519); err == nil {
+		t.Fatal("classical-only pinned peer accepted")
+	}
 }
 
 func Authentication(t *testing.T, factory Factory, server bool) {

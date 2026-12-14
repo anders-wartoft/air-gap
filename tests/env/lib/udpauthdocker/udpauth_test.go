@@ -332,6 +332,64 @@ udpAuthDirectoryCheckSeconds=2
 `, dn, recipientDN, identity, recipients)
 }
 
+func TestEncryptionOnlyProcesses(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw=%t", raw), func(t *testing.T) {
+			f := setup(t)
+			d := mkdirs(t, t.TempDir(), "recipient", "public")
+			selfSigned(t, d["recipient"], "recipient", "/O=TC64/CN=downstream")
+			cert := filepath.Join(d["recipient"], "recipient.crt")
+			copyFile(t, cert, filepath.Join(d["public"], "recipient.crt"))
+			common := "udpAuthEnabled=true\nudpAuthMode=encryption-only\nudpAuthDirectoryCheckSeconds=2\n"
+			var sender, receiver string
+			if raw {
+				pub := filepath.Join(d["public"], "recipient.pub")
+				openssl(t, "pkey", "-in", filepath.Join(d["recipient"], "recipient.key"), "-pubout", "-out", pub)
+				sender = common + "udpAuthRecipientPublicKeyFile=" + pub + "\n"
+				receiver = common + "udpAuthRecipientPrivateKeyFile=" + filepath.Join(d["recipient"], "recipient.key") + "\n"
+			} else {
+				dn := subject(t, cert)
+				sender = common + "udpAuthRecipientDN=" + dn + "\nudpAuthRecipientCertDir=" + d["public"] + "\n"
+				receiver = common + "udpAuthRecipientDN=" + dn + "\nudpAuthIdentityDir=" + d["recipient"] + "\n"
+			}
+			sender += "udpAuthPreannounceSeconds=2\nudpAuthExchangeIntervalSeconds=1\n"
+			topic := f.topic("source")
+			f.createTopics(t, topic, f.dest)
+			port := freeUDPPort(t)
+			down := f.downstream(t, "tc64-down", port, fmt.Sprintf(`{"%s":"%s"}`, topic, f.dest), receiver)
+			down.waitLog(t, "UDP senders are not authenticated", 10*time.Second)
+			f.produce(t, topic, "encrypted", 0, 5)
+			up := f.upstream(t, "tc64-up", topic, port, sender)
+			up.waitLog(t, "UDP senders are not authenticated", 10*time.Second)
+			f.waitReceived(t, values("encrypted", 0, 5), 60*time.Second)
+
+			gaps := filepath.Join(t.TempDir(), "gaps.json")
+			if err := os.WriteFile(gaps, fmt.Appendf(nil, `{"type":"all","results":[{"topic":"%s","partition":0,"gaps":[[0,2]]}]}`, topic), 0600); err != nil {
+				t.Fatal(err)
+			}
+			resend := start(t, "resend", "tc64-resend", fmt.Sprintf(`id=tc64-resend
+nic=lo
+targetIP=127.0.0.1
+targetPort=%d
+bootstrapServers=%s
+topic=%s
+groupID=%s-resend
+resendFileName=%s
+from=1970-01-01T00:00:00Z
+limit=all
+payloadSize=1400
+eps=-1
+logLevel=INFO
+%s`, port, f.broker, topic, topic, gaps, sender))
+			resend.waitLog(t, "UDP senders are not authenticated", 10*time.Second)
+			if err := resend.wait(t, 60*time.Second); err != nil {
+				t.Fatalf("resend failed: %v", err)
+			}
+			f.waitReceived(t, map[string]int{"encrypted-0": 2, "encrypted-1": 2, "encrypted-2": 2}, 30*time.Second)
+		})
+	}
+}
+
 func TestFailClosedWithoutTrustConfiguration(t *testing.T) {
 	f := setup(t)
 	p := start(t, "downstream", "tc60-misconfigured", fmt.Sprintf(`id=tc60-misconfigured

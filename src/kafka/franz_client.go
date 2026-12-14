@@ -3,12 +3,57 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kversion"
+	"sitia.nu/airgap/src/internal/envoverride"
+	"sitia.nu/airgap/src/internal/tlspolicy"
 )
+
+type hybridPolicy struct {
+	required      bool
+	tlsConfigured bool
+}
+
+var requireHybridKeyExchange atomic.Pointer[hybridPolicy]
+
+// SetRequireHybridKeyExchange sets the effective policy before clients are created.
+func SetRequireHybridKeyExchange(required, tlsConfigured bool) {
+	requireHybridKeyExchange.Store(&hybridPolicy{required: required, tlsConfigured: tlsConfigured})
+}
+
+func ParseHybridKeyExchange(value string) (bool, error) {
+	if value != "true" && value != "false" {
+		return false, fmt.Errorf("kafkaTLSRequireHybridKeyExchange must be true or false")
+	}
+	return value == "true", nil
+}
+
+// HybridKeyExchangeFromEnvironment applies the global then component override.
+func HybridKeyExchangeFromEnvironment(required bool, componentEnv string) (bool, error) {
+	const global = "AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"
+	if value, ok := os.LookupEnv(global); ok {
+		parsed, err := ParseHybridKeyExchange(value)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", global, err)
+		}
+		required = parsed
+	}
+	const suffix = "KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE"
+	prefix := strings.TrimSuffix(componentEnv, suffix)
+	if value, ok := envoverride.Lookup(prefix, suffix); ok {
+		parsed, err := ParseHybridKeyExchange(value)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", componentEnv, err)
+		}
+		required = parsed
+	}
+	return required, nil
+}
 
 type ConsumerSettings struct {
 	ConfirmDelivery func(context.Context, *kgo.Record) error
@@ -27,6 +72,22 @@ type ConsumerSettings struct {
 }
 
 func FranzClientOptions(brokers, clientID string) ([]kgo.Opt, error) {
+	hybrid := false
+	if configured := requireHybridKeyExchange.Load(); configured != nil {
+		hybrid = configured.required
+		if hybrid && !configured.tlsConfigured {
+			return nil, fmt.Errorf("kafkaTLSRequireHybridKeyExchange requires Kafka TLS configuration")
+		}
+	} else if value, ok := os.LookupEnv("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"); ok {
+		var err error
+		hybrid, err = ParseHybridKeyExchange(value)
+		if err != nil {
+			return nil, fmt.Errorf("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE: %w", err)
+		}
+	}
+	if hybrid && tlsConfigParameters == nil {
+		return nil, fmt.Errorf("kafkaTLSRequireHybridKeyExchange requires Kafka TLS configuration")
+	}
 	versions := kversion.FromString(version)
 	if versions == nil {
 		return nil, fmt.Errorf("invalid Kafka protocol version %q", version)
@@ -40,6 +101,9 @@ func FranzClientOptions(brokers, clientID string) ([]kgo.Opt, error) {
 		tlsConfig, err := createTLSConfig()
 		if err != nil {
 			return nil, fmt.Errorf("create Kafka TLS config: %w", err)
+		}
+		if hybrid {
+			tlspolicy.RequireHybridKeyExchange(tlsConfig)
 		}
 		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
 	}

@@ -2369,3 +2369,140 @@ Acceptance criteria:
    second hash-chain/signature event. Nonfatal file records must not be
    mirrored by this mechanism. Supplied Java dedup Log4j configurations
    already provide console appenders; this Go mechanism does not replace them.
+
+## REQ-64 — UDP encryption without sender certificates
+
+> Operators must be able to opt into encrypted UDP without provisioning sender
+> certificates, while retaining the existing authenticated UDP mode.
+
+* Status: **Implemented and verified**; see TC-64.
+* Related: REQ-7a, REQ-48, REQ-57 and REQ-58.
+
+1. Upstream, resend and downstream must support an explicitly configured
+   encryption-only UDP mode. The receiver's P-256 certificate or explicitly
+   pinned P-256 public key is provisioned to senders; its matching private key
+   remains on downstream. A sender certificate or private key is not required.
+2. Use a maintained RFC 9180 HPKE base-mode implementation for traffic-key
+   establishment and authenticated encryption for event fragments. Give this
+   mode an unambiguous protocol discriminator and domain separation from the
+   authenticated UDP mode. Existing authenticated UDP operation and wire
+   compatibility must be preserved.
+3. Encrypted modes must not silently fall back to plaintext or each other.
+   Missing, invalid, wrong-type or mismatched key material must produce a clear
+   error or pause and must not send plaintext. Default plaintext operation must
+   remain unchanged. A downstream listener must be configured for exactly one
+   of authenticated UDP and encryption-only UDP, rejecting the other mode.
+4. Configuration and startup warnings must explain that anyone with the
+   recipient public key can send messages, encryption alone does not identify
+   a sender, and packet replay is not prevented. Deduplication has bounded
+   history and is not a substitute for UDP-level replay prevention. Keep
+   unauthenticated input subject to bounded resource limits.
+5. Certificate provisioning must respect certificate validity and support the
+   existing overlapping-certificate rotation behavior. Document how raw keys
+   are provisioned and rotated: one raw key is active at a time, and rotation
+   is coordinated manually. A raw public key has no certificate validity
+   dates. Private keys and passwords must not be logged or sent upstream.
+6. Document configuration for upstream, resend and downstream, including
+   certificate and raw-key examples, compatible key types, independent public
+   key verification and security limitations.
+
+## REQ-65 — Post-quantum cryptographic support
+
+> Before release 1.0, operators must be able to use reviewed post-quantum
+> cryptographic protection across the application's cryptographic functions,
+> including communications, authentication and signed logs.
+
+* Status: **Draft; not implemented**.
+* Related: REQ-48, REQ-51, REQ-52, REQ-57, REQ-58 and REQ-64.
+* Reference: [NCSC national recommendations for the transition to quantum-safe cryptography](https://www.ncsc.se/siteassets/publikationer/nationella-rekommendationer-for-overgangen-till-kvantsaker-kryptografi-2026_tga.pdf).
+
+Partial implementation: TCP DEBUG handshake logs report the negotiated
+key-exchange group. The optional `tcpTLSRequireHybridKeyExchange` policy
+requires X25519MLKEM768 key exchange on TCP TLS. The separate
+`kafkaTLSRequireHybridKeyExchange` property or the
+`AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE` environment setting requires the
+same key exchange for Go Kafka clients. Java dedup supports the environment
+setting with a compatible SunJSSE JVM. Existing certificate and pinned-key
+authentication remain classical; UDP and log signing are not covered by
+these settings. This does not complete REQ-65.
+
+Local Go tests exercise CA and pinned TCP handshakes, classical-only rejection,
+TLS configuration reload and Go Kafka client handshakes against a TLS test
+peer. Java tests verify hybrid and incompatible handshakes with a supporting
+SunJSSE runtime and rejection of unsupported runtimes. They do not establish
+interoperability with a deployed Kafka broker or prove post-quantum
+authentication.
+
+Provisioning direction: allow separately provisioned post-quantum public-key
+pins for UDP sender identities and log signing alongside existing certificates
+and classical CA compatibility. Define the trust, rotation and revocation
+rules and review the authenticated construction before implementing a profile.
+
+1. Inventory all application cryptographic uses and their dependencies.
+   Specify reviewed post-quantum or hybrid profiles for key establishment and
+   authentication, including exact algorithms, security levels, formats,
+   protocol encodings, provisioning, rotation, revocation and interoperability.
+   Assess symmetric encryption, hashes, key derivation and authentication tags
+   against the intended quantum security level; replace them if needed rather
+   than assuming every existing symmetric primitive is unsuitable.
+2. Cover Kafka TLS for all applicable Go and Java components and
+   upstream-to-downstream TCP TLS, including CA-verified and pinned modes.
+   Address both key establishment and certificate/handshake authentication,
+   including certificate chains, mutual TLS where configured, pinned-key
+   generation and rotation proofs. Verify actual peer, TLS-provider, runtime,
+   broker and certificate-authority support; a post-quantum key exchange alone
+   does not establish post-quantum authentication.
+3. Cover UDP encryption-only and sender-authenticated modes over a one-way
+   link. Specify recipient key establishment and, independently, a reviewed
+   post-quantum sender-authentication mechanism for authenticated mode.
+   Address larger keys, certificates, signatures and exchanges, MTU and
+   fragmentation, bounded reassembly, denial-of-service limits and performance.
+   Encryption-only mode must not claim sender authentication or replay
+   prevention.
+4. Cover optional signed log checkpoints, including post-quantum signing,
+   certificate validation, rotation and independently verifiable archived logs.
+   Preserve the ability to verify previously generated classical signatures.
+5. Keep existing classical and new post-quantum profiles explicitly selectable.
+   A selected post-quantum profile must reject unsupported or mismatched
+   algorithms and key material and must not silently downgrade to a
+   classical-only profile or plaintext. Clearly identify any remaining
+   classical authentication or external dependency; do not describe such a
+   deployment as fully post-quantum.
+6. Define and execute independent interoperability vectors, positive,
+   negative and downgrade tests, key lifecycle tests, end-to-end tests and a
+   security review before claiming support. Verify negotiated TLS key-exchange
+   and authentication algorithms, not just TLS version or cipher-suite name.
+   Document threat models, dependencies and limitations; availability of a
+   cryptographic primitive alone is not sufficient.
+
+### Current cryptographic inventory
+
+Source inventory as of 2026-12-14, including the current working tree. This
+identifies code paths and supported options, not the algorithms negotiated by a
+particular deployment. Broker/JVM versions, TLS providers, deployed
+certificates, CAs and external integrations have not been inspected or tested
+for post-quantum support. The NCSC recommendations linked above have not yet
+been assessed against this inventory.
+
+| Area | Current use | REQ-65 assessment |
+|---|---|---|
+| UDP key establishment | Authenticated and encryption-only modes use CIRCL HPKE with DHKEM P-256/HKDF-SHA-256. Authenticated mode uses HPKE Auth with the sender's P-256 private key; encryption-only uses HPKE Base without sender authentication. See [wire.go](../../src/udpauth/wire.go) and [sender.go](../../src/udpauth/sender.go). | Both modes need a reviewed PQ or hybrid recipient key-establishment profile. Authenticated mode also needs a reviewed PQ sender-authentication construction; a KEM alone does not provide it. Preserve encryption-only's stated replay and sender-authentication limitations. |
+| UDP traffic protection and wire format | A random 256-bit traffic key protects data with AES-256-GCM and a 16-byte tag. Exchanges carry suite identifiers and currently have a fixed 65-byte encapsulation length, a fixed ciphertext size and bounded fragmentation/reassembly. See [sender.go](../../src/udpauth/sender.go), [wire.go](../../src/udpauth/wire.go) and [settings.go](../../src/udpauth/settings.go). | Assess AES, HKDF, tag length and key-use limits against the selected security target. A new suite needs versioned encoding and limits suitable for larger PQ keys, ciphertexts, signatures and certificates; measure MTU, loss, reassembly and resource usage. |
+| UDP identities and trust | Sender and recipient certificate leaves and raw recipient keys are restricted to P-256. Authenticated sender trust supports certificate pins or CA chains, DN allowlists and optional signed CRLs. Certificate fingerprints are SHA-256 of DER certificates; raw-key fingerprints are SHA-256 of DER SubjectPublicKeyInfo. See [certs.go](../../src/udpauth/certs.go) and [trust.go](../../src/udpauth/trust.go). | Change key and certificate loaders, trust, validation, revocation and rotation to support the selected PQ formats and issuer signatures. Check X.509, CRL, CA and library interoperability; preserve unambiguous fingerprints and migration behavior. |
+| TCP TLS, CA mode | Upstream-to-downstream TCP uses Go TLS and X.509 CA verification, optionally with client certificates. The default configuration sets a TLS 1.3 minimum; named TLS 1.2 suites can also be configured. Key exchange and certificate/signature algorithms depend on Go, certificates and the peer. See [upstream adapters](../../src/upstream/adapters.go) and [downstream adapters](../../src/downstream/adapters.go). | Independently require and verify PQ-capable key exchange **and** peer authentication, including CA and optional client-certificate chains. A TLS version or cipher-suite name alone does not prove either. |
+| TCP TLS, pinned mode and rotation | Pinned TLS requires TLS 1.3 and ECDSA P-256 keys. Its generator creates P-256 self-signed certificates; automatic client-key rotation proves possession using ECDSA over a SHA-256 digest and uses SHA-256 SPKI fingerprints. See [pinnedtls.go](../../src/internal/pinnedtls/pinnedtls.go), [generate.go](../../src/internal/pinnedtls/generate.go) and [rotation_wire.go](../../src/internal/pinnedtls/rotation_wire.go). | Update key generation, validation, TLS authentication, pin formats and rotation proofs for PQ keys and signatures. Keep rotation authorization, persistence, replay handling and classical migration verifiable. |
+| Go clients to Kafka | Upstream, downstream, resend, create and gaps use franz-go and can use Go TLS with a configured client certificate/key and CA. See [franz_client.go](../../src/kafka/franz_client.go) and [getkafka.go](../../src/kafka/getkafka.go). | Verify actual TLS group, handshake signatures, certificates and broker support in both directions. The configured Go toolchain includes hybrid key exchange support, but defaults may negotiate classical algorithms and do not establish PQ authentication. |
+| Java dedup to Kafka | Kafka Streams accepts Kafka SSL/SASL configuration and delegates security to the Kafka client and Java provider. See [PartitionDedupApp.java](../../java-streams/src/main/java/nu/sitia/airgap/streams/PartitionDedupApp.java) and [pom.xml](../../java-streams/pom.xml). | Inventory and test the actual deployed Java runtime/provider and broker, TLS groups, authentication, certificates and configured SASL mechanism. Java primitive availability alone does not establish TLS interoperability. |
+| Log integrity and signed checkpoints | Optional Go log hashing/chaining supports SHA-256/384/512 and SHA3-256/384/512. Optional checkpoint signatures require Ed25519 keys/certificates and use SHA-256 SPKI key identifiers. See [integrity.go](../../src/logging/integrity.go) and [signing.go](../../src/logging/signing.go). | Assess the configured hash's collision/security strength and implement a reviewed PQ signature and certificate profile. Preserve algorithm identification, rotation and verification of archived classical logs. |
+| Independent log verification | Documented Python tools verify log chains, signatures and certificate paths; signed-log verifiers currently require Ed25519. See [verify_integrity_report.py](../../tests/env/verify_integrity_report.py), [verify_signed_anchor.py](../../tests/env/verify_signed_anchor.py) and [Logging.md](../../docs/Logging.md). | Update verifiers, trusted-key metadata, certificate validation and interoperability vectors alongside the signer; retain legacy verification. |
+| Encrypted private-key files | Shared key-loading code supports PKCS#8 PBES2/PBKDF2 with HMAC-SHA-1/256/384/512 and AES-CBC, plus legacy OpenSSL PEM using MD5-based derivation and AES-CBC or 3DES-CBC. It is reused by Kafka, TCP TLS and UDP certificate loading. See [getkafka.go](../../src/kafka/getkafka.go) and [certs.go](../../src/udpauth/certs.go). | Assess password strength, KDF parameters, encryption and PQ-key file interoperability. Legacy compatibility algorithms are not a PQ protection profile; decide migration and continued read compatibility separately. |
+| Framing checksum | The non-UDP-auth framing protocol uses the last two bytes of MD5 encoded as four hex characters as a per-fragment checksum. See [formatter.go](../../src/protocol/formatter.go) and [parser.go](../../src/protocol/parser.go). | This is a 16-bit error-detection checksum, **not** authentication or tamper resistance; its wire compatibility and purpose should be evaluated separately from PQ cryptography. |
+| Tooling, examples and tests | Pinned-key generation is P-256; documentation and test certificate generators include RSA, P-256 and Ed25519 examples. See [generate.go](../../src/internal/pinnedtls/generate.go), [Kafka-encryption.md](../../docs/Kafka-encryption.md), [UDP-Sender-Authentication.md](../../docs/UDP-Sender-Authentication.md) and [generate-kafka-certs.sh](../../tests/env/generate-kafka-certs.sh). | Supply PQ-capable provisioning, documentation, test fixtures, negative tests and independent interoperability vectors. Verify external CA and tooling support rather than assuming it. |
+
+**Unprotected paths:** plaintext UDP/TCP configurations remain available;
+UDP STATUS packets are unauthenticated and unencrypted even in encrypted UDP
+mode. The calibration control connection is unauthenticated, and UDP
+calibration trials deliberately disable UDP authentication and encryption.
+See [wire.go](../../src/udpauth/wire.go), [downstream calibration](../../src/downstream/calibrate.go)
+and [trial.go](../../src/calibration/trial.go). These are not PQ-protected
+paths and must not be included in a blanket PQ-security claim.

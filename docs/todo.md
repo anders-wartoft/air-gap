@@ -142,6 +142,31 @@ a graceful-shutdown signal.
 - [ ] Compare worker counts on representative Linux hardware before choosing
   a default or claiming that Kafka or the socket layer is the bottleneck.
 
+## Post-quantum cryptography
+
+Hybrid TLS key exchange is available, but certificate and pinned-key
+authentication remain classical. Completing
+[REQ-65](../tests/docs/REQUIREMENTS.md#req-65--post-quantum-cryptographic-support)
+requires more than a post-quantum key exchange:
+
+- [ ] Add and verify post-quantum TLS authentication for TCP and Kafka,
+  including client authentication, certificate chains, pinned keys and
+  rotation proofs, once supported by the relevant runtimes and peers.
+- [ ] Design and implement reviewed post-quantum UDP key establishment and
+  sender authentication, including one-way provisioning, rotation,
+  revocation, replay handling and larger messages.
+- [ ] Add post-quantum log checkpoint signing and independent verification,
+  while retaining verification of existing classical signatures.
+- [ ] Review symmetric cryptography, hashes, key derivation and key storage
+  against the chosen security level; address unprotected STATUS and
+  calibration traffic separately.
+- [ ] Preserve selectable classical compatibility for older CAs and peers,
+  but make post-quantum profiles fail closed. Classical authentication or
+  a classical CA chain must not be presented as fully post-quantum.
+- [ ] Validate actual Kafka brokers, providers, runtimes and CAs with
+  interoperability, downgrade and lifecycle tests, and obtain security review
+  before claiming full post-quantum protection.
+
 ## UDP sender authentication
 
 - [ ] Implement the interactive configuration utility described in the

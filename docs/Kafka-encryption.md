@@ -6,6 +6,39 @@ This guid covers broker certificates, not controller certificates. If your Kafka
 
 N.B., in this manual I don't aim to set up a working production environment, just a test setup to show how the certificates can be used to achieve TLS and mTLS. Please, do NOT use this manual as a blueprint for a production setting, since several properties are not suitable for production. For example: the key length is 2048 for the test certificates and should be at least 4096 in production. The validity length is set to almost 10 years - in a production environment you would like at most 1 year but maybe even weeks or days (if you have auto-renew on your certificates).
 
+## Hybrid TLS key exchange
+
+Set `kafkaTLSRequireHybridKeyExchange=true` in the properties file of each
+Go Kafka client (upstream, downstream, resend, create or gaps) to require TLS
+1.3 with X25519MLKEM768 for its Kafka connections, including calibration.
+The equivalent component environment variable is
+`AIRGAP_<COMPONENT>_KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE`; for example,
+`AIRGAP_UPSTREAM_KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE=true`. The existing
+`AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE` is a process-wide environment
+override. Precedence is command line, component environment, process-wide
+environment, then properties. Environment files must be loaded into the
+process environment.
+
+Kafka TLS certificates and trust must also be configured. A broker without
+this group is rejected; plaintext and classical-only fallback are not
+permitted. The default is `false`; an invalid value is rejected. This policy
+does not apply to the upstream-to-downstream TCP link.
+
+For Java dedup, set `AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE=true` in its
+environment file and configure `KAFKA_SECURITY_PROTOCOL=SSL` or `SASL_SSL`
+and the appropriate Kafka TLS credentials. Dedup uses environment files, not
+properties files. This policy requires a SunJSSE JVM that supports per-engine
+X25519MLKEM768 and a compatible broker. Dedup rejects unsupported JVMs and
+conflicting custom TLS engines, providers, protocol settings and
+client-prefixed security overrides instead of falling back. Its hybrid
+handshake tests passed on JDK 27; JDK 21 and 25 failed closed. Test the actual
+runtime and broker before deployment.
+
+The hybrid key exchange does not make certificate or TLS handshake
+authentication post-quantum: the current TLS stacks use classical
+authentication. Verify actual broker and TLS-provider compatibility before
+enabling this policy in production.
+
 ## TLS
 
 To encrypt the connection between air-gap and Kafka we will need certificates on at least the Kafka machines. The clients (air-gap) need to be able to validate the certificates so they will need a truststore with the issuer of the Kafka certificates. If you don't have a certificate department or vendor, then we can create all certificates ourself. First, we need a root ca: Certificate Authority.

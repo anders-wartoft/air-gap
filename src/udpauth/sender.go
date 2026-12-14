@@ -3,12 +3,15 @@ package udpauth
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/cloudflare/circl/hpke"
 )
 
 const (
@@ -27,6 +30,8 @@ type ReportFunc func(Severity, Category, string)
 
 // SenderConfig configures an authenticated sender (upstream or resend).
 type SenderConfig struct {
+	EncryptionOnly          bool
+	RecipientPublicKeyFile  string
 	SenderDN                DN
 	RecipientDN             DN
 	IdentityDir             string
@@ -48,13 +53,13 @@ type SenderConfig struct {
 
 func (c *SenderConfig) validate() error {
 	switch {
-	case c.SenderDN.IsZero():
+	case !c.EncryptionOnly && c.SenderDN.IsZero():
 		return errors.New("sender DN is required")
-	case c.RecipientDN.IsZero():
+	case c.RecipientPublicKeyFile == "" && c.RecipientDN.IsZero():
 		return errors.New("recipient DN is required")
-	case c.IdentityDir == "":
+	case !c.EncryptionOnly && c.IdentityDir == "":
 		return errors.New("identity directory is required")
-	case c.RecipientCertDir == "":
+	case c.RecipientPublicKeyFile == "" && c.RecipientCertDir == "":
 		return errors.New("recipient certificate directory is required")
 	case c.SenderMaxExpired < -1 || c.RecipientMaxExpired < -1:
 		return errors.New("expiry-age limits must be -1 or greater")
@@ -121,6 +126,12 @@ func (s *Sender) Condition() (Severity, string) {
 // NewSender validates cfg and loads the identity and recipient directories.
 // Missing material is reported, not fatal: the sender pauses until usable.
 func NewSender(cfg SenderConfig) (*Sender, error) {
+	if cfg.EncryptionOnly {
+		if cfg.RecipientMaxExpired > 0 {
+			return nil, errors.New("expired recipient certificates are not permitted in encryption-only mode")
+		}
+		cfg.RecipientMaxExpired = 0
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -137,8 +148,23 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 
 // Reload rereads the identity and recipient directories.
 func (s *Sender) Reload() error {
-	ids, idWarn, idErr := loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
-	recips, rWarn, rErr := loadCandidates(s.cfg.RecipientCertDir, s.cfg.RecipientDN)
+	var ids []*Identity
+	var idWarn, rWarn []string
+	var idErr, rErr error
+	if !s.cfg.EncryptionOnly {
+		ids, idWarn, idErr = loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
+	}
+	var recips []candidate
+	if s.cfg.RecipientPublicKeyFile != "" {
+		var pub *ecdsa.PublicKey
+		var fp [32]byte
+		pub, fp, rErr = loadRawPublicKey(s.cfg.RecipientPublicKeyFile)
+		if rErr == nil {
+			recips = []candidate{{fp: fp, rawPublic: pub, path: s.cfg.RecipientPublicKeyFile}}
+		}
+	} else {
+		recips, rWarn, rErr = loadCandidates(s.cfg.RecipientCertDir, s.cfg.RecipientDN)
+	}
 	for _, w := range append(idWarn, rWarn...) {
 		s.cfg.Report(SeverityWarning, CategoryCertificate, w)
 	}
@@ -154,7 +180,11 @@ func (s *Sender) Reload() error {
 	}
 	if rErr != nil {
 		// Pause rather than continuing with the last recipient trust set.
-		errs = append(errs, fmt.Errorf("recipient certificate directory %s: %w", s.cfg.RecipientCertDir, rErr))
+		if s.cfg.RecipientPublicKeyFile != "" {
+			errs = append(errs, fmt.Errorf("recipient public key %s: %w", s.cfg.RecipientPublicKeyFile, rErr))
+		} else {
+			errs = append(errs, fmt.Errorf("recipient certificate directory %s: %w", s.cfg.RecipientCertDir, rErr))
+		}
 		s.recipients, s.recipientOK = nil, false
 	} else {
 		s.recipients, s.recipientOK = recips, true
@@ -176,7 +206,7 @@ func (s *Sender) selectLocked(now time.Time) selection {
 	var problem string
 	sev := SeverityError
 	switch {
-	case id == nil:
+	case !s.cfg.EncryptionOnly && id == nil:
 		problem = fmt.Sprintf("no usable sender certificate for %s in %s; data paused", s.cfg.SenderDN, s.cfg.IdentityDir)
 	case rc == nil:
 		problem = fmt.Sprintf("no usable recipient certificate for %s in %s; data paused", s.cfg.RecipientDN, s.cfg.RecipientCertDir)
@@ -198,14 +228,14 @@ func (s *Sender) selectLocked(now time.Time) selection {
 
 // permittedLocked reports whether a key's certificates are still selectable.
 func (s *Sender) permittedLocked(k *sendKey, now time.Time) bool {
-	idOK, rOK := false, false
+	idOK, rOK := s.cfg.EncryptionOnly, false
 	for _, id := range s.identities {
 		if id.Fingerprint == k.senderFP && !now.Before(id.Cert.NotBefore) && expiryAllowed(id.Cert.NotAfter, now, s.cfg.SenderMaxExpired) {
 			idOK = true
 		}
 	}
 	for _, c := range s.recipients {
-		if c.fp == k.recipFP && !now.Before(c.chain[0].NotBefore) && expiryAllowed(c.chain[0].NotAfter, now, s.cfg.RecipientMaxExpired) {
+		if c.fp == k.recipFP && (c.rawPublic != nil || (!now.Before(c.chain[0].NotBefore) && expiryAllowed(c.chain[0].NotAfter, now, s.cfg.RecipientMaxExpired))) {
 			rOK = true
 		}
 	}
@@ -217,11 +247,15 @@ func (s *Sender) permittedLocked(k *sendKey, now time.Time) bool {
 func (s *Sender) updateLocked(now time.Time) [][]byte {
 	sel := s.selectLocked(now)
 	s.retireLocked(now)
-	if sel.identity == nil || sel.recip == nil {
+	if (!s.cfg.EncryptionOnly && sel.identity == nil) || sel.recip == nil {
 		s.next = nil
 		return nil
 	}
-	desiredS, desiredR := sel.identity.Fingerprint, sel.recip.fp
+	var desiredS [32]byte
+	if sel.identity != nil {
+		desiredS = sel.identity.Fingerprint
+	}
+	desiredR := sel.recip.fp
 	if s.next != nil && (s.next.senderFP != desiredS || s.next.recipFP != desiredR || !now.Before(s.next.expires)) {
 		s.next = nil
 	}
@@ -287,7 +321,7 @@ func randomID() [16]byte {
 func (s *Sender) newKeyLocked(id [16]byte) (*sendKey, error) {
 	now := s.cfg.Now()
 	sel := s.selectLocked(now)
-	if sel.identity == nil || sel.recip == nil {
+	if (!s.cfg.EncryptionOnly && sel.identity == nil) || sel.recip == nil {
 		return nil, ErrNotReady
 	}
 	return s.buildKeyLocked(id, sel, now)
@@ -300,37 +334,61 @@ func (s *Sender) buildKeyLocked(id [16]byte, sel selection, now time.Time) (*sen
 	if _, err := rand.Read(traffic); err != nil {
 		return nil, err
 	}
-	skS, err := ecdhPrivate(sel.identity.Key)
-	if err != nil {
-		return nil, err
+	var pkR []byte
+	var err error
+	if sel.recip.rawPublic != nil {
+		key, keyErr := sel.recip.rawPublic.ECDH()
+		err = keyErr
+		if err == nil {
+			pkR = key.Bytes()
+		}
+	} else {
+		pkR, err = ecdhPublic(sel.recip.chain[0])
 	}
-	pkR, err := ecdhPublic(sel.recip.chain[0])
 	if err != nil {
 		return nil, err
 	}
 	kem, _, _ := Suite.Params()
-	sk, err := kem.Scheme().UnmarshalBinaryPrivateKey(skS)
-	if err != nil {
-		return nil, err
-	}
 	pk, err := kem.Scheme().UnmarshalBinaryPublicKey(pkR)
 	if err != nil {
 		return nil, err
 	}
-	hs, err := Suite.NewSender(pk, hpkeInfo)
+	info := hpkeInfo
+	packetType := byte(PacketExchange)
+	if s.cfg.EncryptionOnly {
+		info = hpkeBaseInfo
+		packetType = PacketBaseExchange
+	}
+	hs, err := Suite.NewSender(pk, info)
 	if err != nil {
 		return nil, err
 	}
-	enc, sealer, err := hs.SetupAuth(rand.Reader, sk)
+	var enc []byte
+	var sealer hpke.Sealer
+	if s.cfg.EncryptionOnly {
+		enc, sealer, err = hs.Setup(rand.Reader)
+	} else {
+		skS, keyErr := ecdhPrivate(sel.identity.Key)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		sk, keyErr := kem.Scheme().UnmarshalBinaryPrivateKey(skS)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		enc, sealer, err = hs.SetupAuth(rand.Reader, sk)
+	}
 	if err != nil {
 		return nil, err
 	}
 	ex := Exchange{KeyID: id, RecipientFP: sel.recip.fp, Created: uint64(created.Unix()), Expires: uint64(expires.Unix()), Enc: enc, Ciphertext: make([]byte, exchangeCTSize)}
-	for _, c := range sel.identity.Chain {
-		ex.Certs = append(ex.Certs, c.Raw)
+	if sel.identity != nil {
+		for _, c := range sel.identity.Chain {
+			ex.Certs = append(ex.Certs, c.Raw)
+		}
 	}
 	m := ex.Marshal()
-	ct, err := sealer.Seal(traffic, exchangeAAD(m))
+	ct, err := sealer.Seal(traffic, exchangeAADFor(packetType, m))
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +407,7 @@ func (s *Sender) buildKeyLocked(id [16]byte, sel selection, now time.Time) (*sen
 		if end > len(m) {
 			end = len(m)
 		}
-		frags = append(frags, EncodeExchangeFragment(id, uint16(i), uint16(count), m[i*per:end]))
+		frags = append(frags, encodeExchangeFragment(packetType, id, uint16(i), uint16(count), m[i*per:end]))
 	}
 	block, err := aes.NewCipher(traffic)
 	if err != nil {
@@ -359,9 +417,13 @@ func (s *Sender) buildKeyLocked(id [16]byte, sel selection, now time.Time) (*sen
 	if err != nil {
 		return nil, err
 	}
+	var senderFP [32]byte
+	if sel.identity != nil {
+		senderFP = sel.identity.Fingerprint
+	}
 	return &sendKey{
 		id: id, aead: aead, created: created, expires: expires,
-		senderFP: sel.identity.Fingerprint, recipFP: sel.recip.fp, exchange: frags,
+		senderFP: senderFP, recipFP: sel.recip.fp, exchange: frags,
 		maxDgrams: s.cfg.MaxDatagramsPerKey, maxBytes: s.cfg.MaxBytesPerKey,
 	}, nil
 }
@@ -421,6 +483,9 @@ func (s *Sender) Encode(id string, payload []byte, compressed bool) ([][]byte, e
 	}
 	s.mu.Lock()
 	now := s.cfg.Now()
+	if s.cfg.EncryptionOnly {
+		s.retireLocked(now)
+	}
 	k := s.current
 	if k == nil {
 		s.mu.Unlock()

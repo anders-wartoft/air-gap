@@ -1,5 +1,103 @@
 # UDP sender authentication: draft specification
 
+## Encryption-only mode
+
+Set `udpAuthEnabled=true` and `udpAuthMode=encryption-only` on upstream,
+resend and downstream. This mode encrypts event datagrams using HPKE Base
+mode and AES-256-GCM. It **does not authenticate senders or prevent replay**:
+anyone with the public key can inject encrypted events. Deduplication has
+bounded history and is not UDP-level replay protection. STATUS packets remain
+unencrypted and unauthenticated. Use this mode only where those risks are
+acceptable. A listener accepts either authenticated or encryption-only
+exchanges, never both. Encrypted modes do not fall back to plaintext.
+
+Choose one recipient provisioning method:
+
+1. **Certificate:** provision a P-256 non-CA certificate with keyAgreement
+   usage and matching private key to downstream's `udpAuthIdentityDir`, named
+   for example `recipient.crt` and `recipient.key`. Copy only the certificate
+   to `udpAuthRecipientCertDir` on upstream and resend. Set
+   `udpAuthRecipientDN` on all three to the output of
+   `airgap-cert-subject recipient.crt`. Pre-issued overlapping recipient
+   certificates with the same DN may be installed in advance; the newest
+   currently valid certificate is selected. Encryption-only mode rejects
+   expired recipient certificates regardless of the default `-1` expiry
+   setting; a positive expiry allowance is not accepted. Independently compare
+   the certificate fingerprints before trusting copies:
+
+   ```sh
+   openssl x509 -in recipient.crt -noout -fingerprint -sha256
+   ```
+
+   Upstream and resend:
+
+   ```properties
+   udpAuthEnabled=true
+   udpAuthMode=encryption-only
+   udpAuthRecipientDN=CN=downstream,O=Example
+   udpAuthRecipientCertDir=/etc/airgap/recipient-certs
+   ```
+
+   Downstream:
+
+   ```properties
+   udpAuthEnabled=true
+   udpAuthMode=encryption-only
+   udpAuthRecipientDN=CN=downstream,O=Example
+   udpAuthIdentityDir=/etc/airgap/recipient-identity
+   ```
+2. **Raw key:** generate a P-256 key pair on downstream, for example:
+
+   ```sh
+   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out recipient.key
+   chmod 600 recipient.key
+   openssl pkey -in recipient.key -pubout -out recipient.pub
+   ```
+
+   Set `udpAuthRecipientPrivateKeyFile` to the private key on downstream and
+   `udpAuthRecipientPublicKeyFile` to the copied public key on upstream and
+   resend. Do not configure recipient DN or certificate directories in this
+   case. Verify the SHA-256 fingerprint of the public key's DER-encoded
+   SubjectPublicKeyInfo independently on both sides before enabling traffic:
+
+   Upstream and resend:
+
+   ```properties
+   udpAuthEnabled=true
+   udpAuthMode=encryption-only
+   udpAuthRecipientPublicKeyFile=/etc/airgap/recipient.pub
+   ```
+
+   Downstream:
+
+   ```properties
+   udpAuthEnabled=true
+   udpAuthMode=encryption-only
+   udpAuthRecipientPrivateKeyFile=/etc/airgap/recipient.key
+   ```
+
+   Check the public-key fingerprints:
+
+   ```sh
+   openssl pkey -pubin -in recipient.pub -outform DER | openssl dgst -sha256
+   openssl pkey -in recipient.key -pubout -outform DER | openssl dgst -sha256
+   ```
+
+   Protect the private key and transfer only the public key. If the private key
+   is encrypted, set `udpAuthKeyPasswordFile` on downstream. Raw keys have no
+   certificate validity dates; one key is active at a time. Coordinate
+   rotation manually: pause senders, install the new downstream private key,
+   install and verify its corresponding public key on each sender, reload or
+   restart the processes, and resume. In-flight data may be lost during
+   rotation. A one-way link cannot tell a sender that the receiver has a
+   mismatched key; inspect downstream errors and verify delivery.
+
+New certificate files and key replacements are checked at
+`udpAuthDirectoryCheckSeconds` intervals or on SIGHUP. Configure the same mode
+on all participants. Encryption-only senders share the receiver's
+`udpAuthMaxKeysPerSender` limit because they have no authenticated identities.
+Post-quantum UDP support is not implemented; it is tracked separately in REQ-65.
+
 Status: authenticated UDP (`udpAuth*` settings, `airgap-cert-subject`) and the
 `airgap-configure` utility are implemented and covered by unit tests and
 Docker testcases TC-60 and TC-61. The combined Kafka/UDP calibration
@@ -1071,6 +1169,14 @@ fingerprint, and never changes imported tuning values. Readers accept files
 without `meta` and the older flat string metadata (`created`, `hostname`, etc.).
 New machine objects use strings except for positive integer `cores` and
 `ramBytes`; unknown string fields remain accepted.
+
+New upstream calibration results also put `legacyTcpMedianEPS.<topic>` and
+`confirmedTcpMedianEPS.<topic>` in `meta` for successful TCP profiles.
+These strings report the selected settings' median destination-Kafka verified
+records/second, rounded to two decimal places. They are informational and do
+not affect selection or import. Older checkpoints have no measurement for
+reused profiles unless it was recorded at the time. UDP's recommended
+`datagramsPerSecond` is a pacing limit and is not an event rate.
 
 The batch runner's version-1 `--save-calibration` files also include `meta`,
 with `UTC`, separately captured `upstream`/`downstream` container information,

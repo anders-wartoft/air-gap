@@ -37,6 +37,9 @@ type Settings struct {
 	explicit map[string]bool
 
 	Enabled                 bool
+	Mode                    string
+	RecipientPublicKeyFile  string
+	RecipientPrivateKeyFile string
 	SenderDN                string
 	RecipientDN             string
 	IdentityDir             string
@@ -106,6 +109,9 @@ func strDef(name string, roles int, kind settingKind, f func(*Settings) *string)
 
 var settingDefs = []settingDef{
 	{name: "udpAuthEnabled", roles: roleBoth, kind: kindBool, boolean: func(s *Settings) *bool { return &s.Enabled }},
+	{name: "udpAuthMode", roles: roleBoth, kind: kindEnum, enum: []string{"authenticated", "encryption-only"}, str: func(s *Settings) *string { return &s.Mode }},
+	strDef("udpAuthRecipientPublicKeyFile", roleSender, kindOptionalPath, func(s *Settings) *string { return &s.RecipientPublicKeyFile }),
+	strDef("udpAuthRecipientPrivateKeyFile", roleReceiver, kindOptionalPath, func(s *Settings) *string { return &s.RecipientPrivateKeyFile }),
 	strDef("udpAuthSenderDN", roleSender, kindDN, func(s *Settings) *string { return &s.SenderDN }),
 	strDef("udpAuthRecipientDN", roleBoth, kindDN, func(s *Settings) *string { return &s.RecipientDN }),
 	strDef("udpAuthIdentityDir", roleBoth, kindPath, func(s *Settings) *string { return &s.IdentityDir }),
@@ -144,7 +150,7 @@ const maxDurationSeconds = int64(1<<63-1) / int64(time.Second)
 // NewSettings returns the defaults for role.
 func NewSettings(role Role) Settings {
 	return Settings{
-		role: role, explicit: map[string]bool{},
+		role: role, explicit: map[string]bool{}, Mode: "authenticated",
 		CRLFailurePolicy: "warn", ImportEnabled: true,
 		SenderMaxExpiredSeconds: -1, RecipientMaxExpiredSeconds: -1,
 		MaxKeyAgeSeconds: 3600, ExpiryGraceSeconds: 300, FutureToleranceSeconds: 300,
@@ -349,6 +355,47 @@ func (s Settings) Validate() error {
 			errs = append(errs, fmt.Errorf("%s: %v", name, err))
 		}
 	}
+	if s.Mode == "encryption-only" {
+		if s.RecipientMaxExpiredSeconds > 0 {
+			errs = append(errs, errors.New("udpAuthRecipientMaxExpiredSeconds cannot permit expired certificates in encryption-only mode"))
+		}
+		switch s.role {
+		case RoleSender:
+			if s.PreannounceSeconds >= s.MaxKeyAgeSeconds {
+				errs = append(errs, errors.New("udpAuthPreannounceSeconds must be less than udpAuthMaxKeyAgeSeconds"))
+			}
+			if s.RecipientPublicKeyFile != "" {
+				if s.RecipientCertDir != "" || s.RecipientDN != "" {
+					errs = append(errs, errors.New("udpAuthRecipientPublicKeyFile cannot be combined with recipient certificate settings"))
+				}
+			} else {
+				dn(s.RecipientDN, "udpAuthRecipientDN")
+				require(s.RecipientCertDir, "udpAuthRecipientCertDir")
+			}
+			if s.SenderDN != "" || s.IdentityDir != "" {
+				errs = append(errs, errors.New("sender identity settings are not used in encryption-only mode"))
+			}
+		case RoleReceiver:
+			if s.RecipientPrivateKeyFile != "" {
+				if s.IdentityDir != "" || s.RecipientDN != "" {
+					errs = append(errs, errors.New("udpAuthRecipientPrivateKeyFile cannot be combined with recipient certificate settings"))
+				}
+			} else {
+				dn(s.RecipientDN, "udpAuthRecipientDN")
+				require(s.IdentityDir, "udpAuthIdentityDir")
+			}
+			if s.SenderTrustMode != "" || s.SenderTrustDir != "" || s.AllowlistFile != "" || s.CRLDir != "" {
+				errs = append(errs, errors.New("sender trust settings are not used in encryption-only mode"))
+			}
+		}
+		return errors.Join(errs...)
+	}
+	if s.Mode != "authenticated" {
+		return fmt.Errorf("invalid udpAuthMode %q", s.Mode)
+	}
+	if s.RecipientPublicKeyFile != "" || s.RecipientPrivateKeyFile != "" {
+		errs = append(errs, errors.New("raw recipient keys require udpAuthMode=encryption-only"))
+	}
 	dn(s.RecipientDN, "udpAuthRecipientDN")
 	require(s.IdentityDir, "udpAuthIdentityDir")
 	switch s.role {
@@ -390,15 +437,22 @@ func (s Settings) SenderConfig(payloadSize int) (SenderConfig, error) {
 	if err := s.Validate(); err != nil {
 		return SenderConfig{}, err
 	}
-	sdn, err := ParseDN(s.SenderDN)
-	if err != nil {
-		return SenderConfig{}, err
+	var sdn, rdn DN
+	var err error
+	if s.SenderDN != "" {
+		sdn, err = ParseDN(s.SenderDN)
+		if err != nil {
+			return SenderConfig{}, err
+		}
 	}
-	rdn, err := ParseDN(s.RecipientDN)
-	if err != nil {
-		return SenderConfig{}, err
+	if s.RecipientDN != "" {
+		rdn, err = ParseDN(s.RecipientDN)
+		if err != nil {
+			return SenderConfig{}, err
+		}
 	}
 	return SenderConfig{
+		EncryptionOnly: s.Mode == "encryption-only", RecipientPublicKeyFile: s.RecipientPublicKeyFile,
 		SenderDN: sdn, RecipientDN: rdn, IdentityDir: s.IdentityDir,
 		IdentityKeyPasswordFile: s.IdentityKeyPasswordFile, RecipientCertDir: s.RecipientCertDir,
 		SenderMaxExpired: s.SenderMaxExpiredSeconds, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
@@ -415,19 +469,27 @@ func (s Settings) ReceiverConfig() (ReceiverConfig, error) {
 	if err := s.Validate(); err != nil {
 		return ReceiverConfig{}, err
 	}
-	rdn, err := ParseDN(s.RecipientDN)
-	if err != nil {
-		return ReceiverConfig{}, err
+	var rdn DN
+	var mode TrustMode
+	var err error
+	if s.RecipientDN != "" {
+		rdn, err = ParseDN(s.RecipientDN)
+		if err != nil {
+			return ReceiverConfig{}, err
+		}
 	}
-	mode, err := ParseTrustMode(s.SenderTrustMode)
-	if err != nil {
-		return ReceiverConfig{}, err
+	if s.Mode != "encryption-only" {
+		mode, err = ParseTrustMode(s.SenderTrustMode)
+		if err != nil {
+			return ReceiverConfig{}, err
+		}
 	}
 	policy, err := ParseCRLPolicy(s.CRLFailurePolicy)
 	if err != nil {
 		return ReceiverConfig{}, err
 	}
 	return ReceiverConfig{
+		EncryptionOnly: s.Mode == "encryption-only", RecipientPrivateKeyFile: s.RecipientPrivateKeyFile,
 		RecipientDN: rdn, IdentityDir: s.IdentityDir, IdentityKeyPasswordFile: s.IdentityKeyPasswordFile,
 		TrustMode: mode, SenderTrustDir: s.SenderTrustDir,
 		AllowlistFile: s.AllowlistFile, CRLDir: s.CRLDir, CRLFailurePolicy: policy,
@@ -453,6 +515,9 @@ func (s Settings) Import(now time.Time) (map[string]ImportReport, error) {
 	if !s.Enabled || !s.ImportEnabled {
 		return reports, nil
 	}
+	if s.Mode == "encryption-only" && (s.RecipientPublicKeyFile != "" || s.RecipientPrivateKeyFile != "") {
+		return reports, nil
+	}
 	var errs []error
 	run := func(dest string, f func() (ImportReport, error)) {
 		rep, err := f()
@@ -462,8 +527,18 @@ func (s Settings) Import(now time.Time) (map[string]ImportReport, error) {
 		}
 	}
 	identityDN := s.RecipientDN
-	if s.role == RoleSender {
+	if s.role == RoleSender && s.Mode != "encryption-only" {
 		identityDN = s.SenderDN
+	}
+	if s.Mode == "encryption-only" && s.role == RoleSender {
+		recipient, err := ParseDN(s.RecipientDN)
+		if err != nil {
+			return reports, err
+		}
+		run(s.RecipientCertDir, func() (ImportReport, error) {
+			return ImportPublic(s.RecipientCertDir, recipient.Equal, now)
+		})
+		return reports, errors.Join(errs...)
 	}
 	dn, err := ParseDN(identityDN)
 	if err != nil {

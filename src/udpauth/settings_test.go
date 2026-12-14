@@ -26,6 +26,34 @@ func TestSettingsDefaults(t *testing.T) {
 	}
 }
 
+func TestEncryptionOnlySettings(t *testing.T) {
+	for _, tc := range []struct {
+		role   Role
+		values map[string]string
+	}{
+		{RoleSender, map[string]string{"udpAuthRecipientPublicKeyFile": "/public.pem"}},
+		{RoleReceiver, map[string]string{"udpAuthRecipientPrivateKeyFile": "/private.pem"}},
+		{RoleSender, map[string]string{"udpAuthRecipientDN": testRecipientDN, "udpAuthRecipientCertDir": "/certs"}},
+		{RoleReceiver, map[string]string{"udpAuthRecipientDN": testRecipientDN, "udpAuthIdentityDir": "/identities"}},
+	} {
+		s := NewSettings(tc.role)
+		tc.values["udpAuthEnabled"] = "true"
+		tc.values["udpAuthMode"] = "encryption-only"
+		for k, v := range tc.values {
+			if _, err := s.Set(k, v); err != nil {
+				t.Fatalf("%s: %v", k, err)
+			}
+		}
+		if err := s.Validate(); err != nil {
+			t.Errorf("role %v: %v", tc.role, err)
+		}
+		s.Set("udpAuthRecipientMaxExpiredSeconds", "1")
+		if err := s.Validate(); err == nil {
+			t.Error("encryption-only mode must reject expired-certificate allowance")
+		}
+	}
+}
+
 func TestSettingsSetIsRoleAware(t *testing.T) {
 	sender, receiver := NewSettings(RoleSender), NewSettings(RoleReceiver)
 	if handled, err := sender.Set("udpAuthSenderTrustMode", "ca"); !handled || err == nil {

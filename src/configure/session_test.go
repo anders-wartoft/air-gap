@@ -526,6 +526,10 @@ func TestSessionGoBackReevaluatesConditionalQuestions(t *testing.T) {
 				back = true
 				return "", errGoBack
 			}
+		case "shared.udpAuthMode":
+			if back {
+				return "", errGoBack
+			}
 		}
 		return s.ask(id, prompt)
 	}

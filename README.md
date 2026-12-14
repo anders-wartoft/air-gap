@@ -3,9 +3,9 @@
 For a short introduction and setup guide, see the [TL;DR](docs/tldr.md).
 
 This project transfers events from Kafka topics over UDP or TCP, including
-hardware-diode deployments. For UDP deployments requiring encryption and
-sender authentication, use authenticated UDP (`udpAuthEnabled`); see
-[UDP sender authentication](docs/UDP-Sender-Authentication.md).
+hardware-diode deployments. Encrypted UDP supports authenticated senders or
+an explicit encryption-only mode without sender authentication; see
+[UDP security and configuration](docs/UDP-Sender-Authentication.md).
 
 ## Overview
 
@@ -138,17 +138,18 @@ A few messages should now be sent from upstream and received by downstream. From
 
 ### Upstream
 
-Upstream has two main purposes, to read events from the upstream Kafka, and to send the events to the UDP receiver. UDP encryption and sender authentication are provided by authenticated UDP,
-enabled with `udpAuthEnabled`; see
-[UDP sender authentication](docs/UDP-Sender-Authentication.md). The legacy
+Upstream reads events from Kafka and sends them to the UDP receiver.
+Encrypted UDP is enabled with `udpAuthEnabled`; the default authenticated mode
+verifies sender identity, while `udpAuthMode=encryption-only` does not. See
+[UDP security and configuration](docs/UDP-Sender-Authentication.md). The legacy
 unauthenticated UDP encryption settings have been removed. See
 [Encryption.md](docs/Encryption.md) for compatibility behavior and migration.
 
 ### Downstream
 
 Downstream receives UDP or TCP data and writes events to a configured Kafka
-topic. With authenticated UDP enabled, it verifies the sender and decrypts
-authenticated UDP data before delivery. Without authenticated UDP, the UDP
+topic. With encrypted UDP enabled, it decrypts data before delivery; sender
+identity is verified only in authenticated mode. Without encrypted UDP, the
 transport does not provide confidentiality. Downstream writes events with the
 upstream Kafka topic name, partition ID and position as the downstream key;
 the topic can be configured and is then consumed by gap detection.
@@ -1377,6 +1378,14 @@ nonzero. [`airgap-configure`](#generating-configuration-with-airgap-configure) r
 offers the successful recommendations as defaults. Upstream's
 `udpPacingDatagramsPerSecond`, `udpPacingBytesPerSecond`, and
 `udpPacingBurstDatagrams` come from the `udp` profile.
+
+For each successful TCP profile produced by `upstream --calibrate`, `meta` includes
+`legacyTcpMedianEPS.<topic>` or `confirmedTcpMedianEPS.<topic>` as a
+human-readable string. This is the median destination-Kafka verified
+records/second for the selected settings, not necessarily the fastest trial.
+Existing checkpoints without these measurements remain valid; resumed
+profiles retain their original measurement when available. UDP pacing
+datagrams/second is a recommended limit, not measured events/second.
 
 The Docker test runner calibrates once before UDP batches with:
 

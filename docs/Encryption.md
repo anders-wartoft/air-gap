@@ -26,6 +26,25 @@ sender and receiver together.
 
 When `transport=tcp` and TLS is configured, the TCP connection is protected by TLS 1.3 by default (TLS 1.2 is also supported with explicit cipher suite selection). Mutual TLS (mTLS) is supported: downstream can require upstream to present a client certificate, and upstream validates the server certificate CN against a configurable regex (useful for load-balanced deployments).
 
+At DEBUG level, both endpoints report the negotiated TLS key-exchange group
+after a successful TCP handshake (also as `airgap.tls.key_exchange` in OTLP
+logs). With the current Go runtime, `X25519MLKEM768` denotes hybrid X25519 and
+ML-KEM-768 key exchange; by default a classical group such as `X25519` can
+still be negotiated. The group is not the cipher suite or the
+certificate-signature algorithm.
+
+To require hybrid key exchange on the TCP link, set
+`tcpTLSRequireHybridKeyExchange=true` on upstream and downstream. The
+corresponding environment variables are
+`AIRGAP_UPSTREAM_TCP_TLS_REQUIRE_HYBRID_KEY_EXCHANGE` and
+`AIRGAP_DOWNSTREAM_TCP_TLS_REQUIRE_HYBRID_KEY_EXCHANGE`. The default is
+`false`. When enabled, TCP must use TLS 1.3 and a peer that supports
+`X25519MLKEM768`; no classical-only or plaintext fallback is permitted. This
+works with both CA and pinned TCP TLS. Existing RSA/EC certificates and pins
+still provide classical authentication, not post-quantum authentication.
+This setting does not affect Kafka TLS or UDP; verify each deployment and peer
+independently.
+
 ### Pinned Public-Key TLS (initial implementation)
 
 Set `tcpTLSAuthMode=pinned` to authorize exact peer public keys without a CA.

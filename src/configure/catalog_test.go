@@ -426,6 +426,28 @@ func TestCatalogSettingsAreSelfConsistent(t *testing.T) {
 	}
 }
 
+func TestEncryptionOnlyWizardFields(t *testing.T) {
+	for _, name := range []string{"upstream", "resend", "downstream"} {
+		c := Find(name)
+		values := c.Defaults()
+		values["transport"] = "udp"
+		values["udpAuthEnabled"] = "true"
+		values["udpAuthMode"] = "encryption-only"
+		for _, key := range []string{"udpAuthSenderDN", "udpAuthSenderTrustMode", "udpAuthSenderTrustDir"} {
+			if s := c.Setting(key); s != nil && s.IsActive(values) {
+				t.Errorf("%s.%s should not be requested in encryption-only mode", name, key)
+			}
+		}
+		key := "udpAuthRecipientPublicKeyFile"
+		if name == "downstream" {
+			key = "udpAuthRecipientPrivateKeyFile"
+		}
+		if !c.Setting(key).IsActive(values) {
+			t.Errorf("%s.%s should be requested", name, key)
+		}
+	}
+}
+
 func TestDedupDefaultsRetainThirtyDaysAtTenThousandEPS(t *testing.T) {
 	values := Find("dedup").Defaults()
 	size, _ := strconv.ParseInt(values["WINDOW_SIZE"], 10, 64)

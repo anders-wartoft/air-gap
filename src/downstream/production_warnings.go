@@ -32,6 +32,9 @@ func (c TransferConfiguration) WarnProductionConfiguration(phase string) {
 			warn("tcpTLSClientAuth", c.tcpTLSClientAuth, "TLS clients are not required to authenticate.")
 		}
 	} else {
+		if c.udpAuth.Enabled && c.udpAuth.Mode == "encryption-only" {
+			warn("udpAuthMode", c.udpAuth.Mode, "UDP senders are not authenticated; anyone with the recipient public key can inject events, and replay is not prevented.")
+		}
 		if c.rcvBufSize < 4194304 {
 			warn("rcvBufSize", c.rcvBufSize, "Small requested socket buffers increase UDP overflow risk.")
 		}

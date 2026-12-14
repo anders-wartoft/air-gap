@@ -119,12 +119,13 @@ type coordinator struct {
 	result *Result
 	trials int
 	// plannedTrials is the estimated total number of trials; see estimateTrials.
-	plannedTrials int
-	started       time.Time
-	completed     int
-	skipped       int
-	reused        int
-	best          *observedRun
+	plannedTrials     int
+	started           time.Time
+	completed         int
+	skipped           int
+	reused            int
+	best              *observedRun
+	selectedMedianEPS float64
 }
 
 func (c *coordinator) observe(values map[string]int64, sent, received int64, elapsed time.Duration) {
@@ -266,6 +267,9 @@ func (c *coordinator) runProfile(topic, profile string, stage func() (map[string
 	switch {
 	case err == nil:
 		c.result.SetSuccess(topic, profile, values)
+		if profile == LegacyTCP || profile == ConfirmedTCP {
+			c.result.setMedianEPS(topic, profile, c.selectedMedianEPS)
+		}
 		if c.cfg.Checkpoint != nil {
 			if err := c.cfg.Checkpoint(c.result); err != nil {
 				return false, fmt.Errorf("checkpoint calibration result: %w", err)
@@ -354,6 +358,13 @@ func (c *coordinator) kafkaStage(ctx context.Context, topic string, confirmed bo
 	if err != nil {
 		return nil, failProfile("%v", err)
 	}
+	var selected []float64
+	for _, m := range ms {
+		if maps.Equal(m.Params, chosen) {
+			selected = append(selected, m.EPS)
+		}
+	}
+	c.selectedMedianEPS = median(selected)
 	out := map[string]int64{}
 	for k, v := range chosen {
 		out[k] = int64(v)

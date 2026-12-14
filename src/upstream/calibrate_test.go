@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +15,41 @@ import (
 
 	"sitia.nu/airgap/src/calibration"
 	"sitia.nu/airgap/src/internal/calibrationmeta"
+	"sitia.nu/airgap/src/version"
 )
+
+func TestStartupBanner(t *testing.T) {
+	if mode := os.Getenv("AIRGAP_TEST_UPSTREAM_STARTUP"); mode != "" {
+		switch mode {
+		case "normal":
+			os.Args = []string{"upstream", "first.properties", "second.properties"}
+		case "calibration":
+			os.Args = []string{"upstream", "--calibrate", "--unsupported"}
+		case "key-generation":
+			os.Args = []string{"upstream", "--generate-tls-keysets=2"}
+		}
+		Main("test-build")
+		return
+	}
+	for _, mode := range []string{"normal", "calibration", "key-generation"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("AIRGAP_TEST_UPSTREAM_STARTUP", mode)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestStartupBanner$")
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("exit = %v, output = %s", err, out)
+			}
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			versionLine := "[INFO] Upstream version: " + version.GitVersion + " starting up..."
+			buildLine := "[INFO] Build number: test-build"
+			if len(lines) < 3 || !strings.HasSuffix(lines[0], versionLine) || !strings.HasSuffix(lines[1], buildLine) ||
+				strings.Count(string(out), versionLine) != 1 || strings.Count(string(out), buildLine) != 1 {
+				t.Fatalf("unexpected startup output: %s", out)
+			}
+		})
+	}
+}
 
 func TestCalibrationArguments(t *testing.T) {
 	a, err := parseCalibrationArgs([]string{"up.properties", "--options=o.json"})

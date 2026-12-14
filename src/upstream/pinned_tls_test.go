@@ -1,11 +1,16 @@
 package upstream
 
 import (
+	"crypto/tls"
+	"encoding/pem"
+	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"sitia.nu/airgap/src/internal/pinnedtest"
+	"sitia.nu/airgap/src/internal/pinnedtls"
 )
 
 func TestPinnedTLSGenerationHelper(t *testing.T) {
@@ -24,6 +29,87 @@ func TestPinnedTLSGeneration(t *testing.T) {
 
 func TestPinnedTLSAuthentication(t *testing.T) {
 	pinnedtest.Authentication(t, pinnedTLSFixture, false)
+}
+
+func TestPinnedTLSHybridKeyExchange(t *testing.T) {
+	pinnedtest.HybridKeyExchange(t, pinnedTLSFixture, false)
+}
+
+func TestHybridTLSConfigurationAndReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upstream.properties")
+	if err := os.WriteFile(path, []byte("tcpTLSRequireHybridKeyExchange=true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := ReadParameters(path, DefaultConfiguration())
+	if err != nil || !c.tcpTLSRequireHybridKeyExchange {
+		t.Fatalf("property not applied: %+v, %v", c, err)
+	}
+	t.Setenv("AIRGAP_UPSTREAM_TCP_TLS_REQUIRE_HYBRID_KEY_EXCHANGE", "false")
+	c = overrideConfiguration(c)
+	if c.tcpTLSRequireHybridKeyExchange {
+		t.Fatal("environment did not override property")
+	}
+	c = parseCommandLineOverrides([]string{"--tcpTLSRequireHybridKeyExchange=true"}, c)
+	c.transport = "tcp"
+	if !c.tcpTLSRequireHybridKeyExchange || c.validateTLSMode() == nil {
+		t.Fatal("hybrid policy must reject plaintext TCP")
+	}
+	c.tcpTLSEnabled = true
+	c.tcpTLSCipherSuites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+	if c.validateTLSMode() == nil {
+		t.Fatal("hybrid policy must reject TLS 1.2 configuration")
+	}
+
+	fixture := httptest.NewTLSServer(nil)
+	cert := fixture.TLS.Certificates[0].Certificate[0]
+	fixture.Close()
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &TCPAdapter{tlsConfig: &tls.Config{}}
+	adapter.SetTLSReloadParams(caPath, "", "", "", "", "", true)
+	if err := adapter.ReloadTLSConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if groups := adapter.tlsConfig.CurvePreferences; len(groups) != 1 || groups[0] != tls.X25519MLKEM768 {
+		t.Fatalf("reload lost hybrid policy: %v", groups)
+	}
+	if err := os.WriteFile(path, []byte("tcpTLSRequireHybridKeyExchange=invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadParameters(path, DefaultConfiguration()); err == nil {
+		t.Fatal("invalid hybrid policy accepted")
+	}
+}
+
+func TestPinnedHybridPolicySurvivesReload(t *testing.T) {
+	dir, trust := t.TempDir(), t.TempDir()
+	_, err := pinnedtls.GenerateCommand([]string{"--generate-tls-key", "--tls-key-output-dir=" + dir, "--tls-key-name=identity", "--tls-key-role=client"}, "client", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := DefaultConfiguration()
+	c.transport, c.tcpTLSEnabled, c.tcpTLSAuthMode = "tcp", true, "pinned"
+	c.tcpTLSCertFile, c.tcpTLSKeyFile, c.tcpTLSTrustedKeysDir = filepath.Join(dir, "identity-1.crt"), filepath.Join(dir, "identity-1.key"), trust
+	c.tcpTLSRequireHybridKeyExchange = true
+	snapshot, err := pinnedtls.Prepare(c.tcpTLSCertFile, c.tcpTLSKeyFile, trust, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.RequireHybridKeyExchange()
+	manager, err := pinnedtls.NewManager(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &TCPAdapter{pinManager: manager}
+	if err := adapter.reloadPinned(c); err != nil {
+		t.Fatal(err)
+	}
+	groups := manager.Config().CurvePreferences
+	if len(groups) != 1 || groups[0] != tls.X25519MLKEM768 {
+		t.Fatalf("pinned reload lost hybrid policy: %v", groups)
+	}
 }
 
 func TestPinnedTLSCACompatibility(t *testing.T) {

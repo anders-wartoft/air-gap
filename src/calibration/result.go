@@ -91,13 +91,41 @@ func (r *Result) ReuseSuccesses(previous *Result) {
 		return
 	}
 	r.Meta = previous.Meta.Clone()
+	for key := range r.Meta {
+		if strings.HasPrefix(key, LegacyTCP+"MedianEPS.") || strings.HasPrefix(key, ConfirmedTCP+"MedianEPS.") {
+			delete(r.Meta, key)
+		}
+	}
 	for _, topic := range r.topics {
 		for _, p := range Profiles {
 			if pr := previous.Profile(topic, p); pr.Status == StatusSucceeded {
 				r.SetSuccess(topic, p, pr.Values)
+				if p == LegacyTCP || p == ConfirmedTCP {
+					key := medianEPSKey(topic, p)
+					if value, ok := previous.Meta[key]; ok {
+						r.Meta[key] = value
+					}
+				}
 			}
 		}
 	}
+}
+
+func medianEPSKey(topic, profile string) string {
+	return profile + "MedianEPS." + topic
+}
+
+func (r *Result) clearMedianEPS(topic, profile string) {
+	if profile == LegacyTCP || profile == ConfirmedTCP {
+		delete(r.Meta, medianEPSKey(topic, profile))
+	}
+}
+
+func (r *Result) setMedianEPS(topic, profile string, eps float64) {
+	if r.Meta == nil {
+		r.Meta = make(calibrationmeta.Metadata)
+	}
+	r.Meta[medianEPSKey(topic, profile)] = fmt.Sprintf("%.2f", eps)
 }
 
 // sanitizeReason keeps the first non-empty line, so multi-line error output
@@ -136,16 +164,19 @@ func (r *Result) SetSuccess(topic, p string, values map[string]int64) {
 		v[k] = n
 	}
 	*r.profile(topic, p) = ProfileResult{Status: StatusSucceeded, Values: v}
+	r.clearMedianEPS(topic, p)
 }
 
 // SetFailed records a failed profile with the first line of reason.
 func (r *Result) SetFailed(topic, p, reason string) {
 	*r.profile(topic, p) = ProfileResult{Status: StatusFailed, Reason: sanitizeReason(reason, "failed without a reported reason")}
+	r.clearMedianEPS(topic, p)
 }
 
 // SetSkipped records a profile that was not measured.
 func (r *Result) SetSkipped(topic, p, reason string) {
 	*r.profile(topic, p) = ProfileResult{Status: StatusSkipped, Reason: sanitizeReason(reason, "not measured")}
+	r.clearMedianEPS(topic, p)
 }
 
 // Profile returns a copy of one profile's outcome.

@@ -5,10 +5,14 @@ import (
 	"fmt"
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
+	"sitia.nu/airgap/src/internal/tlspolicy"
 	"sitia.nu/airgap/src/logging"
 )
 
 func (c TransferConfiguration) validateTLSMode() error {
+	if err := tlspolicy.ValidateHybridKeyExchange(c.tcpTLSRequireHybridKeyExchange, c.transport, c.tcpTLSCertFile != "", c.tcpTLSCipherSuites); err != nil {
+		return err
+	}
 	if c.tcpTLSPinIdleSeconds < 0 || (c.tcpTLSPinIdleSeconds > 0 && c.tcpTLSAuthMode != "pinned") {
 		return fmt.Errorf("tcpTLSPinIdleSeconds must be nonnegative and requires pinned TLS when enabled")
 	}
@@ -31,13 +35,21 @@ func (c TransferConfiguration) BuildTLSConfig() (*tls.Config, error) {
 		return nil, err
 	}
 	if c.tcpTLSAuthMode == "pinned" {
-		return pinnedtls.Build(c.tcpTLSCertFile, c.tcpTLSKeyFile, c.tcpTLSTrustedKeysDir, true)
+		cfg, err := pinnedtls.Build(c.tcpTLSCertFile, c.tcpTLSKeyFile, c.tcpTLSTrustedKeysDir, true)
+		if err == nil && c.tcpTLSRequireHybridKeyExchange {
+			tlspolicy.RequireHybridKeyExchange(cfg)
+		}
+		return cfg, err
 	}
 	if c.tcpTLSCertFile == "" {
 		return nil, nil
 	}
-	return buildDownstreamTLSConfig(c.tcpTLSCertFile, c.tcpTLSKeyFile,
+	cfg, err := buildDownstreamTLSConfig(c.tcpTLSCertFile, c.tcpTLSKeyFile,
 		c.tcpTLSKeyPasswordFile, c.tcpTLSCAFile, c.tcpTLSClientAuth, c.tcpTLSCipherSuites)
+	if err == nil && c.tcpTLSRequireHybridKeyExchange {
+		tlspolicy.RequireHybridKeyExchange(cfg)
+	}
+	return cfg, err
 }
 
 func (t *TCPAdapter) reloadPinned(candidate TransferConfiguration) error {
@@ -52,6 +64,9 @@ func (t *TCPAdapter) reloadPinned(candidate TransferConfiguration) error {
 	snapshot, err := pinnedtls.Prepare(candidate.tcpTLSCertFile, candidate.tcpTLSKeyFile, candidate.tcpTLSTrustedKeysDir, true)
 	if err != nil {
 		return err
+	}
+	if candidate.tcpTLSRequireHybridKeyExchange {
+		snapshot.RequireHybridKeyExchange()
 	}
 	result, disconnectErr := t.pinManager.Activate(snapshot)
 	t.trustedDir = candidate.tcpTLSTrustedKeysDir

@@ -1,5 +1,36 @@
 # Release Notes
 
+## 0.2.5-SNAPSHOT
+
+- Upstream and downstream print their version and build number first in
+  calibration mode as well as normal startup. Fresh calibration metadata now
+  records each binary's build number correctly.
+- Upstream calibration results include the selected TCP profiles' median measured
+  records/second as informational metadata, compatible with readers that
+  support the existing metadata format.
+- Added opt-in encryption-only UDP using a pinned P-256 recipient public key
+  or a recipient certificate and matching private key. Set
+  `udpAuthEnabled=true` and `udpAuthMode=encryption-only` on every peer; see
+  [UDP sender authentication](docs/UDP-Sender-Authentication.md) for
+  provisioning and rotation. This mode does **not** authenticate senders or
+  prevent replay, and STATUS packets remain unencrypted and unauthenticated.
+  Authenticated UDP remains available separately.
+- TCP TLS can require TLS 1.3 hybrid X25519MLKEM768 key exchange with
+  `tcpTLSRequireHybridKeyExchange=true`. An incompatible peer is rejected.
+  Existing defaults are unchanged; RSA/EC certificate or pinned-key
+  authentication remains classical, not post-quantum.
+- Go Kafka clients can require the same hybrid TLS key exchange with
+  `kafkaTLSRequireHybridKeyExchange=true` in their properties or
+  `AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE=true` in their environment.
+  Compatible Kafka brokers are required.
+- Java dedup can require hybrid Kafka TLS with
+  `AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE=true`. It requires a compatible
+  SunJSSE JVM and broker; unsupported JVMs fail closed.
+- TCP TLS DEBUG handshake logs now report the negotiated key-exchange group on
+  upstream and downstream. This helps identify hybrid `X25519MLKEM768`
+  connections; it does not enforce hybrid exchange or add post-quantum
+  certificate authentication.
+
 ## 0.2.4-SNAPSHOT
 
 ### Calibration metadata and configuration defaults

@@ -3,24 +3,27 @@ package gaps
 import (
 	"bufio"
 	"os"
+	"strconv"
 	"strings"
 
 	"sitia.nu/airgap/src/internal/properties"
+	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 )
 
 // GapsConfiguration holds configuration for the gaps display tool.
 type GapsConfiguration struct {
-	bootstrapServers string // Kafka bootstrap servers
-	topic            string // Kafka topic to read gap data from
-	groupID          string // Kafka consumer group ID
-	logFileName      string // optional file to redirect logs to
-	certFile         string // TLS certificate file
-	keyFile          string // TLS key file
-	caFile           string // TLS CA file
-	keyPasswordFile  string // file containing the key password
-	logLevel         string // log level: DEBUG, INFO, WARN, ERROR, FATAL
-	mode             string // display mode: "short" (default) or "full"
+	bootstrapServers                 string // Kafka bootstrap servers
+	topic                            string // Kafka topic to read gap data from
+	groupID                          string // Kafka consumer group ID
+	logFileName                      string // optional file to redirect logs to
+	certFile                         string // TLS certificate file
+	keyFile                          string // TLS key file
+	caFile                           string // TLS CA file
+	keyPasswordFile                  string // file containing the key password
+	kafkaTLSRequireHybridKeyExchange bool
+	logLevel                         string // log level: DEBUG, INFO, WARN, ERROR, FATAL
+	mode                             string // display mode: "short" (default) or "full"
 }
 
 var config GapsConfiguration
@@ -102,6 +105,12 @@ func readParameters(fileName string, result GapsConfiguration) (GapsConfiguratio
 			result.caFile = value
 		case "keyPasswordFile":
 			result.keyPasswordFile = value
+		case "kafkaTLSRequireHybridKeyExchange":
+			var err error
+			result.kafkaTLSRequireHybridKeyExchange, err = kafka.ParseHybridKeyExchange(value)
+			if err != nil {
+				return result, err
+			}
 		case "mode":
 			result.mode = strings.ToLower(value)
 		}
@@ -112,6 +121,11 @@ func readParameters(fileName string, result GapsConfiguration) (GapsConfiguratio
 // overrideConfiguration applies environment variable overrides (AIRGAP_GAPS_* prefix).
 func overrideConfiguration(config GapsConfiguration) GapsConfiguration {
 	prefix := "AIRGAP_GAPS_"
+	hybrid, err := kafka.HybridKeyExchangeFromEnvironment(config.kafkaTLSRequireHybridKeyExchange, prefix+"KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE")
+	if err != nil {
+		Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
+	}
+	config.kafkaTLSRequireHybridKeyExchange = hybrid
 	if v := os.Getenv(prefix + "BOOTSTRAP_SERVERS"); v != "" {
 		config.bootstrapServers = v
 	}
@@ -179,6 +193,12 @@ func parseCommandLineOverrides(args []string, config GapsConfiguration) GapsConf
 			config.topic = kv[1]
 		case "groupID":
 			config.groupID = kv[1]
+		case "kafkaTLSRequireHybridKeyExchange":
+			parsed, err := kafka.ParseHybridKeyExchange(kv[1])
+			if err != nil {
+				Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
+			}
+			config.kafkaTLSRequireHybridKeyExchange = parsed
 		case "mode":
 			config.mode = strings.ToLower(kv[1])
 		}
@@ -223,6 +243,7 @@ func logConfiguration(config GapsConfiguration) {
 	Logger.Infof(configApplied("keyFile", config.keyFile), "  keyFile: %s", config.keyFile)
 	Logger.Info(configApplied("keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile), "  caFile: %s", config.caFile)
+	Logger.Infof(configApplied("kafkaTLSRequireHybridKeyExchange", strconv.FormatBool(config.kafkaTLSRequireHybridKeyExchange)), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Logging:")
 	Logger.Infof(configApplied("logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
 	Logger.Infof(configApplied("logFileName", config.logFileName), "  logFileName: %s", config.logFileName)

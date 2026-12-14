@@ -16,6 +16,7 @@ import (
 
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/tcpack"
+	"sitia.nu/airgap/src/internal/tlspolicy"
 	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/udp"
@@ -194,12 +195,13 @@ type TCPAdapter struct {
 	sending       bool
 	sendBuffer    []byte
 	// TLS cert hot-reload: original params stored so ReloadTLSConfig can rebuild on SIGHUP
-	tlsCAFile          string
-	tlsCertFile        string
-	tlsKeyFile         string
-	tlsKeyPasswordFile string
-	tlsCipherSuites    string
-	tlsServerCNRegex   string
+	tlsCAFile                   string
+	tlsCertFile                 string
+	tlsKeyFile                  string
+	tlsKeyPasswordFile          string
+	tlsCipherSuites             string
+	tlsRequireHybridKeyExchange bool
+	tlsServerCNRegex            string
 }
 
 // buildUpstreamTLSConfig constructs a *tls.Config for the upstream TCP client.
@@ -479,12 +481,13 @@ func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Man
 
 // SetTLSReloadParams stores the TLS configuration parameters so the certificate
 // can be reloaded on SIGHUP without restarting the process.
-func (t *TCPAdapter) SetTLSReloadParams(caFile, certFile, keyFile, keyPasswordFile, cipherSuites, serverCNRegex string) {
+func (t *TCPAdapter) SetTLSReloadParams(caFile, certFile, keyFile, keyPasswordFile, cipherSuites, serverCNRegex string, requireHybrid bool) {
 	t.tlsCAFile = caFile
 	t.tlsCertFile = certFile
 	t.tlsKeyFile = keyFile
 	t.tlsKeyPasswordFile = keyPasswordFile
 	t.tlsCipherSuites = cipherSuites
+	t.tlsRequireHybridKeyExchange = requireHybrid
 	t.tlsServerCNRegex = serverCNRegex
 }
 
@@ -566,6 +569,9 @@ func (t *TCPAdapter) ReloadTLSConfig() error {
 			logging.ErrorType(err),
 		), "[TLS upstream] ReloadTLSConfig: buildUpstreamTLSConfig failed: %v", err)
 		return fmt.Errorf("[TLS upstream] certificate reload failed: %w", err)
+	}
+	if t.tlsRequireHybridKeyExchange {
+		tlspolicy.RequireHybridKeyExchange(newCfg)
 	}
 	Logger.Debug(reload, "[TLS upstream] ReloadTLSConfig: new TLS config built successfully")
 
@@ -654,6 +660,16 @@ func (t *TCPAdapter) dialConfig(config *tls.Config) (net.Conn, error) {
 					logging.Str("error.type", "tls.dial"),
 				), "[TLS upstream] Dial %s TLS error: %s", t.addr, errStr)
 			}
+		} else {
+			state := conn.(*tls.Conn).ConnectionState()
+			Logger.Debugf(logging.Event(logging.EventTLSHandshake,
+				logging.Str("airgap.tls.role", "client"),
+				logging.Str("server.address", t.addr),
+				logging.Str("tls.protocol.version", tlsVersionName(state.Version)),
+				logging.Str("tls.cipher", tls.CipherSuiteName(state.CipherSuite)),
+				logging.Str("airgap.tls.key_exchange", state.CurveID.String()),
+			), "[TLS upstream] Connected to %s, %s / %s / key exchange %s",
+				t.addr, tlsVersionName(state.Version), tls.CipherSuiteName(state.CipherSuite), state.CurveID)
 		}
 		return conn, err
 	}

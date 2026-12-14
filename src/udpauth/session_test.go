@@ -2,7 +2,13 @@ package udpauth
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -45,6 +51,257 @@ func TestRoundTripSmallLargeEmptyAndCompressed(t *testing.T) {
 		if got[0].SenderDN != testSenderDN {
 			t.Fatalf("sender DN = %q", got[0].SenderDN)
 		}
+	}
+}
+
+func TestEncryptionOnlyRoundTrip(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw=%t", raw), func(t *testing.T) {
+			w := newWorld(t)
+			up, down := NewSettings(RoleSender), NewSettings(RoleReceiver)
+			for _, s := range []*Settings{&up, &down} {
+				for k, v := range map[string]string{"udpAuthEnabled": "true", "udpAuthMode": "encryption-only"} {
+					if _, err := s.Set(k, v); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			up.Set("udpAuthPreannounceSeconds", "0")
+			if raw {
+				der, err := x509.MarshalPKIXPublicKey(&w.recipKey.PublicKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pub := filepath.Join(t.TempDir(), "public.pem")
+				writeFile(t, pub, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+				up.Set("udpAuthRecipientPublicKeyFile", pub)
+				down.Set("udpAuthRecipientPrivateKeyFile", filepath.Join(w.downIdentity, "recipient.key"))
+			} else {
+				up.Set("udpAuthRecipientDN", testRecipientDN)
+				up.Set("udpAuthRecipientCertDir", w.upRecipients)
+				down.Set("udpAuthRecipientDN", testRecipientDN)
+				down.Set("udpAuthIdentityDir", w.downIdentity)
+			}
+			sc, err := up.SenderConfig(1400)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, err := down.ReceiverConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc.Now, rc.Now = w.clock.Now, w.clock.Now
+			s, err := NewSender(sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewReceiver(rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exchange := s.Tick()
+			if len(exchange) == 0 {
+				t.Fatal("sender did not produce an exchange")
+			}
+			authenticated := w.receiver()
+			if _, err := authenticated.Handle(exchange[0]); err == nil {
+				t.Fatal("authenticated listener accepted encryption-only exchange")
+			}
+			authSender := w.sender()
+			if _, err := r.Handle(authSender.Tick()[0]); err == nil {
+				t.Fatal("encryption-only listener accepted authenticated exchange")
+			}
+			plain := protocol.FormatMessage(protocol.TYPE_CLEARTEXT, "t_0_1", []byte("plain"), 1400)
+			if _, err := r.Handle(plain[0]); err == nil {
+				t.Fatal("encryption-only listener accepted plaintext")
+			}
+			for _, d := range exchange {
+				if _, err := r.Handle(d); err != nil {
+					t.Fatalf("exchange rejected: %v", err)
+				}
+			}
+			badExchange := append([]byte(nil), exchange[0]...)
+			badExchange[len(badExchange)-1] ^= 1
+			if _, err := r.Handle(badExchange); err == nil {
+				t.Fatal("tampered exchange accepted")
+			}
+			if _, err := r.Handle(exchange[0][:len(exchange[0])-1]); err == nil {
+				t.Fatal("truncated exchange accepted")
+			}
+			payload := bytes.Repeat([]byte("sensitive-data"), 400)
+			dgs, err := s.Encode("t_0_1", payload, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range dgs {
+				if bytes.Contains(d, []byte("sensitive-data")) {
+					t.Fatal("plaintext found in UDP datagram")
+				}
+			}
+			got := deliver(t, r, dgs)
+			if len(got) != 1 || !bytes.Equal(got[0].Payload, payload) {
+				t.Fatalf("round trip: %v", got)
+			}
+			if len(deliver(t, r, dgs)) != 1 {
+				t.Fatal("encryption-only replay behavior changed")
+			}
+			dgs[0][len(dgs[0])-1] ^= 1
+			if _, err := r.Handle(dgs[0]); err == nil {
+				t.Fatal("tampered ciphertext accepted")
+			}
+		})
+	}
+}
+
+func TestEncryptionOnlyRecipientCertificateRotation(t *testing.T) {
+	w := newWorld(t)
+	future := w.clock.Now().Add(time.Minute)
+	cert, key := newCert(t, certOpts{name: recipientName(), notBefore: future, notAfter: future.Add(time.Hour)})
+	writePair(t, w.downIdentity, "next", key, cert)
+	writeCert(t, w.upRecipients, "next", cert)
+	s := w.sender(func(c *SenderConfig) { c.EncryptionOnly = true })
+	r := w.receiver(func(c *ReceiverConfig) { c.EncryptionOnly = true })
+	handshake(t, s, r)
+	old := s.currentKeyID()
+	w.clock.Advance(time.Minute - time.Second)
+	s.Tick()
+	if s.currentKeyID() != old {
+		t.Fatal("future certificate selected before notBefore")
+	}
+	w.clock.Advance(2 * time.Second)
+	handshake(t, s, r)
+	if s.currentKeyID() == old {
+		t.Fatal("new valid recipient certificate was not selected")
+	}
+	dgs, err := s.Encode("t_0_1", []byte("event"), false)
+	if err != nil || len(deliver(t, r, dgs)) != 1 {
+		t.Fatalf("delivery after certificate rotation: %v", err)
+	}
+}
+
+func TestEncryptionOnlyWrongRecipientKey(t *testing.T) {
+	w := newWorld(t)
+	pub := filepath.Join(t.TempDir(), "recipient.pub")
+	_, other := newCert(t, certOpts{name: recipientName()})
+	der, err := x509.MarshalPKIXPublicKey(&other.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, pub, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	s := w.sender(func(c *SenderConfig) { c.EncryptionOnly = true; c.RecipientPublicKeyFile = pub })
+	r := w.receiver(func(c *ReceiverConfig) {
+		c.EncryptionOnly = true
+		c.RecipientPrivateKeyFile = filepath.Join(w.downIdentity, "recipient.key")
+	})
+	for _, d := range s.Tick() {
+		if _, err := r.Handle(d); err == nil {
+			t.Fatal("exchange for wrong recipient accepted")
+		}
+	}
+	dgs, err := s.Encode("t_0_1", []byte("event"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Handle(dgs[0]); err == nil {
+		t.Fatal("data for wrong recipient accepted")
+	}
+}
+
+func TestEncryptionOnlyRejectsWrongCurve(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "public.pem")
+	writeFile(t, path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	if _, _, err := loadRawPublicKey(path); err == nil {
+		t.Fatal("non-P-256 key must be rejected")
+	}
+}
+
+func TestEncryptionOnlyRecipientExpiry(t *testing.T) {
+	w := newWorld(t)
+	cert, key := newCert(t, certOpts{name: recipientName(), notBefore: w.clock.Now().Add(-time.Hour), notAfter: w.clock.Now().Add(time.Minute)})
+	writePair(t, w.downIdentity, "recipient", key, cert)
+	writeCert(t, w.upRecipients, "recipient", cert)
+	s := w.sender(func(c *SenderConfig) { c.EncryptionOnly = true })
+	r := w.receiver(func(c *ReceiverConfig) { c.EncryptionOnly = true })
+	handshake(t, s, r)
+	dgs, err := s.Encode("t_0_1", []byte("event"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.clock.Advance(time.Minute + time.Second)
+	if _, err := r.Handle(dgs[0]); err == nil {
+		t.Fatal("data accepted after recipient certificate expiry")
+	}
+	if _, err := s.Encode("t_0_2", []byte("event"), false); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("sender must pause after recipient certificate expiry: %v", err)
+	}
+}
+
+func TestEncryptionOnlyRawKeyReload(t *testing.T) {
+	w := newWorld(t)
+	pub := filepath.Join(t.TempDir(), "recipient.pub")
+	writePublic := func() {
+		der, err := x509.MarshalPKIXPublicKey(&w.recipKey.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, pub, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	}
+	writePublic()
+	s := w.sender(func(c *SenderConfig) { c.EncryptionOnly = true; c.RecipientPublicKeyFile = pub })
+	r := w.receiver(func(c *ReceiverConfig) {
+		c.EncryptionOnly = true
+		c.RecipientPrivateKeyFile = filepath.Join(w.downIdentity, "recipient.key")
+	})
+	handshake(t, s, r)
+	old, err := s.Encode("t_0_1", []byte("event"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, pub, []byte("invalid"))
+	if err := s.Reload(); err == nil {
+		t.Fatal("invalid public key reload must fail")
+	}
+	if _, err := s.Encode("t_0_2", []byte("event"), false); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("sender must pause on invalid public key: %v", err)
+	}
+	if err := os.Remove(pub); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err == nil {
+		t.Fatal("missing public key reload must fail")
+	}
+	cert, key := newCert(t, certOpts{name: recipientName()})
+	w.recipKey = key
+	writePair(t, w.downIdentity, "recipient", key, cert)
+	if err := r.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Handle(old[0]); err == nil {
+		t.Fatal("old traffic key survived raw recipient key rotation")
+	}
+	writePublic()
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	handshake(t, s, r)
+	next, err := s.Encode("t_0_3", []byte("after rotation"), false)
+	if err != nil || len(deliver(t, r, next)) != 1 {
+		t.Fatalf("delivery after raw key rotation failed: %v", err)
+	}
+	writeFile(t, filepath.Join(w.downIdentity, "recipient.key"), []byte("invalid"))
+	if err := r.Reload(); err == nil {
+		t.Fatal("invalid private key reload must fail")
+	}
+	if _, err := r.Handle(next[0]); err == nil {
+		t.Fatal("receiver retained traffic key after invalid private key reload")
 	}
 }
 
@@ -374,6 +631,71 @@ func TestSenderCertificateRotationWithoutRestart(t *testing.T) {
 	dgs, _ := s.Encode("t_0_1", []byte("x"), false)
 	if got := deliver(t, r, dgs); len(got) != 1 {
 		t.Fatal("data after sender rotation must be accepted")
+	}
+}
+
+func TestPreissuedSenderCertificatesAcrossTenYears(t *testing.T) {
+	w := newWorld(t)
+	for _, path := range []string{
+		filepath.Join(w.upIdentity, "sender.crt"),
+		filepath.Join(w.upIdentity, "sender.key"),
+		filepath.Join(w.downTrust, "sender.crt"),
+		filepath.Join(w.downIdentity, "recipient.crt"),
+		filepath.Join(w.downIdentity, "recipient.key"),
+		filepath.Join(w.upRecipients, "recipient.crt"),
+	} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := w.clock.Now().Add(-time.Minute)
+	const year = 365 * 24 * time.Hour
+	recipient, recipientKey := newCert(t, certOpts{
+		name: recipientName(), notBefore: start, notAfter: start.Add(11 * year),
+	})
+	writePair(t, w.downIdentity, "recipient", recipientKey, recipient)
+	writeCert(t, w.upRecipients, "recipient", recipient)
+	var senders []*x509.Certificate
+	for i := 0; i < 10; i++ {
+		begin := start.Add(time.Duration(i) * year)
+		cert, key := newCert(t, certOpts{
+			name: senderName(), notBefore: begin, notAfter: begin.Add(year + 14*24*time.Hour),
+		})
+		name := fmt.Sprintf("sender-%02d", i)
+		writePair(t, w.upIdentity, name, key, cert)
+		writeCert(t, w.downTrust, name, cert)
+		senders = append(senders, cert)
+	}
+	s := w.sender(func(c *SenderConfig) {
+		c.SenderMaxExpired, c.RecipientMaxExpired = 0, 0
+	})
+	r := w.receiver(func(c *ReceiverConfig) {
+		c.SenderMaxExpired, c.RecipientMaxExpired = 0, 0
+	})
+	for i, cert := range senders {
+		if i > 0 {
+			w.clock.Advance(year)
+		}
+		if got := s.SelectedSender(); got != Fingerprint(cert) {
+			t.Fatalf("year %d: selected wrong sender certificate", i+1)
+		}
+		handshake(t, s, r)
+		dgs, err := s.Encode(fmt.Sprintf("t_0_%d", i), []byte("event"), false)
+		if err != nil {
+			t.Fatalf("year %d: encode: %v", i+1, err)
+		}
+		if got := deliver(t, r, dgs); len(got) != 1 {
+			t.Fatalf("year %d: delivery count = %d", i+1, len(got))
+		}
+	}
+	w.clock.Advance(year - 2*time.Minute)
+	if got := s.SelectedSender(); got != Fingerprint(senders[9]) {
+		t.Fatal("last pre-issued certificate was not selected near the end of year 10")
+	}
+	handshake(t, s, r)
+	dgs, err := s.Encode("t_0_10", []byte("event"), false)
+	if err != nil || len(deliver(t, r, dgs)) != 1 {
+		t.Fatalf("delivery near the end of year 10 failed: %v", err)
 	}
 }
 

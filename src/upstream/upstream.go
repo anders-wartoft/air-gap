@@ -18,6 +18,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"sitia.nu/airgap/src/internal/pinnedtls"
 	"sitia.nu/airgap/src/internal/udpauthrt"
+	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/mtu"
 	"sitia.nu/airgap/src/protocol"
@@ -113,6 +114,7 @@ var BuildNumber = "dev"
 
 func SetConfig(conf TransferConfiguration) {
 	config = conf
+	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
 }
 
 func translateTopic(input string) string {
@@ -829,6 +831,12 @@ func kafkaHandlerWithContext(ctx context.Context, timeFrom time.Time, udpClient 
 }
 
 func Main(build string) {
+	BuildNumber = build
+	Logger.Infof(logging.Event(logging.EventAppStart), "Upstream version: %s starting up...", version.GitVersion)
+	Logger.Infof(logging.Event(logging.EventAppStart,
+		logging.Str("airgap.build.number", BuildNumber),
+	), "Build number: %s", BuildNumber)
+
 	if len(os.Args) > 1 && os.Args[1] == "--calibrate" {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
@@ -849,12 +857,6 @@ func Main(build string) {
 		}
 		return
 	}
-	BuildNumber = build
-	Logger.Infof(logging.Event(logging.EventAppStart), "Upstream version: %s starting up...", version.GitVersion)
-	Logger.Infof(logging.Event(logging.EventAppStart,
-		logging.Str("airgap.build.number", BuildNumber),
-	), "Build number: %s", BuildNumber)
-
 	var fileName string
 	var overrideArgs []string
 	// Parse command line: first non-dashed argument is the property file, --key=value args are overrides.
@@ -976,6 +978,9 @@ func Main(build string) {
 			if err != nil {
 				Logger.Fatal(pinAttrs.Merge(logging.Err(err)), err)
 			}
+			if config.tcpTLSRequireHybridKeyExchange {
+				snapshot.RequireHybridKeyExchange()
+			}
 			var pending bool
 			snapshot, pending, err = pinnedtls.RestorePendingClient(config.tcpTLSTrustedKeysDir, snapshot)
 			if err != nil {
@@ -1029,6 +1034,7 @@ func Main(build string) {
 				config.tcpTLSKeyPasswordFile,
 				config.tcpTLSCipherSuites,
 				config.tcpTLSServerCNRegex,
+				config.tcpTLSRequireHybridKeyExchange,
 			)
 		}
 		transportAdapter = adapter

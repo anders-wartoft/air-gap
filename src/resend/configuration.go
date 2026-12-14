@@ -12,46 +12,48 @@ import (
 	"sitia.nu/airgap/src/inputfilter"
 	"sitia.nu/airgap/src/internal/envoverride"
 	"sitia.nu/airgap/src/internal/properties"
+	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/protocol"
 	"sitia.nu/airgap/src/udpauth"
 )
 
 type TransferConfiguration struct {
-	sourceIDEnabled           bool
-	sourceID                  string
-	sourceTopicTranslations   map[string]string
-	id                        string                   // unique id for this resend
-	nic                       string                   // network interface card
-	targetIP                  string                   // target IP address
-	targetPort                int                      // target port
-	payloadSize               uint16                   // Maximum Transmission Unit - protocol headers
-	from                      string                   // Start time for reading from Kafka
-	to                        string                   // End time for reading from Kafka
-	udpAuth                   udpauth.Settings         // authenticated UDP sender settings
-	eps                       float64                  // events per second, -1 means no limit
-	bootstrapServers          string                   // Kafka bootstrap servers
-	topic                     string                   // Kafka topic
-	groupID                   string                   // Kafka group ID
-	logFileName               string                   // log file name, redirect logging to a file from the console
-	certFile                  string                   // Certificate to use to communicate with Kafka with TLS
-	keyFile                   string                   // Key file to use for TLS
-	caFile                    string                   // CA file to use for TLS
-	keyPasswordFile           string                   // File containing the password to decrypt the key file
-	logLevel                  string                   // log level: DEBUG, INFO, WARN, ERROR, FATAL
-	limit                     string                   // limit the exported messages: all, first (all means no limit)
-	resendFileName            string                   // output file name
-	logStatistics             int                      // log statistics interval in seconds, 0 means no logging
-	compressWhenLengthExceeds int                      // compress messages when length exceeds this value, 0 means no compression
-	partition                 int                      // Kafka partition to read from. Can only read from one partition at a time when manually configured
-	partitionStartValue       int                      // value added to source partition number when sending message IDs downstream
-	partitionStopValue        int                      // number of downstream partitions to serve, starting from partitionStartValue (0 = no upper bound)
-	offsetFrom                int64                    // offset to start reading from
-	offsetTo                  int64                    // offset to stop reading at
-	inputFilterRules          string                   // input filter rules (file path or inline)
-	inputFilterDefaultAction  string                   // default action when no rules match (allow or deny)
-	inputFilterTimeout        int                      // regex match timeout in milliseconds (default 100)
-	inputFilter               *inputfilter.InputFilter // input filter instance
+	sourceIDEnabled                  bool
+	sourceID                         string
+	sourceTopicTranslations          map[string]string
+	id                               string           // unique id for this resend
+	nic                              string           // network interface card
+	targetIP                         string           // target IP address
+	targetPort                       int              // target port
+	payloadSize                      uint16           // Maximum Transmission Unit - protocol headers
+	from                             string           // Start time for reading from Kafka
+	to                               string           // End time for reading from Kafka
+	udpAuth                          udpauth.Settings // authenticated UDP sender settings
+	eps                              float64          // events per second, -1 means no limit
+	bootstrapServers                 string           // Kafka bootstrap servers
+	topic                            string           // Kafka topic
+	groupID                          string           // Kafka group ID
+	logFileName                      string           // log file name, redirect logging to a file from the console
+	certFile                         string           // Certificate to use to communicate with Kafka with TLS
+	keyFile                          string           // Key file to use for TLS
+	caFile                           string           // CA file to use for TLS
+	keyPasswordFile                  string           // File containing the password to decrypt the key file
+	kafkaTLSRequireHybridKeyExchange bool
+	logLevel                         string                   // log level: DEBUG, INFO, WARN, ERROR, FATAL
+	limit                            string                   // limit the exported messages: all, first (all means no limit)
+	resendFileName                   string                   // output file name
+	logStatistics                    int                      // log statistics interval in seconds, 0 means no logging
+	compressWhenLengthExceeds        int                      // compress messages when length exceeds this value, 0 means no compression
+	partition                        int                      // Kafka partition to read from. Can only read from one partition at a time when manually configured
+	partitionStartValue              int                      // value added to source partition number when sending message IDs downstream
+	partitionStopValue               int                      // number of downstream partitions to serve, starting from partitionStartValue (0 = no upper bound)
+	offsetFrom                       int64                    // offset to start reading from
+	offsetTo                         int64                    // offset to stop reading at
+	inputFilterRules                 string                   // input filter rules (file path or inline)
+	inputFilterDefaultAction         string                   // default action when no rules match (allow or deny)
+	inputFilterTimeout               int                      // regex match timeout in milliseconds (default 100)
+	inputFilter                      *inputfilter.InputFilter // input filter instance
 }
 
 var keepRunning bool = true
@@ -238,6 +240,11 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			Logger.Debugf(configApplied("caFile", value), "caFile: %s", value)
 		case "keyPasswordFile":
 			result.keyPasswordFile = value
+		case "kafkaTLSRequireHybridKeyExchange":
+			result.kafkaTLSRequireHybridKeyExchange, err = kafka.ParseHybridKeyExchange(value)
+			if err != nil {
+				return result, err
+			}
 		case "limit":
 			result.limit = strings.ToLower(value)
 		case "resendFileName":
@@ -356,6 +363,11 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 
 func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 	prefix := "AIRGAP_RESEND_"
+	hybrid, err := kafka.HybridKeyExchangeFromEnvironment(config.kafkaTLSRequireHybridKeyExchange, prefix+"KAFKA_TLS_REQUIRE_HYBRID_KEY_EXCHANGE")
+	if err != nil {
+		Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", ""), err)
+	}
+	config.kafkaTLSRequireHybridKeyExchange = hybrid
 	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
 		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
 	}
@@ -638,6 +650,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				config.keyFile = value
 			case "caFile":
 				config.caFile = value
+			case "kafkaTLSRequireHybridKeyExchange":
+				parsed, err := kafka.ParseHybridKeyExchange(value)
+				if err != nil {
+					Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", value), err)
+				}
+				config.kafkaTLSRequireHybridKeyExchange = parsed
 			case "keyPasswordFile":
 				config.keyPasswordFile = value
 				Logger.Debug(configOverride("command-line", key, "[set]"),
@@ -958,6 +976,7 @@ func logConfiguration(config TransferConfiguration) {
 		"  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile),
 		"  caFile: %s", config.caFile)
+	Logger.Infof(configApplied("kafkaTLSRequireHybridKeyExchange", strconv.FormatBool(config.kafkaTLSRequireHybridKeyExchange)), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Delivery and selection:")
 	Logger.Infof(configApplied("limit", config.limit),
 		"  limit: %s", config.limit)

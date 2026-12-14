@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"sitia.nu/airgap/src/kafka"
 	"sitia.nu/airgap/src/logging"
 	"sitia.nu/airgap/src/mtu"
 	"sitia.nu/airgap/src/protocol"
@@ -782,6 +783,7 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 	config = parseCommandLineOverrides(overrideArgs, config)
 	// Make sure we have everything we need in the config
 	config = checkConfiguration(config)
+	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
 	// Set the log file name
 	if config.logFileName != "" {
 		Logger.Info(logging.Event(logging.EventConfigApplied,

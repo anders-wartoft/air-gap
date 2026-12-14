@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"sitia.nu/airgap/src/internal/tlspolicy"
 )
 
 const (
@@ -174,6 +176,11 @@ type Snapshot struct {
 	config *tls.Config
 	pins   map[string]Entry
 	role   string
+}
+
+// RequireHybridKeyExchange applies the policy before the snapshot is activated.
+func (s *Snapshot) RequireHybridKeyExchange() {
+	tlspolicy.RequireHybridKeyExchange(s.config)
 }
 
 func (s *Snapshot) Identity() string {

@@ -237,6 +237,9 @@ func NewTCPAdapter(config TransferConfiguration) *TCPAdapter {
 			if err != nil {
 				Logger.Fatal(tlsBase.Merge(logging.Err(err)), err)
 			}
+			if config.tcpTLSRequireHybridKeyExchange {
+				snapshot.RequireHybridKeyExchange()
+			}
 			adapter.pinManager, err = pinnedtls.NewManager(snapshot)
 			if err != nil {
 				Logger.Fatal(tlsBase.Merge(logging.Err(err)), err)
@@ -550,7 +553,8 @@ func (t *TCPAdapter) handleConnection(conn net.Conn, callback func([]byte), stop
 				logging.Int("tls.client.certificate.chain.length", int64(len(state.PeerCertificates))),
 				logging.Str("tls.protocol.version", tlsVersionName(state.Version)),
 				logging.Str("tls.cipher", tls.CipherSuiteName(state.CipherSuite)),
-			), "[TLS downstream] Handshake complete with %s, peer certs: %d, %s / %s", remoteAddr, len(state.PeerCertificates), tlsVersionName(state.Version), tls.CipherSuiteName(state.CipherSuite))
+				logging.Str("airgap.tls.key_exchange", state.CurveID.String()),
+			), "[TLS downstream] Handshake complete with %s, peer certs: %d, %s / %s / key exchange %s", remoteAddr, len(state.PeerCertificates), tlsVersionName(state.Version), tls.CipherSuiteName(state.CipherSuite), state.CurveID)
 			if len(state.PeerCertificates) == 0 {
 				Logger.Warnf(peerAttrs.With(
 					logging.Failure(),
@@ -608,7 +612,8 @@ func (t *TCPAdapter) handleConnection(conn net.Conn, callback func([]byte), stop
 				logging.Int("tls.client.certificate.chain.length", int64(len(state.PeerCertificates))),
 				logging.Str("tls.protocol.version", tlsVersionName(state.Version)),
 				logging.Str("tls.cipher", tls.CipherSuiteName(state.CipherSuite)),
-			), "[TLS downstream] Handshake complete with %s, peer certs: %d, %s / %s", remoteAddr, len(state.PeerCertificates), tlsVersionName(state.Version), tls.CipherSuiteName(state.CipherSuite))
+				logging.Str("airgap.tls.key_exchange", state.CurveID.String()),
+			), "[TLS downstream] Handshake complete with %s, peer certs: %d, %s / %s / key exchange %s", remoteAddr, len(state.PeerCertificates), tlsVersionName(state.Version), tls.CipherSuiteName(state.CipherSuite), state.CurveID)
 			if len(state.PeerCertificates) > 0 {
 				leaf := state.PeerCertificates[0]
 				Logger.Debugf(peerAttrs.With(logging.Str("tls.client.certificate.cn", leaf.Subject.CommonName)),

@@ -164,9 +164,39 @@ type RecipientSelection struct {
 
 // candidate is a parsed certificate file whose leaf has the requested DN.
 type candidate struct {
-	fp    [32]byte
-	chain []*x509.Certificate
-	path  string
+	fp        [32]byte
+	chain     []*x509.Certificate
+	rawPublic *ecdsa.PublicKey
+	path      string
+}
+
+func rawPublicFingerprint(pub *ecdsa.PublicKey) ([32]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(der), nil
+}
+
+func loadRawPublicKey(path string) (*ecdsa.PublicKey, [32]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "PUBLIC KEY" || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, [32]byte{}, errors.New("expected one PEM PUBLIC KEY")
+	}
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	pub, ok := key.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return nil, [32]byte{}, errors.New("public key is not a P-256 key")
+	}
+	fp, err := rawPublicFingerprint(pub)
+	return pub, fp, err
 }
 
 // loadCandidates reads every .crt file in dir with a leaf for dn, skipping
@@ -326,6 +356,9 @@ func chooseIdentity(ids []*Identity, now time.Time, maxExpired int64) (*Identity
 }
 
 func chooseCandidate(cands []candidate, now time.Time, maxExpired int64) (*candidate, bool) {
+	if len(cands) == 1 && cands[0].rawPublic != nil {
+		return &cands[0], false
+	}
 	certs := make([]*x509.Certificate, len(cands))
 	fps := make([][32]byte, len(cands))
 	for i, c := range cands {

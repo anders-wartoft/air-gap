@@ -531,9 +531,12 @@ func loggingSettings() []Setting {
 
 func udpAuthHelp(key string) string {
 	help := map[string]string{
-		"udpAuthEnabled":                          "Authenticate senders and encrypt UDP event datagrams with AES-256-GCM. Enable on upstream, resend and downstream together, and provision identities and trust below. This replaces the removed legacy UDP encryption; false sends plaintext UDP.",
+		"udpAuthEnabled":                          "Enable encrypted UDP on upstream, resend and downstream together. false sends plaintext UDP.",
+		"udpAuthMode":                             "authenticated verifies sender identities; encryption-only does not authenticate senders or prevent replay. Use the same mode on all participants.",
+		"udpAuthRecipientPublicKeyFile":           "PEM P-256 recipient public key for encryption-only mode; use instead of recipient certificate settings.",
+		"udpAuthRecipientPrivateKeyFile":          "PEM P-256 recipient private key for encryption-only mode; use instead of recipient certificate settings.",
 		"udpAuthSenderDN":                         "Exact RFC 4514 subject DN of this sender's certificate, such as CN=upstream-1,O=Example. It identifies the sender, not a Kafka broker. Downstream must allow this DN. Run airgap-cert-subject /path/to/sender.crt to print the exact DN from the certificate file.",
-		"udpAuthRecipientDN":                      "Exact RFC 4514 subject DN of downstream's recipient certificate, such as CN=downstream-1,O=Example. Must match the certificate provisioned on both sides. Run airgap-cert-subject /path/to/downstream.crt to print the exact DN from the certificate file.",
+		"udpAuthRecipientDN":                      "Exact RFC 4514 subject DN of downstream's recipient certificate. Run airgap-cert-subject /path/to/downstream.crt to print it. For encryption-only with raw keys, enter - to leave this empty.",
 		"udpAuthIdentityDir":                      "Local directory containing this side's identity certificates and matching encrypted private keys. Ask the CA for non-CA P-256 leaf certificates (CA:FALSE), keyUsage=keyAgreement, and either no extendedKeyUsage or anyExtendedKeyUsage. A Kafka clientAuth-only certificate is not suitable. Several certificates with overlapping notBefore/notAfter validity periods allow automatic rotation.",
 		"udpAuthKeyPasswordFile":                  "Local text file containing the passphrase for encrypted private keys in udpAuthIdentityDir. Enter its path, not the password. Restrict access to the service account and provision it before startup.",
 		"udpAuthRecipientCertDir":                 "Directory containing downstream's public recipient certificates, never its private key. Copy valid and upcoming recipient certificates here before rotation; the sender selects a usable certificate automatically.",
@@ -573,6 +576,8 @@ func udpAuthHelp(key string) string {
 func udpAuthSettings(role udpauth.Role, base func(map[string]string) bool) []Setting {
 	defaults := udpauth.NewSettings(role)
 	enabled := all(base, is("udpAuthEnabled", "true"))
+	authenticated := all(enabled, isNot("udpAuthMode", "encryption-only"))
+	encryptionOnly := all(enabled, is("udpAuthMode", "encryption-only"))
 	var out []Setting
 	for _, key := range udpauth.Properties(role) {
 		key := key
@@ -592,18 +597,40 @@ func udpAuthSettings(role udpauth.Role, base func(map[string]string) bool) []Set
 		switch key {
 		case "udpAuthEnabled":
 			s.Kind, s.Sample, s.Active = KindBool, "true", base
+		case "udpAuthMode":
+			s.Kind, s.Choices, s.Sample = KindEnum, []string{"authenticated", "encryption-only"}, "encryption-only"
+		case "udpAuthRecipientPublicKeyFile", "udpAuthRecipientPrivateKeyFile":
+			s.Active = encryptionOnly
+			s.Sample = "/etc/airgap/udp-auth/" + key
 		case "udpAuthImportEnabled":
 			s.Kind, s.Sample = KindBool, "false"
 		case "udpAuthSenderDN", "udpAuthRecipientDN":
 			s.Sample = `O=Example\, Inc.,CN=sample`
+			if key == "udpAuthSenderDN" {
+				s.Active = authenticated
+			}
 		case "udpAuthSenderTrustMode":
 			s.Kind, s.Choices, s.Sample = KindEnum, []string{"ca", "pin"}, "pin"
+			s.Active = authenticated
+		case "udpAuthSenderTrustDir", "udpAuthSenderAllowlistFile":
+			s.Sample = "/etc/airgap/udp-auth/" + key
+			s.Active = authenticated
 		case "udpAuthCRLFailurePolicy":
 			s.Kind, s.Choices, s.Sample = KindEnum, []string{"warn", "fail"}, "fail"
-			s.Active = all(enabled, isNot("udpAuthSenderTrustMode", "pin"))
+			s.Active = all(authenticated, isNot("udpAuthSenderTrustMode", "pin"))
 		case "udpAuthCRLDir":
 			s.Sample = "/etc/airgap/udp-auth/crl"
-			s.Active = all(enabled, isNot("udpAuthSenderTrustMode", "pin"))
+			s.Active = all(authenticated, isNot("udpAuthSenderTrustMode", "pin"))
+		case "udpAuthIdentityDir":
+			s.Sample = "/etc/airgap/udp-auth/identity"
+			if role == udpauth.RoleSender {
+				s.Active = authenticated
+			} else {
+				s.Active = all(enabled, is("udpAuthRecipientPrivateKeyFile", ""))
+			}
+		case "udpAuthRecipientCertDir":
+			s.Sample = "/etc/airgap/udp-auth/recipients"
+			s.Active = all(enabled, is("udpAuthRecipientPublicKeyFile", ""))
 		default:
 			if n, err := strconv.ParseInt(def, 10, 64); err == nil {
 				s.Kind = KindInt
@@ -636,6 +663,7 @@ const kafkaCertHelp = "Air-gap can encrypt communication with Kafka using TLS. T
 const kafkaKeyHelp = "Local PEM private-key file matching the Kafka client certificate. Prefer an encrypted key and provide its passphrase-file path below. The service account needs read access; keep the key off the opposite side of the diode. Enter a path, not key contents."
 const kafkaCAHelp = "Local PEM bundle of trusted CA certificates used to verify Kafka broker certificates. Broker certificates must be valid for their advertised DNS names or IP addresses (SAN) and serverAuth. Configure this together with certFile and keyFile; this implementation does not support a CA-only Kafka TLS configuration. Leave all three empty for plaintext Kafka."
 const kafkaPasswordHelp = "Local text file containing the passphrase for the encrypted Kafka private key. Enter the filename, never the password itself; for example /etc/stream/certs/client.key.pwd. Restrict it to the service account. Leave empty only when no encrypted client key is used."
+const kafkaHybridHelp = "Require TLS 1.3 hybrid X25519MLKEM768 for Kafka. It combines classical and post-quantum key exchange to help protect encrypted traffic against future quantum attacks; certificate authentication remains classical."
 
 func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest, inheritFrom, groupSuggest string) []Setting {
 	return []Setting{
@@ -646,6 +674,7 @@ func kafkaClientSettings(activeIf func(map[string]string) bool, topicSuggest, in
 		setting("keyFile", "", kafkaKeyHelp, active(activeIf), suggestFrom(inheritFrom, "keyFile"), secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, active(activeIf), suggestFrom(inheritFrom, "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),
 		setting("keyPasswordFile", "", kafkaPasswordHelp, active(activeIf), suggestFrom(inheritFrom, "keyPasswordFile"), secret, sample("/etc/stream/certs/client.key.pwd")),
+		setting("kafkaTLSRequireHybridKeyExchange", "false", kafkaHybridHelp, boolean, active(activeIf)),
 	}
 }
 
@@ -757,6 +786,7 @@ func upstreamComponent() *Component {
 		setting("tcpTLSCAFile", "", "CA certificate that issued downstream's TLS certificate.", active(notPinned), env("TCP_TLS_CA_FILE")),
 		setting("tcpTLSServerCNRegex", "", "Regular expression the downstream certificate CN must match.", check(validRegexp), active(notPinned), sample("^downstream$")),
 		setting("tcpTLSCipherSuites", "", "TLS 1.2 cipher suites; empty enforces TLS 1.3.", active(tls), sample("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")),
+		setting("tcpTLSRequireHybridKeyExchange", "false", "Require TLS 1.3 hybrid X25519MLKEM768 key exchange; peer authentication remains classical.", boolean, active(tls)),
 		setting("tcpTLSTrustedKeysDir", "", "Directory of pinned downstream public keys.", active(pinned)),
 		setting("tcpTLSRotationEnabled", "false", "Rotate pinned TLS keys automatically.", boolean, active(pinned)),
 		setting("tcpTLSPinIdleSeconds", "0", "Seconds before an unused pinned key ages out; 0 disables ageing.", check(validInt32), kind(KindInt), active(pinned), sample("3600")),
@@ -825,6 +855,7 @@ func downstreamComponent() *Component {
 		setting("keyFile", "", kafkaKeyHelp, secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, sample("/etc/stream/certs/ca-certificate.crt")),
 		setting("keyPasswordFile", "", kafkaPasswordHelp, secret, sample("/etc/stream/certs/client.key.pwd")),
+		setting("kafkaTLSRequireHybridKeyExchange", "false", kafkaHybridHelp, boolean),
 		setting("internalTopic", "", "Kafka topic for downstream's own log records; empty disables it.", sample("airgap-status")),
 		setting("topicTranslations", "", `JSON map renaming topics before writing to Kafka, such as {"wire":"out"}.`, jsonValue, check(validTranslations)),
 		setting("sourceIdEnabled", "false", "Write records into per-source raw topics; must match upstream.", boolean),
@@ -856,6 +887,7 @@ func downstreamComponent() *Component {
 		setting("tcpTLSClientAuth", "none", "TLS client authentication: none, allow or require.", choices("none", "allow", "require"), fold, active(tcpOnly)),
 		setting("tcpTLSClientCNRegex", "", "Regular expression the upstream certificate CN must match.", check(validRegexp), active(notPinned), sample("^upstream$")),
 		setting("tcpTLSCipherSuites", "", "TLS 1.2 cipher suites; empty enforces TLS 1.3.", active(tcpOnly), sample("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")),
+		setting("tcpTLSRequireHybridKeyExchange", "false", "Require TLS 1.3 hybrid X25519MLKEM768 key exchange; peer authentication remains classical.", boolean, active(tcpOnly)),
 		setting("tcpTLSTrustedKeysDir", "", "Directory of pinned upstream public keys.", active(pinned)),
 		setting("tcpTLSAutomaticRotation", "false", "Rotate pinned TLS keys automatically.", boolean, active(pinned)),
 		setting("tcpTLSPinIdleSeconds", "0", "Seconds before an unused pinned key ages out; 0 disables ageing.", check(validInt32), kind(KindInt), active(pinned), sample("3600")),
@@ -879,6 +911,7 @@ func createComponent() *Component {
 		setting("keyFile", "", kafkaKeyHelp, suggestFrom("downstream", "keyFile"), secret, sample("/etc/stream/certs/client.key")),
 		setting("caFile", "", kafkaCAHelp, suggestFrom("downstream", "caFile"), sample("/etc/stream/certs/ca-certificate.crt")),
 		setting("keyPasswordFile", "", kafkaPasswordHelp, suggestFrom("downstream", "keyPasswordFile"), secret, sample("/etc/stream/certs/client.key.pwd")),
+		setting("kafkaTLSRequireHybridKeyExchange", "false", kafkaHybridHelp, boolean),
 		setting("limit", "all", "Report all gaps, or only the first.", choices("all", "first"), fold),
 		setting("resendFileName", "", "Gap file written for resend.", sample("/var/lib/airgap/resend.json")),
 	}
@@ -889,6 +922,7 @@ func dedupComponent() *Component {
 	sourceMode := is("SOURCE_ID_ENABLED", "true")
 	s := []Setting{
 		setting("BOOTSTRAP_SERVERS", "kafka-downstream.sitia.nu:9092", "Downstream Kafka cluster holding raw input topics, deduplicated output and gap reports. Enter host:port[,host:port]; configure Kafka Streams TLS separately through its Kafka configuration passthrough when needed.", check(validBootstrapServers), sample("kafka:9092")),
+		setting("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE", "false", kafkaHybridHelp+" Dedup requires SSL or SASL_SSL and a compatible SunJSSE runtime and broker.", boolean),
 		setting("RAW_TOPICS", "transfer", "Comma-separated raw topics to deduplicate, or a single prefix* in source mode.", check(validRawTopics), sample("logs,metrics")),
 		setting("RAW_TOPIC_PREFIX", "raw", "Prefix of per-source raw topics; must match downstream.", active(sourceMode), sample("rawdata")),
 		setting("SOURCE_ID_ENABLED", "false", "Read per-source raw topics; must match downstream.", boolean, fold),
@@ -938,7 +972,8 @@ var shared = []Shared{
 	{Name: "sourceIdEnabled", Help: "Per-source topic routing, used by upstream, resend, downstream and dedup.", Refs: []Ref{{"upstream", "sourceIdEnabled"}, {"downstream", "sourceIdEnabled"}, {"resend", "sourceIdEnabled"}, {"dedup", "SOURCE_ID_ENABLED"}}},
 	{Name: "sourceId", Help: "Source identifier shared by upstream and resend.", Refs: []Ref{{"upstream", "sourceId"}, {"resend", "sourceId"}}},
 	{Name: "udpAuthEnabled", Help: "UDP authentication and AES-256-GCM encryption, enabled consistently for upstream, resend and downstream.", Refs: []Ref{{"upstream", "udpAuthEnabled"}, {"downstream", "udpAuthEnabled"}, {"resend", "udpAuthEnabled"}}},
-	{Name: "udpAuthRecipientDN", Help: "RFC 4514 DN of downstream's UDP authentication certificate.", Refs: []Ref{{"upstream", "udpAuthRecipientDN"}, {"resend", "udpAuthRecipientDN"}, {"downstream", "udpAuthRecipientDN"}}},
+	{Name: "udpAuthMode", Help: "UDP encrypted mode: authenticated or encryption-only. Must match on all participants.", Refs: []Ref{{"upstream", "udpAuthMode"}, {"downstream", "udpAuthMode"}, {"resend", "udpAuthMode"}}},
+	{Name: "udpAuthRecipientDN", Help: "RFC 4514 DN of downstream's UDP recipient certificate; leave empty for raw keys.", Refs: []Ref{{"upstream", "udpAuthRecipientDN"}, {"resend", "udpAuthRecipientDN"}, {"downstream", "udpAuthRecipientDN"}}},
 	{Name: "tcpAckMode", Help: "TCP acknowledgement mode used by both sides.", Refs: []Ref{{"upstream", "tcpAckMode"}, {"downstream", "tcpAckMode"}}},
 	{Name: "tcpAckMaxInFlight", Help: "TCP acknowledgement window used by both sides.", Refs: []Ref{{"upstream", "tcpAckMaxInFlight"}, {"downstream", "tcpAckMaxInFlight"}}},
 	{Name: "rawTopicPrefix", Help: "Prefix of per-source raw topics, used by downstream and dedup.", Refs: []Ref{{"downstream", "rawTopicPrefix"}, {"dedup", "RAW_TOPIC_PREFIX"}}},

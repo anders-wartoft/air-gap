@@ -50,7 +50,7 @@ func (h Harness[T]) parseProperties(t *testing.T, lines []string) T {
 // own settings apply.
 func clearEnvironment(t *testing.T, prefix string) {
 	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, prefix) {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, prefix) || name == "AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE" {
 			t.Setenv(name, "")
 			os.Unsetenv(name)
 		}

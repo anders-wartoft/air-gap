@@ -16,13 +16,15 @@ const CIRCLVersion = "v1.6.5"
 var Suite = hpke.NewSuite(hpke.KEM_P256_HKDF_SHA256, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES256GCM)
 
 var hpkeInfo = []byte("AGAU-v1-HPKE-auth")
+var hpkeBaseInfo = []byte("AGAU-v1-HPKE-encryption-only")
 
 const (
 	Version = 1
 
-	PacketData     = 1
-	PacketExchange = 2
-	PacketStatus   = 3
+	PacketData         = 1
+	PacketExchange     = 2
+	PacketStatus       = 3
+	PacketBaseExchange = 4
 
 	HeaderSize                 = 6
 	ExchangeFragmentHeaderSize = HeaderSize + 16 + 2 + 2 + 2
@@ -191,7 +193,11 @@ type ExchangeFragment struct {
 }
 
 func EncodeExchangeFragment(id [16]byte, index, count uint16, data []byte) []byte {
-	d := header(PacketExchange)
+	return encodeExchangeFragment(PacketExchange, id, index, count, data)
+}
+
+func encodeExchangeFragment(packetType byte, id [16]byte, index, count uint16, data []byte) []byte {
+	d := header(packetType)
 	d = append(d, id[:]...)
 	d = binary.BigEndian.AppendUint16(d, index)
 	d = binary.BigEndian.AppendUint16(d, count)
@@ -200,11 +206,15 @@ func EncodeExchangeFragment(id [16]byte, index, count uint16, data []byte) []byt
 }
 
 func DecodeExchangeFragment(d []byte) (ExchangeFragment, error) {
+	return decodeExchangeFragment(d, PacketExchange)
+}
+
+func decodeExchangeFragment(d []byte, packetType byte) (ExchangeFragment, error) {
 	t, err := checkHeader(d)
 	if err != nil {
 		return ExchangeFragment{}, err
 	}
-	if t != PacketExchange || len(d) < ExchangeFragmentHeaderSize {
+	if t != packetType || len(d) < ExchangeFragmentHeaderSize {
 		return ExchangeFragment{}, ErrMalformed
 	}
 	var f ExchangeFragment
@@ -250,10 +260,18 @@ func (e Exchange) Marshal() []byte {
 }
 
 func exchangeAAD(marshalled []byte) []byte {
-	return append(header(PacketExchange), marshalled[:len(marshalled)-exchangeCTSize]...)
+	return exchangeAADFor(PacketExchange, marshalled)
+}
+
+func exchangeAADFor(packetType byte, marshalled []byte) []byte {
+	return append(header(packetType), marshalled[:len(marshalled)-exchangeCTSize]...)
 }
 
 func ParseExchange(b []byte) (Exchange, error) {
+	return parseExchange(b, false)
+}
+
+func parseExchange(b []byte, encryptionOnly bool) (Exchange, error) {
 	var e Exchange
 	bad := func(what string) (Exchange, error) {
 		return Exchange{}, fmt.Errorf("%w: exchange %s", ErrMalformed, what)
@@ -272,7 +290,7 @@ func ParseExchange(b []byte) (Exchange, error) {
 		return bad("timestamps")
 	}
 	n := int(binary.BigEndian.Uint16(b[70:]))
-	if n == 0 || n > maxExchangeCerts {
+	if (n == 0) != encryptionOnly || n > maxExchangeCerts {
 		return bad("certificate count")
 	}
 	pos := 72
@@ -364,4 +382,17 @@ func openAuth(skR, pkS, enc, info []byte) (hpke.Opener, error) {
 		return nil, err
 	}
 	return r.SetupAuth(enc, pk)
+}
+
+func openBase(skR, enc []byte) (hpke.Opener, error) {
+	kem, _, _ := Suite.Params()
+	sk, err := kem.Scheme().UnmarshalBinaryPrivateKey(skR)
+	if err != nil {
+		return nil, err
+	}
+	r, err := Suite.NewReceiver(sk, hpkeBaseInfo)
+	if err != nil {
+		return nil, err
+	}
+	return r.Setup(enc)
 }

@@ -354,6 +354,7 @@ func Main(BuildNumber string, kafkaReader KafkaReader) {
 		}
 		// Add to package variable
 		config = configuration
+		kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
 
 		// Set the log file name
 		if config.logFileName != "" {

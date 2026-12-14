@@ -81,6 +81,8 @@ func TestMetadataSurvivesPersistenceAndResume(t *testing.T) {
 				"upstream":   calibrationmeta.Metadata{"processor": "Upstream CPU", "cores": json.Number("20"), "ramBytes": json.Number("68719476736"), "RAM": "64.00 GiB"},
 				"downstream": calibrationmeta.Metadata{"processor": "Downstream CPU", "cores": json.Number("8")},
 			}
+			r.setMedianEPS("logs", LegacyTCP, 1234.5)
+			r.setMedianEPS("logs", ConfirmedTCP, 987.25)
 			if partial {
 				r.SetFailed("logs", UDP, "loss")
 			}
@@ -114,6 +116,32 @@ func TestMetadataSurvivesPersistenceAndResume(t *testing.T) {
 				t.Fatal("resuming aliased nested machine metadata")
 			}
 		})
+	}
+}
+
+func TestResumeRetainsOnlyReusedProfileMeasurements(t *testing.T) {
+	previous := successfulResult()
+	previous.setMedianEPS("logs", LegacyTCP, 1000)
+	previous.setMedianEPS("logs", ConfirmedTCP, 900)
+	previous.setMedianEPS("other", LegacyTCP, 800)
+	previous.SetFailed("logs", ConfirmedTCP, "failure")
+	if _, ok := previous.Meta["confirmedTcpMedianEPS.logs"]; ok {
+		t.Fatal("failed profile retained a stale measurement")
+	}
+	resumed := NewResult([]string{"logs"})
+	resumed.ReuseSuccesses(previous)
+	if got := resumed.Meta["legacyTcpMedianEPS.logs"]; got != "1000.00" {
+		t.Fatalf("reused measurement = %v", got)
+	}
+	if _, ok := resumed.Meta["confirmedTcpMedianEPS.logs"]; ok {
+		t.Fatal("failed profile retained a measurement")
+	}
+	if _, ok := resumed.Meta["legacyTcpMedianEPS.other"]; ok {
+		t.Fatal("unselected topic retained a measurement")
+	}
+	resumed.SetSuccess("logs", LegacyTCP, map[string]int64{"batchSize": 64})
+	if _, ok := resumed.Meta["legacyTcpMedianEPS.logs"]; ok {
+		t.Fatal("replaced profile retained a stale measurement")
 	}
 }
 

@@ -15,10 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cloudflare/circl/hpke"
 )
 
 // ReceiverConfig configures downstream authenticated UDP.
 type ReceiverConfig struct {
+	EncryptionOnly          bool
+	RecipientPrivateKeyFile string
 	RecipientDN             DN
 	IdentityDir             string
 	IdentityKeyPasswordFile string
@@ -52,24 +56,25 @@ type ReceiverConfig struct {
 
 func (c *ReceiverConfig) validate() error {
 	var errs []error
-	if c.RecipientDN.IsZero() {
+	if c.RecipientPrivateKeyFile == "" && c.RecipientDN.IsZero() {
 		errs = append(errs, errors.New("udpAuthRecipientDN is required"))
 	}
-	if c.IdentityDir == "" {
+	if c.RecipientPrivateKeyFile == "" && c.IdentityDir == "" {
 		errs = append(errs, errors.New("udpAuthRecipientIdentityDir is required"))
 	}
-	if c.SenderTrustDir == "" {
+	if !c.EncryptionOnly && c.SenderTrustDir == "" {
 		errs = append(errs, errors.New("udpAuthSenderTrustDir is required"))
 	}
-	switch c.TrustMode {
-	case TrustPin:
+	switch {
+	case c.EncryptionOnly:
+	case c.TrustMode == TrustPin:
 		if c.AllowlistFile == "" {
 			errs = append(errs, errors.New("udpAuthSenderAllowlistFile is required in pin mode"))
 		}
 		if c.CRLDir != "" {
 			errs = append(errs, errors.New("udpAuthCRLDir is not supported in pin mode"))
 		}
-	case TrustCA:
+	case c.TrustMode == TrustCA:
 	default:
 		errs = append(errs, errors.New("udpAuthSenderTrustMode must be \"ca\" or \"pin\""))
 	}
@@ -128,15 +133,16 @@ type recipientPair struct {
 }
 
 type rkey struct {
-	id       [16]byte
-	aead     cipher.AEAD
-	created  time.Time
-	expires  time.Time
-	accepted time.Time
-	senderDN string
-	chain    []*x509.Certificate
-	recipFP  [32]byte
-	hash     [32]byte
+	id            [16]byte
+	aead          cipher.AEAD
+	created       time.Time
+	expires       time.Time
+	accepted      time.Time
+	senderDN      string
+	chain         []*x509.Certificate
+	recipFP       [32]byte
+	recipNotAfter time.Time
+	hash          [32]byte
 }
 
 type pendingExchange struct {
@@ -188,6 +194,12 @@ type Receiver struct {
 // NewReceiver validates cfg and loads key material. Directory problems are
 // reported but not fatal; configuration errors are.
 func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
+	if cfg.EncryptionOnly {
+		if cfg.RecipientMaxExpired > 0 {
+			return nil, errors.New("expired recipient certificates are not permitted in encryption-only mode")
+		}
+		cfg.RecipientMaxExpired = 0
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -240,8 +252,9 @@ func (r *Receiver) Reload() error {
 		errs = append(errs, err)
 	}
 
-	switch r.cfg.TrustMode {
-	case TrustPin:
+	switch {
+	case r.cfg.EncryptionOnly:
+	case r.cfg.TrustMode == TrustPin:
 		pins, ws, err := loadPins(r.cfg.SenderTrustDir)
 		warn(ws)
 		var allow []DN
@@ -256,7 +269,7 @@ func (r *Receiver) Reload() error {
 			r.trustOK = true
 			r.pins, r.allowlist = pins, allow
 		}
-	case TrustCA:
+	case r.cfg.TrustMode == TrustCA:
 		cas, ws, err := loadCAs(r.cfg.SenderTrustDir)
 		warn(ws)
 		if err != nil {
@@ -283,9 +296,11 @@ func (r *Receiver) Reload() error {
 			delete(r.keys, id)
 			continue
 		}
-		if _, err := r.trustLocked(k.chain, k.accepted, now, false); err != nil {
-			r.report(SeverityWarning, CategorySecurity, fmt.Sprintf("discarding traffic key from %q: %v", k.senderDN, err))
-			delete(r.keys, id)
+		if !r.cfg.EncryptionOnly {
+			if _, err := r.trustLocked(k.chain, k.accepted, now, false); err != nil {
+				r.report(SeverityWarning, CategorySecurity, fmt.Sprintf("discarding traffic key from %q: %v", k.senderDN, err))
+				delete(r.keys, id)
+			}
 		}
 	}
 	r.keysMu.Unlock()
@@ -293,6 +308,26 @@ func (r *Receiver) Reload() error {
 }
 
 func (r *Receiver) reloadRecipientsLocked(warn func([]string)) error {
+	if r.cfg.RecipientPrivateKeyFile != "" {
+		key, err := loadIdentityPrivateKey(r.cfg.RecipientPrivateKeyFile, r.cfg.IdentityKeyPasswordFile)
+		if err != nil {
+			r.recipients = map[[32]byte]*recipientPair{}
+			return fmt.Errorf("recipient private key: %w", err)
+		}
+		fp, err := rawPublicFingerprint(&key.PublicKey)
+		if err != nil {
+			return err
+		}
+		sk, err := ecdhPrivate(key)
+		if err != nil {
+			return err
+		}
+		if w := permissionWarning(r.cfg.RecipientPrivateKeyFile); w != "" {
+			warn([]string{w})
+		}
+		r.recipients = map[[32]byte]*recipientPair{fp: {fp: fp, key: key, sk: sk, path: r.cfg.RecipientPrivateKeyFile}}
+		return nil
+	}
 	cands, ws, err := loadCandidates(r.cfg.IdentityDir, r.cfg.RecipientDN)
 	warn(ws)
 	if err != nil {
@@ -379,6 +414,14 @@ func (r *Receiver) Handle(d []byte) (Result, error) {
 		}
 		return Result{Kind: ResultStatus, Status: st}, nil
 	case PacketExchange:
+		if r.cfg.EncryptionOnly {
+			return Result{}, errors.New("authenticated UDP exchange rejected on encryption-only listener")
+		}
+		return Result{}, r.handleExchange(d)
+	case PacketBaseExchange:
+		if !r.cfg.EncryptionOnly {
+			return Result{}, errors.New("encryption-only exchange rejected on authenticated listener")
+		}
 		return Result{}, r.handleExchange(d)
 	case PacketData:
 		return r.handleData(d)
@@ -405,7 +448,11 @@ func (r *Receiver) takeStatusToken() bool {
 }
 
 func (r *Receiver) handleExchange(d []byte) error {
-	f, err := DecodeExchangeFragment(d)
+	packetType := byte(PacketExchange)
+	if r.cfg.EncryptionOnly {
+		packetType = PacketBaseExchange
+	}
+	f, err := decodeExchangeFragment(d, packetType)
 	if err != nil {
 		return err
 	}
@@ -504,7 +551,7 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 	if len(m) > r.cfg.MaxExchangeBytes {
 		return errors.New("key exchange exceeds udpAuthMaxExchangeBytes")
 	}
-	ex, err := ParseExchange(m)
+	ex, err := parseExchange(m, r.cfg.EncryptionOnly)
 	if err != nil {
 		return err
 	}
@@ -543,15 +590,17 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 		}
 		chain = append(chain, c)
 	}
-	leaf := chain[0]
-	if err := CheckLeafUsage(leaf); err != nil {
-		return fmt.Errorf("sender certificate: %w", err)
-	}
-	if leaf.NotBefore.After(created) || leaf.NotBefore.After(now) {
-		return errors.New("sender certificate is not yet valid")
-	}
-	if expiredBeyond(leaf.NotAfter, created, r.cfg.SenderMaxExpired) {
-		return errors.New("sender certificate expired beyond udpAuthSenderMaxExpiredSeconds")
+	if !r.cfg.EncryptionOnly {
+		leaf := chain[0]
+		if err := CheckLeafUsage(leaf); err != nil {
+			return fmt.Errorf("sender certificate: %w", err)
+		}
+		if leaf.NotBefore.After(created) || leaf.NotBefore.After(now) {
+			return errors.New("sender certificate is not yet valid")
+		}
+		if expiredBeyond(leaf.NotAfter, created, r.cfg.SenderMaxExpired) {
+			return errors.New("sender certificate expired beyond udpAuthSenderMaxExpiredSeconds")
+		}
 	}
 
 	r.mu.Lock()
@@ -559,11 +608,12 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 	var dn DN
 	if recip == nil {
 		err = errors.New("key exchange is for an unknown recipient certificate")
-	} else if recip.cert.NotBefore.After(created) || recip.cert.NotBefore.After(now) {
+	} else if recip.cert != nil && (recip.cert.NotBefore.After(created) || recip.cert.NotBefore.After(now)) {
 		err = errors.New("recipient certificate is not yet valid")
-	} else if expiredBeyond(recip.cert.NotAfter, created, r.cfg.RecipientMaxExpired) {
+	} else if recip.cert != nil && (expiredBeyond(recip.cert.NotAfter, created, r.cfg.RecipientMaxExpired) ||
+		(r.cfg.EncryptionOnly && expiredBeyond(recip.cert.NotAfter, now, 0))) {
 		err = errors.New("recipient certificate expired beyond udpAuthRecipientMaxExpiredSeconds")
-	} else {
+	} else if !r.cfg.EncryptionOnly {
 		dn, err = r.trustLocked(chain, now, now, true)
 	}
 	r.mu.Unlock()
@@ -571,15 +621,22 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 		return err
 	}
 
-	pkS, err := ecdhPublic(leaf)
-	if err != nil {
-		return err
+	var opener hpke.Opener
+	packetType := byte(PacketExchange)
+	if r.cfg.EncryptionOnly {
+		packetType = PacketBaseExchange
+		opener, err = openBase(recip.sk, ex.Enc)
+	} else {
+		pkS, keyErr := ecdhPublic(chain[0])
+		if keyErr != nil {
+			return keyErr
+		}
+		opener, err = openAuth(recip.sk, pkS, ex.Enc, hpkeInfo)
 	}
-	opener, err := openAuth(recip.sk, pkS, ex.Enc, hpkeInfo)
 	if err != nil {
 		return fmt.Errorf("HPKE setup: %w", err)
 	}
-	traffic, err := opener.Open(ex.Ciphertext, exchangeAAD(m))
+	traffic, err := opener.Open(ex.Ciphertext, exchangeAADFor(packetType, m))
 	if err != nil {
 		return errors.New("key exchange authentication failed")
 	}
@@ -596,7 +653,17 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 	}
 	k := &rkey{id: ex.KeyID, aead: aead, created: created, expires: expires, accepted: now,
 		senderDN: dn.String(), chain: chain, recipFP: ex.RecipientFP, hash: hash}
+	if r.cfg.EncryptionOnly && recip.cert != nil {
+		k.recipNotAfter = recip.cert.NotAfter
+	}
 
+	if r.cfg.EncryptionOnly {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.recipients[ex.RecipientFP] == nil {
+			return errors.New("recipient key changed while processing exchange")
+		}
+	}
 	r.keysMu.Lock()
 	defer r.keysMu.Unlock()
 	if old := r.keys[ex.KeyID]; old != nil {
@@ -644,6 +711,10 @@ func (r *Receiver) handleData(d []byte) (Result, error) {
 	if r.cfg.Now().After(k.expires.Add(r.cfg.ExpiryGrace)) {
 		r.droppedNoKey.Add(1)
 		return Result{}, errors.New("traffic key has expired")
+	}
+	if !k.recipNotAfter.IsZero() && r.cfg.Now().After(k.recipNotAfter) {
+		r.droppedNoKey.Add(1)
+		return Result{}, errors.New("recipient certificate has expired")
 	}
 	pt, err := k.aead.Open(nil, dataNonce(h.Counter), ct, d[:DataHeaderSize])
 	if err != nil {
