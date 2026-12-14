@@ -2192,6 +2192,12 @@ inactive-setting round trips, native-check behavior, and startup/output order.
    result-file owner. No separate downstream calibration result is required.
    The two-machine test launchers must document persistent host results and
    the temporary control and TCP/UDP data-port exposure.
+5. Before waiting for upstream, the downstream helper must check that its
+   configured data address and port can be bound for both TCP and UDP, and
+   that its TCP control listener can be bound. If any bind fails, it must exit
+   unsuccessfully with the affected purpose, transport, address, and cause.
+   The data-port checks are transient; trial processes still handle bind
+   failures if port availability changes later.
 
 ### REQ-62.03 — Verified measurements and recommendation selection
 
@@ -2227,6 +2233,9 @@ steps. Downstream displays the timing snapshot supplied by upstream.
 Trial warnings/errors from upstream and warnings from downstream must be
 forwarded to calibration console diagnostics with severity, so ACK, Kafka,
 and resource-pressure failures are not hidden by a final missing-record count.
+The downstream helper must report the plaintext TCP listener warning and the
+missing assigned-memory-limit warning once per helper run, rather than repeat
+them for every trial. Other warnings and errors remain visible.
 
 ### REQ-62.05 — Complete and partial result ownership
 

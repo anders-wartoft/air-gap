@@ -876,7 +876,12 @@ or container images.
   downstream service. The helper uses a configurable timeout (default 300
   seconds) while waiting for its first client. If upstream starts first, wait
   for the helper up to a configurable timeout (default 300 seconds), then
-  report an error. The helper stops automatically when calibration finishes,
+  report an error. Upstream logs `Connected to calibration helper at ...`
+  after a successful handshake and again after reconnecting.
+  Before waiting, the helper checks its control listener and both TCP and UDP
+  data ports, failing with the address and bind error if unavailable. The
+  data-port checks do not reserve the port for later trials.
+  The helper stops automatically when calibration finishes,
   but keeps listening
   for reconnection and lets the current trial continue if the control
   connection is lost; it stops after a configurable reconnection timeout
@@ -988,6 +993,9 @@ reach the downstream helper. It reports records as missing only after
 `kafka.drainSeconds` pass without any new record arriving, so slow but
 working candidates, such as a small `kafkaChannelBufferSize` with Kafka
 confirmed ACKs, are measured rather than failed.
+
+Warnings and errors from trial processes are forwarded in both text and
+OTLP/JSON log formats; startup failures include the latest reported problem.
 
 Priorities list the measured parameters to minimize, in order, among candidates
 within `kafka.nearBestPercent` of the fastest median. Each priority list must

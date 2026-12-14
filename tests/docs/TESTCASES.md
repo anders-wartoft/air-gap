@@ -7070,3 +7070,20 @@ Checks:
    `calibration.partial.json` is written.
 5. Invalid arguments: removed UDP-only flags (`--rates`), unknown option
    fields, and `--output` on the helper are rejected.
+
+Additional local Go tests (`go test ./src/downstream -run TestCalibrationHelperPortPreflight`)
+cover REQ-62.02 startup port checks without Kafka:
+
+1. A TCP or UDP socket occupying the configured data port causes the helper
+   to return an error naming the transport and address before it waits for a
+   client. Effective environment overrides are honored.
+2. An occupied control port, including a control port matching the TCP data
+   port, fails with a clear error; failed checks release the control listener.
+3. Free ports allow the helper to listen, and the temporary data-port probes
+   are released before it waits for a client.
+4. The downstream command exits nonzero and prints the conflicting TCP data
+   address and bind error instead of waiting for upstream.
+
+`go test ./src/downstream -run TestCalibrationTrialRepeatedWarnings` verifies
+that the plaintext TCP and missing-memory-limit warnings appear once across
+trials, including TCP shutdown, while other warnings and errors remain visible.

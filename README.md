@@ -1,5 +1,7 @@
 # air-gap Kafka to Kafka Topic Transfer over UDP/TCP with Guaranteed Delivery
 
+For a short introduction and setup guide, see the [TL;DR](docs/tldr.md).
+
 This project transfers events from Kafka topics over UDP or TCP, including
 hardware-diode deployments. For UDP deployments requiring encryption and
 sender authentication, use authenticated UDP (`udpAuthEnabled`); see
@@ -888,6 +890,11 @@ key-exchange size upstream can produce, and that dedup's `RAW_TOPICS` cover
 the topics downstream writes. It asks again for any setting that fails a
 check.
 
+After shared questions, component questions follow the order upstream, resend,
+downstream, create, and dedup. If configuration or saved-file validation fails,
+the final error summary is red on a terminal; redirected output stays plain.
+Set `NO_COLOR` to disable terminal colors.
+
 Each run writes one generation `N` of files with mode 0600 and never
 overwrites existing files:
 
@@ -1310,6 +1317,10 @@ upstream --calibrate /etc/airgap/upstream.properties --options=up.json \
 processes that upstream asks for, verifies delivery in downstream Kafka, and
 exits when calibration finishes. **The control connection is not
 authenticated or encrypted; use it only on a trusted, isolated network.**
+Before waiting for upstream, the helper checks that its TCP control port and
+configured data port (for both TCP and UDP) can be bound; an unavailable
+port stops it with an error. These checks do not reserve the data port, so it
+must remain free for the trial processes.
 Upstream connects to the helper at its configured UDP target address unless
 `control.helperAddress` is set. Kafka connections use each side's configured
 Kafka settings, including TLS. TCP trials use the configured TCP TLS settings,
@@ -1336,6 +1347,8 @@ synthetic traffic, so authentication, encryption, and compression overhead
 are not measured; calibration logs a warning about this. Each trial runs
 upstream with one undelayed sending thread and `eps=-1`, ignoring
 `AIRGAP_UPSTREAM_*`/`AIRGAP_DOWNSTREAM_*` environment overrides.
+The downstream helper shows the repeated plaintext TCP and missing memory
+limit warnings only once per helper run; other trial diagnostics remain visible.
 
 Calibration writes synthetic records to the selected source topics and, after
 translation, to the destination topics, so use a dedicated test installation

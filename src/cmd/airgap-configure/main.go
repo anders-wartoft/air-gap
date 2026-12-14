@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/term"
 	"sitia.nu/airgap/src/configure"
 )
 
@@ -55,18 +56,36 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if err := configure.CheckDirectory(dir); err != nil {
 		fmt.Fprintf(stderr, "airgap-configure: %v\n", err)
+		printErrorConclusion(stderr)
 		return 1
 	}
 	paths, err := configure.RunInteractive(dir, opts, stdin, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "airgap-configure: %v; no files were written\n", err)
+		printErrorConclusion(stderr)
 		return 1
 	}
 	if err := checkSavedConfigurations(paths, stdout); err != nil {
 		fmt.Fprintf(stderr, "airgap-configure: configuration files were saved, but parameter validation failed: %v\n", err)
+		printErrorConclusion(stderr)
 		return 1
 	}
 	return 0
+}
+
+func printErrorConclusion(out io.Writer) {
+	file, isFile := out.(*os.File)
+	color := isFile && term.IsTerminal(int(file.Fd())) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	writeErrorConclusion(out, color)
+}
+
+func writeErrorConclusion(out io.Writer, color bool) {
+	const message = "ERROR: see above for details"
+	if color {
+		fmt.Fprintf(out, "\x1b[31m%s\x1b[0m\n", message)
+	} else {
+		fmt.Fprintln(out, message)
+	}
 }
 
 func main() {

@@ -72,6 +72,9 @@ func (c *Client) dial(ctx context.Context, timeout time.Duration) error {
 	for {
 		err := c.hello(ctx, deadline)
 		if err == nil {
+			if c.cfg.Log != nil {
+				c.cfg.Log("Connected to calibration helper at %s", c.addr)
+			}
 			return nil
 		}
 		var remote *RemoteError

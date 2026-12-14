@@ -33,7 +33,7 @@ type otlpLine struct {
 	} `json:"resourceLogs"`
 }
 
-// ParseLogLine extracts the severity and message of an OTLP/JSON log line.
+// ParseLogLine extracts the severity and message of an OTLP/JSON or text log line.
 // Other lines are returned as their text.
 func ParseLogLine(line string) LogLine {
 	line = strings.TrimSpace(line)
@@ -47,6 +47,17 @@ func ParseLogLine(line string) LogLine {
 					}
 				}
 			}
+		}
+	}
+	text := line
+	if len(text) > 20 {
+		if _, err := time.Parse("2006/01/02 15:04:05", text[:19]); err == nil && text[19] == ' ' {
+			text = text[20:]
+		}
+	}
+	for _, severity := range []string{"DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "PANIC"} {
+		if body, ok := strings.CutPrefix(text, "["+severity+"] "); ok {
+			return LogLine{Severity: severity, Body: strings.TrimSpace(body)}
 		}
 	}
 	return LogLine{Body: line}

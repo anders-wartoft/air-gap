@@ -100,6 +100,15 @@ func TestSessionWritesDefaultsOnEnter(t *testing.T) {
 		if s.count(want) != 1 {
 			t.Errorf("%s asked %d times", want, s.count(want))
 		}
+		previous := -1
+		for _, component := range []string{"upstream", "resend", "downstream", "create", "dedup"} {
+			header := "\n== " + component + " ==\n"
+			pos := strings.Index(out.String(), header)
+			if pos <= previous {
+				t.Fatalf("component %s missing or out of order", component)
+			}
+			previous = pos
+		}
 	}
 	// Shared and inactive settings are not asked per component.
 	for _, never := range []string{"upstream.transport", "downstream.transport", "dedup.GAP_TOPIC", "create.topic", "upstream.tcpTLSCAFile", "upstream.udpAuthSenderDN", "downstream.numReceivers", "upstream.encryption", "resend.encryption"} {

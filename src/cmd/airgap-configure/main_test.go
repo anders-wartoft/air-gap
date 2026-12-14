@@ -163,9 +163,43 @@ func TestRunKeepsSavedFilesWhenParameterChecksFail(t *testing.T) {
 	if !strings.Contains(errOut.String(), "configuration files were saved") || strings.Contains(errOut.String(), "no files were written") {
 		t.Fatalf("misleading save status: %s", errOut.String())
 	}
+	if !strings.HasSuffix(errOut.String(), "ERROR: see above for details\n") || strings.Contains(errOut.String(), "\x1b") {
+		t.Fatalf("missing plain-text final error: %q", errOut.String())
+	}
 	for _, component := range []string{"upstream", "resend", "downstream", "create", "dedup"} {
 		if _, err := os.Stat(filepath.Join(dir, component+"-1.env")); err != nil {
 			t.Errorf("saved %s configuration missing: %v", component, err)
 		}
+	}
+}
+
+func TestErrorConclusionColorsOnlyTerminalOutput(t *testing.T) {
+	for _, tc := range []struct {
+		color bool
+		want  string
+	}{
+		{false, "ERROR: see above for details\n"},
+		{true, "\x1b[31mERROR: see above for details\x1b[0m\n"},
+	} {
+		var out bytes.Buffer
+		writeErrorConclusion(&out, tc.color)
+		if out.String() != tc.want {
+			t.Errorf("color %t: got %q, want %q", tc.color, out.String(), tc.want)
+		}
+	}
+	var redirected bytes.Buffer
+	printErrorConclusion(&redirected)
+	if redirected.String() != "ERROR: see above for details\n" {
+		t.Fatalf("redirected output: %q", redirected.String())
+	}
+}
+
+func TestRunReportsEarlyFailureWithConclusion(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{filepath.Join(t.TempDir(), "missing")}, strings.NewReader(""), &out, &errOut); code != 1 {
+		t.Fatalf("exit %d, want directory failure", code)
+	}
+	if !strings.HasSuffix(errOut.String(), "ERROR: see above for details\n") {
+		t.Fatalf("missing error conclusion: %s", errOut.String())
 	}
 }

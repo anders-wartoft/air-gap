@@ -247,9 +247,17 @@ func TestHelperRejectsConcurrentClients(t *testing.T) {
 
 func TestHelperKeepsTrialAcrossReconnection(t *testing.T) {
 	h := startHelper(t, DefaultOptions(), 2*time.Second, 2*time.Second)
-	c, err := connect(t, h.addr, "s1", DefaultOptions())
+	var logs []string
+	c, err := Connect(context.Background(), h.addr, ClientConfig{
+		Session: "s1", Options: DefaultOptions(), ConnectTimeout: 2 * time.Second, ReconnectTimeout: 2 * time.Second,
+		Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	connected := "Connected to calibration helper at " + h.addr
+	if len(logs) != 1 || logs[0] != connected {
+		t.Fatalf("initial connection logs = %v", logs)
 	}
 	ctx := context.Background()
 	if _, err := c.StartTrial(ctx, testSpec); err != nil {
@@ -258,6 +266,9 @@ func TestHelperKeepsTrialAcrossReconnection(t *testing.T) {
 	c.dropConnection()
 	if n, err := c.TrialCount(ctx, "t1"); err != nil || n.Records != 42 {
 		t.Fatalf("count after reconnection = %+v, %v", n, err)
+	}
+	if strings.Count(strings.Join(logs, "\n"), connected) != 2 {
+		t.Fatalf("missing reconnection confirmation: %v", logs)
 	}
 	if trials := h.launcher.started(); len(trials) != 1 || trials[0].isStopped() {
 		t.Fatal("reconnection disturbed the running trial")
@@ -321,8 +332,15 @@ func TestHelperStopsOnConflictingOptions(t *testing.T) {
 	local, _ := ParseOptions([]byte(`{"kafka":{"repetitions":1}}`))
 	remote, _ := ParseOptions([]byte(`{"kafka":{"repetitions":2}}`))
 	h := startHelper(t, local, 2*time.Second, time.Second)
-	if _, err := connect(t, h.addr, "s1", remote); err == nil || !strings.Contains(err.Error(), "kafka.repetitions") {
+	var logs []string
+	if _, err := Connect(context.Background(), h.addr, ClientConfig{
+		Session: "s1", Options: remote, ConnectTimeout: 2 * time.Second, ReconnectTimeout: 2 * time.Second,
+		Log: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}); err == nil || !strings.Contains(err.Error(), "kafka.repetitions") {
 		t.Fatalf("client conflict error: %v", err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("reported successful connection despite failed handshake: %v", logs)
 	}
 	if err := h.wait(t); err == nil || !strings.Contains(err.Error(), "kafka.repetitions") {
 		t.Fatalf("helper conflict error: %v", err)

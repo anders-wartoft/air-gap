@@ -105,7 +105,23 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 	addr := net.JoinHostPort(host, strconv.Itoa(o.Control.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("calibration helper: %w", err)
+		return fmt.Errorf("calibration control TCP listener %s: %w", addr, err)
+	}
+	defer ln.Close()
+	dataAddr := net.JoinHostPort(conf.targetIP, strconv.Itoa(conf.targetPort))
+	tcp, err := net.Listen("tcp", dataAddr)
+	if err != nil {
+		return fmt.Errorf("calibration data TCP listener %s: %w", dataAddr, err)
+	}
+	if err := tcp.Close(); err != nil {
+		return fmt.Errorf("close calibration data TCP probe %s: %w", dataAddr, err)
+	}
+	udp, err := net.ListenPacket("udp", dataAddr)
+	if err != nil {
+		return fmt.Errorf("calibration data UDP listener %s: %w", dataAddr, err)
+	}
+	if err := udp.Close(); err != nil {
+		return fmt.Errorf("close calibration data UDP probe %s: %w", dataAddr, err)
 	}
 	logf("calibration helper listening on %s; the control connection is unauthenticated, use it only on a trusted network", addr)
 	launcher := &trialLauncher{props: props, conf: conf, exe: exe, kafka: kafkaOpts, log: logf}
@@ -125,11 +141,38 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 }
 
 type trialLauncher struct {
-	props []byte
-	conf  TransferConfiguration
-	exe   string
-	kafka []kgo.Opt
-	log   func(string, ...any)
+	props              []byte
+	conf               TransferConfiguration
+	exe                string
+	kafka              []kgo.Opt
+	log                func(string, ...any)
+	warningMu          sync.Mutex
+	plaintextTCPWarned bool
+	memoryLimitWarned  bool
+}
+
+func (l *trialLauncher) logTrialDiagnostic(id string, line calibration.LogLine) {
+	switch line.Severity {
+	case "WARN", "WARNING":
+		const tcpRisk = " setting=tcpTLSCertFile value= risk=TCP listener accepts unencrypted event payloads."
+		const memoryWarning = "Downstream memory monitoring unavailable: no usable assigned memory limit found (cgroup or configured limit required)"
+		l.warningMu.Lock()
+		suppress := false
+		switch line.Body {
+		case "[PRODUCTION-CONFIG] phase=startup" + tcpRisk, "[PRODUCTION-CONFIG] phase=shutdown" + tcpRisk:
+			suppress, l.plaintextTCPWarned = l.plaintextTCPWarned, true
+		case memoryWarning:
+			suppress, l.memoryLimitWarned = l.memoryLimitWarned, true
+		}
+		l.warningMu.Unlock()
+		if suppress {
+			return
+		}
+	case "ERROR", "FATAL", "PANIC":
+	default:
+		return
+	}
+	l.log("trial %s [%s]: %s", id, line.Severity, line.Body)
 }
 
 // destination is where downstream writes the trial's records, following
@@ -219,10 +262,7 @@ func (t *downstreamTrial) start(l *trialLauncher, spec calibration.TrialSpec, st
 			once.Do(func() { close(ready) })
 		}
 		mu.Unlock()
-		switch line.Severity {
-		case "WARN", "WARNING", "ERROR", "FATAL", "PANIC":
-			l.log("trial %s [%s]: %s", spec.ID, line.Severity, line.Body)
-		}
+		l.logTrialDiagnostic(spec.ID, line)
 	})
 	if err != nil {
 		os.Remove(f.Name())
