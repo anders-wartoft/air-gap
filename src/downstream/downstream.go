@@ -482,6 +482,7 @@ func Main(build string) {
 	configuration = checkConfiguration(configuration)
 	config = configuration
 	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
+	kafka.SetRequireMLDSAPeer(config.kafkaTLSRequireMLDSAPeer)
 
 	if config.logFileName != "" {
 		Logger.Infof(logging.Event(logging.EventAppStart,

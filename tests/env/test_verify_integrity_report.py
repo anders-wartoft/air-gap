@@ -9,10 +9,11 @@ from unittest import mock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
 from cryptography.x509.oid import NameOID
 
 import verify_integrity_report as verifier
+import verify_signed_anchor as window_verifier
 
 
 class ChainMetadataTests(unittest.TestCase):
@@ -397,6 +398,9 @@ class PublicTestVectorTests(unittest.TestCase):
 
 
 class ArchivalCertificateTests(unittest.TestCase):
+    signing_algorithm = "Ed25519"
+    key_factory = staticmethod(ed25519.Ed25519PrivateKey.generate)
+
     def setUp(self) -> None:
         self.now = datetime.now(timezone.utc)
         self.event_time = self.now - timedelta(days=2)
@@ -430,7 +434,7 @@ class ArchivalCertificateTests(unittest.TestCase):
             .sign(self.ca_key, algorithm=None)
         )
 
-        self.leaf_key = ed25519.Ed25519PrivateKey.generate()
+        self.leaf_key = self.key_factory()
         leaf_name = x509.Name(
             [x509.NameAttribute(NameOID.COMMON_NAME, "Expired log signer")]
         )
@@ -483,7 +487,7 @@ class ArchivalCertificateTests(unittest.TestCase):
         attributes = {
             verifier.VERSION_ATTRIBUTE: "v1",
             "airgap.log.hash.alg": "SHA256",
-            "airgap.log.signature.alg": "Ed25519",
+            "airgap.log.signature.alg": self.signing_algorithm,
             "airgap.log.signer.id": self.signer_id,
             "airgap.log.key.id": key_id,
             "airgap.log.run.id": "run",
@@ -508,7 +512,7 @@ class ArchivalCertificateTests(unittest.TestCase):
         for value in (
             "v1",
             "SHA256",
-            "Ed25519",
+            self.signing_algorithm,
             self.signer_id,
             key_id,
             "run",
@@ -560,6 +564,73 @@ class ArchivalCertificateTests(unittest.TestCase):
                 "42",
                 self.now,
             )
+
+
+class MLDSACertificateTests(ArchivalCertificateTests):
+    signing_algorithm = "ML-DSA-65"
+    key_factory = staticmethod(mldsa.MLDSA65PrivateKey.generate)
+
+    def test_registry_algorithm_mismatch_and_tampered_signature(self) -> None:
+        public_pem = self.leaf_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode()
+        key_id = verifier.public_key_id(public_pem)
+        entry = {
+            "key_id": key_id,
+            "signer_id": self.signer_id,
+            "algorithm": self.signing_algorithm,
+            "public_key_pem": public_pem,
+            "status": "active",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.json"
+            path.write_text(json.dumps({"schema": "airgap-log-trust-v1", "keys": [entry]}))
+            trusted = verifier.load_trust_registry(str(path))[key_id]
+            entry["algorithm"] = "Ed25519"
+            path.write_text(json.dumps({"schema": "airgap-log-trust-v1", "keys": [entry]}))
+            with self.assertRaisesRegex(verifier.VerificationFailure, "does not match algorithm"):
+                verifier.load_trust_registry(str(path))
+            with self.assertRaisesRegex(ValueError, "does not match signature algorithm"):
+                window_verifier.verify_key(str(path), key_id, self.signer_id, "Ed25519")
+            entry["algorithm"] = self.signing_algorithm
+            path.write_text(json.dumps({"schema": "airgap-log-trust-v1", "keys": [entry]}))
+            window_verifier.verify_key(str(path), key_id, self.signer_id, self.signing_algorithm)
+            with mock.patch.object(verifier, "mldsa", None):
+                with self.assertRaisesRegex(verifier.VerificationFailure, "newer cryptography"):
+                    verifier.load_trust_registry(str(path))
+            with mock.patch.object(window_verifier, "MLDSA65PublicKey", None):
+                with self.assertRaisesRegex(ValueError, "newer cryptography"):
+                    window_verifier.verify_key(str(path), key_id, self.signer_id, self.signing_algorithm)
+
+        result = verifier.EventResult(
+            index=1,
+            attributes={
+                verifier.VERSION_ATTRIBUTE: "v1",
+                "airgap.log.hash.alg": "SHA384",
+                "airgap.log.signature.alg": self.signing_algorithm,
+                "airgap.log.signer.id": self.signer_id,
+                "airgap.log.key.id": key_id,
+                "airgap.log.run.id": "run",
+                "airgap.log.segment.id": "segment",
+                "airgap.log.window.id": "window",
+                "airgap.log.process.start_unix_nano": 1,
+                "airgap.log.anchor.from": 0,
+                "airgap.log.anchor.to": 1,
+                "airgap.log.chain.prev": (b"a" * 48).hex(),
+                "airgap.log.chain": (b"b" * 48).hex(),
+            },
+            resource={"service.name": "test", "service.instance.id": "instance"},
+        )
+        digest = hashlib.sha384(verifier.build_checkpoint_statement(result)).digest()
+        signature = bytearray(self.leaf_key.sign(digest))
+        result.attributes["airgap.log.checkpoint.hash"] = digest.hex()
+        result.attributes["airgap.log.signature"] = verifier.base64.b64encode(signature).decode()
+        verifier.verify_checkpoint_signature(result, trusted)
+        signature[0] ^= 1
+        result.attributes["airgap.log.signature"] = verifier.base64.b64encode(signature).decode()
+        with self.assertRaisesRegex(verifier.VerificationFailure, "signature verification failed"):
+            verifier.verify_checkpoint_signature(result, trusted)
 
 
 if __name__ == "__main__":

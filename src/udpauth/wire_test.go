@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -82,26 +83,41 @@ func TestStatusUnknownCodesAreRetained(t *testing.T) {
 func TestExchangeFragmentRoundTripAndRejection(t *testing.T) {
 	var id [16]byte
 	id[0] = 7
-	frag := EncodeExchangeFragment(id, 1, 3, []byte("abc"))
-	if len(frag) != ExchangeFragmentHeaderSize+3 {
+	chunks := [][]byte{[]byte("first"), []byte("abc"), []byte("last")}
+	root, proofs, err := buildExchangeMerkle(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frag := EncodeExchangeFragment(id, root, 1, 3, proofs[1], chunks[1])
+	if len(frag) != ExchangeFragmentHeaderSize+2*32+3 {
 		t.Fatalf("len = %d", len(frag))
 	}
 	got, err := DecodeExchangeFragment(frag)
-	if err != nil || got.KeyID != id || got.Index != 1 || got.Count != 3 || string(got.Data) != "abc" {
+	if err != nil || got.KeyID != id || got.Root != root || got.Index != 1 || got.Count != 3 ||
+		!reflect.DeepEqual(got.Proof, proofs[1]) || string(got.Data) != "abc" {
 		t.Fatalf("decode = %+v, %v", got, err)
 	}
+	if !verifyExchangeFragment(got) {
+		t.Fatal("valid Merkle proof rejected")
+	}
 	bad := map[string][]byte{
-		"zero count":  EncodeExchangeFragment(id, 0, 0, []byte("a")),
-		"index range": EncodeExchangeFragment(id, 3, 3, []byte("a")),
+		"zero count":  EncodeExchangeFragment(id, root, 0, 0, nil, []byte("a")),
+		"index range": EncodeExchangeFragment(id, root, 3, 3, proofs[1], []byte("a")),
 		"trailing":    append(append([]byte(nil), frag...), 1),
 		"short":       frag[:ExchangeFragmentHeaderSize+1],
 		"wrong magic": append([]byte("XGAU"), frag[4:]...),
 		"wrong type":  func() []byte { b := append([]byte(nil), frag...); b[5] = 9; return b }(),
+		"old version": func() []byte { b := append([]byte(nil), frag...); b[4] = Version; return b }(),
 	}
 	for name, d := range bad {
 		if _, err := DecodeExchangeFragment(d); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	tampered := append([]byte(nil), chunks[1]...)
+	tampered[0] ^= 1
+	if verifyExchangeFragment(ExchangeFragment{Root: root, Index: 1, Count: 3, Proof: proofs[1], Data: tampered}) {
+		t.Fatal("accepted a fragment whose data does not match its Merkle proof")
 	}
 }
 

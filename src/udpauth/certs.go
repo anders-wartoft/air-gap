@@ -5,6 +5,8 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hpke"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -144,6 +146,7 @@ type Identity struct {
 	Cert        *x509.Certificate
 	Chain       []*x509.Certificate
 	Key         *ecdsa.PrivateKey
+	PQKey       *mldsa.PrivateKey
 	CertPath    string
 	KeyPath     string
 }
@@ -164,10 +167,11 @@ type RecipientSelection struct {
 
 // candidate is a parsed certificate file whose leaf has the requested DN.
 type candidate struct {
-	fp        [32]byte
-	chain     []*x509.Certificate
-	rawPublic *ecdsa.PublicKey
-	path      string
+	fp           [32]byte
+	chain        []*x509.Certificate
+	rawPublic    *ecdsa.PublicKey
+	hybridPublic hpke.PublicKey
+	path         string
 }
 
 func rawPublicFingerprint(pub *ecdsa.PublicKey) ([32]byte, error) {
@@ -202,6 +206,10 @@ func loadRawPublicKey(path string) (*ecdsa.PublicKey, [32]byte, error) {
 // loadCandidates reads every .crt file in dir with a leaf for dn, skipping
 // malformed or unusable files with warnings and pending imports.
 func loadCandidates(dir string, dn DN) ([]candidate, []string, error) {
+	return loadCandidatesWithUsage(dir, dn, CheckLeafUsage)
+}
+
+func loadCandidatesWithUsage(dir string, dn DN, checkUsage func(*x509.Certificate) error) ([]candidate, []string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil, err
@@ -236,7 +244,7 @@ func loadCandidates(dir string, dn DN) ([]candidate, []string, error) {
 		if !leafDN.Equal(dn) {
 			continue
 		}
-		if err := CheckLeafUsage(chain[0]); err != nil {
+		if err := checkUsage(chain[0]); err != nil {
 			warnings = append(warnings, fmt.Sprintf("skipping certificate %s: %v", path, err))
 			continue
 		}
@@ -356,7 +364,7 @@ func chooseIdentity(ids []*Identity, now time.Time, maxExpired int64) (*Identity
 }
 
 func chooseCandidate(cands []candidate, now time.Time, maxExpired int64) (*candidate, bool) {
-	if len(cands) == 1 && cands[0].rawPublic != nil {
+	if len(cands) == 1 && (cands[0].rawPublic != nil || cands[0].hybridPublic != nil) {
 		return &cands[0], false
 	}
 	certs := make([]*x509.Certificate, len(cands))

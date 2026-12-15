@@ -64,4 +64,4 @@ if [[ -z "${AIRGAP_TEST_UDP_PACING:-}" ]]; then
     airgap_load_calibration_file "$RESULTS/udp-calibration/calibration.json" 1
 fi
 echo "TC-60: authenticated UDP benchmark results: $RESULTS"
-compose run --rm -T tests
+compose run --rm -T tests -test.run '^(TestExperimentalHybridProcesses|TestEncryptionOnlyProcesses|TestFailClosedWithoutTrustConfiguration|TestPinnedSenders|TestCASenders|TestCalibratedUDPBenchmarkSettings|TestAuthenticatedEncryptedUDPThroughput)$'

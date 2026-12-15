@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -616,16 +617,6 @@ func TestAuthenticatedEncryptedUDPThroughput(t *testing.T) {
 func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	t.Helper()
 	f := setup(t)
-	settings := udpBenchmarkSettings{datagrams: 12000, bytes: 14000000, burst: 32, poll: 4, batch: 32, workers: 10}
-	if profile == "calibrated" {
-		var err error
-		settings, err = calibratedUDPBenchmarkSettings()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Logf("%s authenticated UDP settings: datagrams/s=%d bytes/s=%d burst=%d poll=%d batch=%d workers=%d",
-		profile, settings.datagrams, settings.bytes, settings.burst, settings.poll, settings.batch, settings.workers)
 	d := mkdirs(t, t.TempDir(), "up-id", "up-recip", "down-id", "down-trust")
 	selfSigned(t, d["down-id"], "downstream", "/O=TC60/CN=downstream-perf")
 	selfSigned(t, d["up-id"], "upstream", "/O=TC60/OU=Diode/CN=upstream-perf")
@@ -637,7 +628,30 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	if err := os.WriteFile(allowlist, []byte(senderDN+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	sender := senderAuth(senderDN, recipientDN, d["up-id"], d["up-recip"])
+	receiver := fmt.Sprintf(`udpAuthEnabled=true
+udpAuthRecipientDN=%s
+udpAuthIdentityDir=%s
+udpAuthSenderTrustMode=pin
+udpAuthSenderTrustDir=%s
+udpAuthSenderAllowlistFile=%s
+udpAuthDirectoryCheckSeconds=2
+`, recipientDN, d["down-id"], d["down-trust"], allowlist)
+	runUDPThroughput(t, f, "TC60_UDP_PERF", profile, sender, receiver)
+}
 
+func runUDPThroughput(t *testing.T, f *fixture, marker, profile, sender, receiver string) {
+	t.Helper()
+	settings := udpBenchmarkSettings{datagrams: 12000, bytes: 14000000, burst: 32, poll: 4, batch: 32, workers: 10}
+	if profile != "fixed" {
+		var err error
+		settings, err = calibratedUDPBenchmarkSettings()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("%s UDP settings: datagrams/s=%d bytes/s=%d burst=%d poll=%d batch=%d workers=%d",
+		profile, settings.datagrams, settings.bytes, settings.burst, settings.poll, settings.batch, settings.workers)
 	createRequest := kmsg.NewPtrCreateTopicsRequest()
 	sourceTopic, targetTopic, internalTopic := f.topic("stress"), f.dest, f.topic("internal")
 	group := f.topic("perf")
@@ -673,15 +687,9 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	logLevel=INFO
 	logStatistics=1
 	enableRxqOvfl=true
-	udpAuthEnabled=true
-	udpAuthRecipientDN=%s
-	udpAuthIdentityDir=%s
-	udpAuthSenderTrustMode=pin
-	udpAuthSenderTrustDir=%s
-	udpAuthSenderAllowlistFile=%s
-	udpAuthDirectoryCheckSeconds=2
+	%s
 	`, port, f.broker, targetTopic, sourceTopic, targetTopic, internalTopic, settings.batch, settings.workers,
-		recipientDN, d["down-id"], d["down-trust"], allowlist))
+		receiver))
 	down.waitLog(t, "Using UDP receiver adapter", 20*time.Second)
 
 	up := start(t, "upstream", "tc60-perf-upstream", fmt.Sprintf(`id=tc60-perf-upstream
@@ -702,7 +710,7 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	udpPacingBurstDatagrams=%d
 	logLevel=INFO
 	%s`, port, f.broker, sourceTopic, group, settings.poll, settings.datagrams, settings.bytes, settings.burst,
-		senderAuth(senderDN, recipientDN, d["up-id"], d["up-recip"])))
+		sender))
 	up.waitLog(t, "now up and running", 20*time.Second)
 
 	loadgen := filepath.Join(os.Getenv("AIRGAP_TEST_BIN_DIR"), "airgap-load")
@@ -713,6 +721,10 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	duration := os.Getenv("TC60_BENCH_DURATION")
 	if duration == "" {
 		duration = "60s"
+	}
+	expectedDuration, err := time.ParseDuration(duration)
+	if err != nil || expectedDuration <= 0 {
+		t.Fatalf("invalid benchmark duration %q", duration)
 	}
 	cmd := exec.Command(loadgen, "stress",
 		"--source-brokers", f.broker, "--target-brokers", f.broker,
@@ -750,12 +762,14 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	driverErr := cmd.Wait()
 
 	var result struct {
-		DeliveredEPS   float64 `json:"delivered_eps"`
-		TotalDelivered uint64  `json:"total_delivered"`
-		Acknowledged   uint64  `json:"source_acknowledged"`
-		Outstanding    int     `json:"outstanding"`
-		P99LatencyMS   *int    `json:"p99_latency_ms"`
-		Errors         string  `json:"errors"`
+		DeliveredEPS       float64 `json:"delivered_eps"`
+		MeasurementSeconds float64 `json:"measurement_seconds"`
+		MeasuredRecords    uint64  `json:"measured_records"`
+		TotalDelivered     uint64  `json:"total_delivered"`
+		Acknowledged       uint64  `json:"source_acknowledged"`
+		Outstanding        int     `json:"outstanding"`
+		P99LatencyMS       *int    `json:"p99_latency_ms"`
+		Errors             string  `json:"errors"`
 	}
 	data, err := os.ReadFile(summaryPath)
 	if err != nil {
@@ -764,8 +778,11 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	if err := json.Unmarshal(data, &result); err != nil {
 		t.Fatalf("parse load generator summary: %v", err)
 	}
-	if result.P99LatencyMS == nil {
-		t.Fatalf("load generator did not report p99 latency: %s", data)
+	if result.P99LatencyMS == nil || *result.P99LatencyMS < 0 ||
+		result.MeasurementSeconds != expectedDuration.Seconds() || result.MeasuredRecords == 0 ||
+		math.IsNaN(result.DeliveredEPS) || math.IsInf(result.DeliveredEPS, 0) || result.DeliveredEPS <= 0 ||
+		result.MeasuredRecords > result.TotalDelivered {
+		t.Fatalf("load generator reported an invalid measurement: %s", data)
 	}
 	time.Sleep(1100 * time.Millisecond)
 	up.stop()
@@ -774,8 +791,8 @@ func runAuthenticatedEncryptedUDPThroughput(t *testing.T, profile string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Printf("TC60_UDP_PERF|%s|%.0f|%d|%d|%d\n",
-		profile, result.DeliveredEPS, *result.P99LatencyMS, result.Outstanding, drops)
+	fmt.Printf("%s|%s|%.0f|%d|%d|%d\n",
+		marker, profile, result.DeliveredEPS, *result.P99LatencyMS, result.Outstanding, drops)
 	if !stalled {
 		t.Error("load generator did not reach its measurement phase; downstream stall was not injected")
 	}

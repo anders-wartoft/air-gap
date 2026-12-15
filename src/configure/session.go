@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+
+	"sitia.nu/airgap/src/udpauth"
 )
 
 // AskFunc returns the user's answer to the prompt with the given id. Run
@@ -216,6 +219,12 @@ func settingValidator(st *Setting) func(string) error {
 func (s *session) askSetting(c *Component, st *Setting) error {
 	ref := Ref{Component: c.Name, Key: st.Key}
 	def := s.values[c.Name][st.Key]
+	if st.Key == "udpAuthMaxExchangeBytes" &&
+		(def == strconv.FormatInt(udpauth.DefaultMaxExchangeBytes, 10) ||
+			def == strconv.FormatInt(udpauth.DefaultHybridAuthMaxExchangeBytes, 10)) {
+		def = strconv.FormatInt(udpauth.DefaultExchangeBytes(
+			s.values[c.Name]["udpAuthCryptoProfile"], s.values[c.Name]["udpAuthMode"]), 10)
+	}
 	if def == "" {
 		switch st.Key {
 		case "id", "groupID", "clientId":
@@ -274,7 +283,12 @@ func (s *session) askShared(sh *Shared) error {
 	}
 	require := false
 	if len(differing) > 0 {
-		if sh.Name == "gapTopic" {
+		if sh.Name == "udpAuthCryptoProfile" {
+			// Classical and hybrid participants cannot exchange UDP traffic,
+			// so neither loaded value is offered as a silent default.
+			fmt.Fprintf(s.out, "warning: loaded configurations disagree on the UDP crypto profile (%s and %s); classical and hybrid-experimental cannot communicate, choose one explicitly\n", first, strings.Join(differing, ", "))
+			def, require = "", true
+		} else if sh.Name == "gapTopic" {
 			fmt.Fprintf(s.out, "warning: loaded configurations disagree on the gap topic (%s and %s); choose it explicitly\n", first, strings.Join(differing, ", "))
 			def, require = "", true
 		} else {

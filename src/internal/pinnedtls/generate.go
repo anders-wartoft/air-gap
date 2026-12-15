@@ -1,8 +1,10 @@
 package pinnedtls
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -44,6 +46,7 @@ func GenerateCommand(args []string, role string, output io.Writer) (bool, error)
 	dir := flags.String("tls-key-output-dir", "", "output directory")
 	name := flags.String("tls-key-name", "", "output filename prefix")
 	keyRole := flags.String("tls-key-role", "", "client or server")
+	algorithm := flags.String("tls-key-algorithm", "p256", "p256 or mldsa65")
 	jsonDir := flags.String("json-file-dir", "", "optional directory for public trust JSON entries")
 	if err := flags.Parse(args); err != nil {
 		return true, err
@@ -52,7 +55,10 @@ func GenerateCommand(args []string, role string, output io.Writer) (bool, error)
 		*keyRole != role {
 		return true, fmt.Errorf("generation requires --generate-tls-key, output directory, safe filename prefix, and role=%s", role)
 	}
-	if err := generate(*dir, *name, *keyRole, 1, *jsonDir, output); err != nil {
+	if *algorithm != "p256" && *algorithm != "mldsa65" {
+		return true, fmt.Errorf("tls-key-algorithm must be p256 or mldsa65")
+	}
+	if err := generateWithAlgorithm(*dir, *name, *keyRole, 1, *jsonDir, *algorithm, output); err != nil {
 		return true, err
 	}
 	return true, nil
@@ -72,6 +78,10 @@ func validName(name string) bool {
 }
 
 func generate(dir, name, role string, count int, jsonDir string, output io.Writer) (err error) {
+	return generateWithAlgorithm(dir, name, role, count, jsonDir, "p256", output)
+}
+
+func generateWithAlgorithm(dir, name, role string, count int, jsonDir, algorithm string, output io.Writer) (err error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -101,7 +111,15 @@ func generate(dir, name, role string, count int, jsonDir string, output io.Write
 	var fingerprints []string
 	for offset := 0; offset < count; offset++ {
 		i := startIndex + offset
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		var key crypto.Signer
+		switch algorithm {
+		case "p256":
+			key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		case "mldsa65":
+			key, err = mldsa.GenerateKey(mldsa.MLDSA65())
+		default:
+			return fmt.Errorf("unsupported TLS key algorithm %q", algorithm)
+		}
 		if err != nil {
 			return err
 		}
@@ -119,7 +137,7 @@ func generate(dir, name, role string, count int, jsonDir string, output io.Write
 			NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
 		}
-		cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+		cert, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 		if err != nil {
 			return err
 		}
@@ -127,7 +145,7 @@ func generate(dir, name, role string, count int, jsonDir string, output io.Write
 		if err != nil {
 			return err
 		}
-		public, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+		public, err := x509.MarshalPKIXPublicKey(key.Public())
 		if err != nil {
 			return err
 		}

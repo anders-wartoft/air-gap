@@ -778,6 +778,40 @@ print_tc60_udp_performance() {
     done <<< "$rows"
 }
 
+print_tc65_udp_performance() {
+    local rows row marker profile eps latency missing drops extra label
+    [[ "$(read_status 65)" == PASS ]] || return 0
+    rows="$(awk -F'|' '
+        $1 == "TC65_UDP_PERF" {
+            if (NF != 6 || ($2 != "encryption-only" && $2 != "authenticated") || seen[$2]++) invalid = 1
+            count++
+            print
+        }
+        END { if (invalid || count != 2) exit 1 }
+    ' "$CASE_LOGDIR/tc-65.log")" || {
+        echo "run-testcases: missing, duplicate or invalid TC-65 UDP performance profiles: $CASE_LOGDIR/tc-65.log" >&2
+        return 1
+    }
+    if [[ "$(read_status 54)" != PASS && "$(read_status 60)" != PASS ]]; then
+        printf '\nExperimental hybrid UDP throughput (TC-65)\n'
+        printf '| UDP pacing | Delivered EPS | p99 latency (ms) | Missing records | Socket drops (datagrams) |\n'
+        printf '|---|---:|---:|---:|---:|\n'
+    fi
+    while IFS= read -r row; do
+        IFS='|' read -r marker profile eps latency missing drops extra <<<"$row"
+        if [[ "$marker" != TC65_UDP_PERF || -n "$extra" ||
+            ! "$eps" =~ ^[0-9][0-9,]*$ || ! "$latency" =~ ^[0-9][0-9,]*$ ||
+            ! "$missing" =~ ^[0-9][0-9,]*$ || ! "$drops" =~ ^[0-9][0-9,]*$ ]]; then
+            echo "run-testcases: invalid TC-65 UDP performance result: $row" >&2
+            return 1
+        fi
+        label="calibrated + encrypted"
+        [[ "$profile" != authenticated ]] || label="calibrated + authenticated + encrypted"
+        printf '| On (%s, hybrid experimental, TC-65) | %s | %s | %s | %s |\n' \
+            "$label" "$eps" "$latency" "$missing" "$drops"
+    done <<< "$rows"
+}
+
 print_chain_summary() {
     local color="$1" id status block
     echo "─── chain summary ───"
@@ -835,8 +869,10 @@ if (( ${#FAIL[@]} )); then
 fi
 if ! throughput_tables="$(
     print_throughput_table 59 "TCP throughput (TC-59)" "| TCP ACK mode |" 4 &&
+    print_throughput_table 66 "Hybrid TLS + ML-DSA mutual authentication throughput (TC-66)" "| TCP ACK mode |" 4 &&
     print_throughput_table 54 "UDP pacing comparison (TC-54, with an injected downstream stall)" "| UDP pacing |" 5 &&
-    print_tc60_udp_performance
+    print_tc60_udp_performance &&
+    print_tc65_udp_performance
 )"; then
     exit 2
 fi

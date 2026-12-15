@@ -143,9 +143,14 @@ func TestUpstreamLeavesUnfittableIDUnacknowledged(t *testing.T) {
 	f := udpauthtest.Pair(t)
 	transport := &lockedTransport{}
 	c := authConfig(t, f)
-	c.payloadSize = uint16(udpauth.DataOverhead + 4)
+	// Smallest payload the sender accepts: one exchange fragment header plus
+	// one Merkle proof level and one data byte.
+	minPayload := udpauth.ExchangeFragmentHeaderSize + 32 + 1
+	c.payloadSize = uint16(minPayload)
 	useAuthConfig(t, c, transport)
-	if kafkaHandlerWithContext(context.Background(), time.Time{}, transport, "long_topic_name_0_1", nil, time.Now(), []byte("x")) {
+	// The message ID alone exceeds the data capacity of a datagram.
+	id := strings.Repeat("t", minPayload-udpauth.DataOverhead) + "_0_1"
+	if kafkaHandlerWithContext(context.Background(), time.Time{}, transport, id, nil, time.Now(), []byte("x")) {
 		t.Fatal("an ID that cannot fit must leave the event unacknowledged")
 	}
 	assertNoLostEvents(t, c.lostEventDirectory)

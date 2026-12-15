@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +124,121 @@ func TestSignedAnchorIncludesVerifiableCheckpoint(t *testing.T) {
 	t.Log("OTLP/JSON example:")
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
 		t.Log(line)
+	}
+}
+
+func writeTestMLDSACertificate(t *testing.T) (string, string, *mldsa.PrivateKey) {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerURI, err := url.Parse("urn:airgap:test:signer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(43), URIs: []*url.URL{signerURI},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "signer.crt"), filepath.Join(dir, "signer.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath, key
+}
+
+func TestMLDSASignedAnchor(t *testing.T) {
+	buf := resetLogging(t)
+	mustSetOTel(t)
+	if err := Logger.SetHashAlgorithm("SHA384"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Logger.SetHashChainLength(1); err != nil {
+		t.Fatal(err)
+	}
+	certPath, keyPath, key := writeTestMLDSACertificate(t)
+	if err := Logger.SetSigningCertificate(certPath, keyPath, "urn:airgap:test:signer", ""); err != nil {
+		t.Fatal(err)
+	}
+	Logger.Info(Event(EventDiagnostic), "signed message")
+	records := decodeOTLPLines(t, buf.String())
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want a message and an anchor", len(records))
+	}
+	attrs := records[1].attributes
+	if attrs[AttrSignatureAlg] != mlDSA65Alg {
+		t.Fatalf("signature algorithm = %q", attrs[AttrSignatureAlg])
+	}
+	digest, err := hex.DecodeString(attrs[AttrCheckpointHash])
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := base64.StdEncoding.DecodeString(attrs[AttrSignature])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mldsa.Verify(key.PublicKey(), digest, signature, nil); err != nil {
+		t.Fatalf("valid signature rejected: %v", err)
+	}
+	digest[0] ^= 1
+	if err := mldsa.Verify(key.PublicKey(), digest, signature, nil); err == nil {
+		t.Fatal("tampered checkpoint accepted")
+	}
+}
+
+func TestRotateSigningCertificateAcrossAlgorithms(t *testing.T) {
+	for _, pqFirst := range []bool{false, true} {
+		t.Run(strconv.FormatBool(pqFirst), func(t *testing.T) {
+			buf := resetLogging(t)
+			mustSetOTel(t)
+			if err := Logger.SetHashAlgorithm("SHA384"); err != nil {
+				t.Fatal(err)
+			}
+			if err := Logger.SetHashChainLength(1); err != nil {
+				t.Fatal(err)
+			}
+			classicCert, classicKey, _ := writeTestSigningCertificate(t, t.TempDir(), x509.KeyUsageDigitalSignature)
+			pqCert, pqKey, _ := writeTestMLDSACertificate(t)
+			oldCert, oldKey, newCert, newKey := classicCert, classicKey, pqCert, pqKey
+			oldAlg, newAlg := signatureAlg, mlDSA65Alg
+			if pqFirst {
+				oldCert, oldKey, newCert, newKey = pqCert, pqKey, classicCert, classicKey
+				oldAlg, newAlg = mlDSA65Alg, signatureAlg
+			}
+			if err := Logger.SetSigningCertificate(oldCert, oldKey, "urn:airgap:test:signer", ""); err != nil {
+				t.Fatal(err)
+			}
+			rotation, err := Logger.RotateSigningCertificate(newCert, newKey, "urn:airgap:test:signer", "")
+			if err != nil || !rotation.Authenticated {
+				t.Fatalf("rotation = %#v, error = %v", rotation, err)
+			}
+			records := decodeOTLPLines(t, buf.String())
+			anchor := records[len(records)-1]
+			if anchor.attributes[AttrSignatureAlg] != oldAlg || !recordSignatureVerifies(t, anchor, oldCert) {
+				t.Fatal("rotation announcement was not authenticated by the old key")
+			}
+			Logger.Info(Event(EventDiagnostic), "after rotation")
+			records = decodeOTLPLines(t, buf.String())
+			anchor = records[len(records)-1]
+			if anchor.attributes[AttrSignatureAlg] != newAlg || !recordSignatureVerifies(t, anchor, newCert) {
+				t.Fatal("new checkpoint was not signed by the new key")
+			}
+		})
 	}
 }
 
@@ -352,10 +469,6 @@ func recordSignatureVerifies(t *testing.T, record decodedRecord, certificatePath
 	if err != nil {
 		t.Fatalf("ParseCertificate: %v", err)
 	}
-	publicKey, ok := certificate.PublicKey.(ed25519.PublicKey)
-	if !ok {
-		t.Fatal("certificate key is not Ed25519")
-	}
 	checkpointHash, err := hex.DecodeString(record.attributes[AttrCheckpointHash])
 	if err != nil {
 		t.Fatalf("DecodeString(checkpoint): %v", err)
@@ -364,7 +477,15 @@ func recordSignatureVerifies(t *testing.T, record decodedRecord, certificatePath
 	if err != nil {
 		t.Fatalf("DecodeString(signature): %v", err)
 	}
-	return ed25519.Verify(publicKey, checkpointHash, signature)
+	switch publicKey := certificate.PublicKey.(type) {
+	case ed25519.PublicKey:
+		return ed25519.Verify(publicKey, checkpointHash, signature)
+	case *mldsa.PublicKey:
+		return mldsa.Verify(publicKey, checkpointHash, signature, nil) == nil
+	default:
+		t.Fatalf("unsupported certificate public key %T", publicKey)
+		return false
+	}
 }
 
 func loadPEMCertificate(t *testing.T, path string) []byte {

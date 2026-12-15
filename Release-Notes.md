@@ -2,6 +2,52 @@
 
 ## 0.2.5-SNAPSHOT
 
+- Docker TC-68 exercises hybrid Kafka and TCP TLS with ML-DSA peer
+  authentication through upstream, downstream and Java dedup. It uses a
+  classical CA and is not a production or independent security validation.
+- `airgap-configure` warns without forcing PQ key-exchange profiles to match
+  across configured connections, preserving intentionally different settings.
+  Exceptions: a differing `udpAuthCryptoProfile` is an error, because
+  classical and hybrid UDP participants cannot communicate, and loaded
+  configurations that disagree must choose one profile explicitly. A dedup
+  `AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY=true` combined with an explicitly
+  disabled individual PQ policy is also an error, since dedup refuses to start.
+- An opt-in `udpAuthCryptoProfile=hybrid-experimental` UDP profile uses
+  hybrid MLKEM768-X25519 and optionally ML-DSA-65 sender signatures.
+  **It is not security-reviewed or approved for production.** Replay is not
+  prevented, STATUS remains unauthenticated, and classical CAs remain a
+  classical dependency. See [UDP sender authentication](docs/UDP-Sender-Authentication.md#experimental-hybrid-profile).
+- Authenticated UDP exchange fragments now carry Merkle proofs and use
+  profile-specific versions: classical exchanges use version 3 and hybrid
+  exchanges use version 4. This wire format is incompatible with earlier
+  authenticated UDP binaries; upgrade all participating components together.
+  Legacy unauthenticated UDP and data-packet versions are unchanged.
+- Go log checkpoints can use ML-DSA-65 signing certificates as well as
+  Ed25519. Upgrade verification tools before switching; a classical CA or
+  classical rotation signature remains classically authenticated. See
+  [Logging](docs/Logging.md).
+- CA-mode TCP TLS can require ML-DSA peer leaf certificates using
+  `tcpTLSRequireMLDSAPeer=true`. Go Kafka clients can require ML-DSA broker
+  leaves with the `kafkaTLSRequireMLDSAPeer=true` property, with
+  `AIRGAP_<COMPONENT>_KAFKA_TLS_REQUIRE_MLDSA_PEER` and the process-wide
+  `AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER` as environment overrides. Classical CA chains
+  are still allowed and remain classically authenticated; hybrid key exchange
+  is configured separately. See [TCP TLS](docs/Encryption.md#ml-dsa-peer-authentication)
+  and [Kafka TLS](docs/Kafka-encryption.md#ml-dsa-broker-authentication).
+- Java dedup can require ML-DSA broker authentication with
+  `AIRGAP_JAVA_KAFKA_REQUIRE_MLDSA_PEER=true`. For configured Kafka TLS,
+  `AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY=true` also requires hybrid key exchange.
+  These policies use BCJSSE; ML-DSA client keys require PKCS#12 rather than
+  Kafka PEM. A classical CA remains a classical trust dependency. Deployed
+  Kafka and external CA interoperability have not been verified.
+- Pinned TCP TLS can use ML-DSA-65 identities and rotation proofs via
+  `--tls-key-algorithm=mldsa65`. Use only ML-DSA trust entries to exclude
+  classical peers. This extension has not been independently security-reviewed.
+- The Go toolchain minimum is now Go 1.27.0, with Go 1.27.3 suggested. Local tests verify a
+  downstream CA-mode TLS server and a Go Kafka client's mutual TLS handshake
+  using ML-DSA certificates issued by a classical CA. Live Kafka and external
+  TLS peer interoperability remain unverified. See
+  [Go's ML-DSA chain interoperability issue](https://github.com/golang/go/issues/84037).
 - Upstream and downstream print their version and build number first in
   calibration mode as well as normal startup. Fresh calibration metadata now
   records each binary's build number correctly.

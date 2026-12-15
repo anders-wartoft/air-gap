@@ -22,6 +22,7 @@ type GapsConfiguration struct {
 	caFile                           string // TLS CA file
 	keyPasswordFile                  string // file containing the key password
 	kafkaTLSRequireHybridKeyExchange bool
+	kafkaTLSRequireMLDSAPeer         bool
 	logLevel                         string // log level: DEBUG, INFO, WARN, ERROR, FATAL
 	mode                             string // display mode: "short" (default) or "full"
 }
@@ -111,6 +112,12 @@ func readParameters(fileName string, result GapsConfiguration) (GapsConfiguratio
 			if err != nil {
 				return result, err
 			}
+		case "kafkaTLSRequireMLDSAPeer":
+			var err error
+			result.kafkaTLSRequireMLDSAPeer, err = kafka.ParseMLDSAPeer(value)
+			if err != nil {
+				return result, err
+			}
 		case "mode":
 			result.mode = strings.ToLower(value)
 		}
@@ -126,6 +133,11 @@ func overrideConfiguration(config GapsConfiguration) GapsConfiguration {
 		Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
 	}
 	config.kafkaTLSRequireHybridKeyExchange = hybrid
+	mldsaPeer, err := kafka.MLDSAPeerFromEnvironment(config.kafkaTLSRequireMLDSAPeer, prefix+"KAFKA_TLS_REQUIRE_MLDSA_PEER")
+	if err != nil {
+		Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
+	}
+	config.kafkaTLSRequireMLDSAPeer = mldsaPeer
 	if v := os.Getenv(prefix + "BOOTSTRAP_SERVERS"); v != "" {
 		config.bootstrapServers = v
 	}
@@ -199,6 +211,12 @@ func parseCommandLineOverrides(args []string, config GapsConfiguration) GapsConf
 				Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
 			}
 			config.kafkaTLSRequireHybridKeyExchange = parsed
+		case "kafkaTLSRequireMLDSAPeer":
+			parsed, err := kafka.ParseMLDSAPeer(kv[1])
+			if err != nil {
+				Logger.Fatal(logging.Event(logging.EventConfigInvalid).Merge(logging.Err(err)), err)
+			}
+			config.kafkaTLSRequireMLDSAPeer = parsed
 		case "mode":
 			config.mode = strings.ToLower(kv[1])
 		}
@@ -244,6 +262,7 @@ func logConfiguration(config GapsConfiguration) {
 	Logger.Info(configApplied("keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile), "  caFile: %s", config.caFile)
 	Logger.Infof(configApplied("kafkaTLSRequireHybridKeyExchange", strconv.FormatBool(config.kafkaTLSRequireHybridKeyExchange)), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
+	Logger.Infof(configApplied("kafkaTLSRequireMLDSAPeer", strconv.FormatBool(config.kafkaTLSRequireMLDSAPeer)), "  kafkaTLSRequireMLDSAPeer: %t", config.kafkaTLSRequireMLDSAPeer)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Logging:")
 	Logger.Infof(configApplied("logLevel", config.logLevel), "  logLevel: %s", config.logLevel)
 	Logger.Infof(configApplied("logFileName", config.logFileName), "  logFileName: %s", config.logFileName)

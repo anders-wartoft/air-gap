@@ -11,6 +11,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+try:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+except ImportError:
+    MLDSA65PublicKey = None
+
 CHAIN_DOMAIN = b"airgap-log-chain-v1\x00"
 CHECKPOINT_DOMAIN = b"airgap-log-checkpoint-v1\x00"
 FORMAT_VERSION = "v1"
@@ -105,7 +110,7 @@ def records(path):
     return result
 
 
-def verify_key(registry_path, key_id, signer_id):
+def verify_key(registry_path, key_id, signer_id, algorithm):
     registry = json.loads(Path(registry_path).read_text())
     if registry.get("schema") != "airgap-log-trust-v1":
         fail("unsupported trust registry schema")
@@ -113,13 +118,20 @@ def verify_key(registry_path, key_id, signer_id):
     if len(entries) != 1:
         fail(f"expected one registry entry for {key_id}")
     entry = entries[0]
-    if entry["signer_id"] != signer_id or entry["algorithm"] != "Ed25519":
+    if entry["signer_id"] != signer_id or entry["algorithm"] != algorithm:
         fail("trusted key does not match the checkpoint signer")
     if entry.get("status") not in {"active", "retired"}:
         fail("trusted key is not active or retired")
+    if algorithm == "ML-DSA-65" and MLDSA65PublicKey is None:
+        fail("ML-DSA-65 verification requires a newer cryptography package")
     key = serialization.load_pem_public_key(entry["public_key_pem"].encode())
-    if not isinstance(key, Ed25519PublicKey):
-        fail("trusted key is not Ed25519")
+    if not (
+        algorithm == "Ed25519" and isinstance(key, Ed25519PublicKey)
+        or algorithm == "ML-DSA-65"
+        and MLDSA65PublicKey is not None
+        and isinstance(key, MLDSA65PublicKey)
+    ):
+        fail(f"trusted key does not match signature algorithm {algorithm}")
     der = key.public_bytes(
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -236,6 +248,7 @@ def verify(path, registry_path):
         registry_path,
         text(anchor, "airgap.log.key.id"),
         text(anchor, "airgap.log.signer.id"),
+        text(anchor, "airgap.log.signature.alg"),
     )
     try:
         key.verify(

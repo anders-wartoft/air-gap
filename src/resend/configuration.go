@@ -40,6 +40,7 @@ type TransferConfiguration struct {
 	caFile                           string           // CA file to use for TLS
 	keyPasswordFile                  string           // File containing the password to decrypt the key file
 	kafkaTLSRequireHybridKeyExchange bool
+	kafkaTLSRequireMLDSAPeer         bool
 	logLevel                         string                   // log level: DEBUG, INFO, WARN, ERROR, FATAL
 	limit                            string                   // limit the exported messages: all, first (all means no limit)
 	resendFileName                   string                   // output file name
@@ -245,6 +246,11 @@ func readParameters(fileName string, result TransferConfiguration) (TransferConf
 			if err != nil {
 				return result, err
 			}
+		case "kafkaTLSRequireMLDSAPeer":
+			result.kafkaTLSRequireMLDSAPeer, err = kafka.ParseMLDSAPeer(value)
+			if err != nil {
+				return result, err
+			}
 		case "limit":
 			result.limit = strings.ToLower(value)
 		case "resendFileName":
@@ -368,6 +374,11 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", ""), err)
 	}
 	config.kafkaTLSRequireHybridKeyExchange = hybrid
+	mldsaPeer, err := kafka.MLDSAPeerFromEnvironment(config.kafkaTLSRequireMLDSAPeer, prefix+"KAFKA_TLS_REQUIRE_MLDSA_PEER")
+	if err != nil {
+		Logger.Fatal(configInvalid("kafkaTLSRequireMLDSAPeer", ""), err)
+	}
+	config.kafkaTLSRequireMLDSAPeer = mldsaPeer
 	if err := properties.CheckRemovedUDPEnvironment(prefix, os.LookupEnv); err != nil {
 		Logger.Fatal(configInvalid("legacyUDPEncryption", "environment").Merge(logging.Err(err)), err)
 	}
@@ -656,6 +667,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 					Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", value), err)
 				}
 				config.kafkaTLSRequireHybridKeyExchange = parsed
+			case "kafkaTLSRequireMLDSAPeer":
+				parsed, err := kafka.ParseMLDSAPeer(value)
+				if err != nil {
+					Logger.Fatal(configInvalid("kafkaTLSRequireMLDSAPeer", value), err)
+				}
+				config.kafkaTLSRequireMLDSAPeer = parsed
 			case "keyPasswordFile":
 				config.keyPasswordFile = value
 				Logger.Debug(configOverride("command-line", key, "[set]"),
@@ -977,6 +994,7 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Infof(configApplied("caFile", config.caFile),
 		"  caFile: %s", config.caFile)
 	Logger.Infof(configApplied("kafkaTLSRequireHybridKeyExchange", strconv.FormatBool(config.kafkaTLSRequireHybridKeyExchange)), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
+	Logger.Infof(configApplied("kafkaTLSRequireMLDSAPeer", strconv.FormatBool(config.kafkaTLSRequireMLDSAPeer)), "  kafkaTLSRequireMLDSAPeer: %t", config.kafkaTLSRequireMLDSAPeer)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Delivery and selection:")
 	Logger.Infof(configApplied("limit", config.limit),
 		"  limit: %s", config.limit)

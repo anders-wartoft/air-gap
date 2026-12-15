@@ -2,7 +2,9 @@ package pinnedtls
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -191,9 +193,21 @@ func proofDigest(message RotationMessage) [32]byte {
 	return sha256.Sum256(append([]byte("airgap/pinned-rotation/v1\n"), data...))
 }
 
-func SignRotation(message *RotationMessage, key *ecdsa.PrivateKey) error {
+func SignRotation(message *RotationMessage, key crypto.PrivateKey) error {
 	digest := proofDigest(*message)
-	signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	var signature []byte
+	var err error
+	switch key := key.(type) {
+	case *ecdsa.PrivateKey:
+		signature, err = ecdsa.SignASN1(rand.Reader, key, digest[:])
+	case *mldsa.PrivateKey:
+		if key.PublicKey().Parameters() != mldsa.MLDSA65() {
+			return fmt.Errorf("unsupported ML-DSA rotation key")
+		}
+		signature, err = key.Sign(rand.Reader, digest[:], crypto.Hash(0))
+	default:
+		return fmt.Errorf("unsupported rotation private key")
+	}
 	if err != nil {
 		return err
 	}
@@ -218,7 +232,14 @@ func verifyRotation(message RotationMessage) (Entry, error) {
 		return Entry{}, fmt.Errorf("invalid new-key proof")
 	}
 	digest := proofDigest(message)
-	if !ecdsa.VerifyASN1(public.(*ecdsa.PublicKey), digest[:], proof) {
+	valid := false
+	switch public := public.(type) {
+	case *ecdsa.PublicKey:
+		valid = ecdsa.VerifyASN1(public, digest[:], proof)
+	case *mldsa.PublicKey:
+		valid = mldsa.Verify(public, digest[:], proof, nil) == nil
+	}
+	if !valid {
 		return Entry{}, fmt.Errorf("invalid new-key possession proof")
 	}
 	return Entry{Version: 1, Peer: message.Peer, Role: "client", Fingerprint: message.New,

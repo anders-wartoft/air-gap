@@ -33,7 +33,7 @@ package-dedup: package-dedup-rpm package-dedup-deb package-dedup-apk
 
 # Define build dependencies for each component
 build-deps-upstream: upstream resend airgap-cert-subject
-build-deps-downstream: downstream airgap-cert-subject
+build-deps-downstream: downstream airgap-cert-subject airgap-udp-hybrid-keygen
 build-deps-dedup: build-java create
 
 # Pattern rule: package-<component>-<format>

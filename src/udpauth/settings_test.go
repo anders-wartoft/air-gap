@@ -26,6 +26,45 @@ func TestSettingsDefaults(t *testing.T) {
 	}
 }
 
+func TestHybridAuthenticatedExchangeLimitDefault(t *testing.T) {
+	s := NewSettings(RoleSender)
+	if s.MaxExchangeBytes != DefaultMaxExchangeBytes {
+		t.Fatalf("classical default = %d", s.MaxExchangeBytes)
+	}
+	if _, err := s.Set("udpAuthCryptoProfile", "hybrid-experimental"); err != nil {
+		t.Fatal(err)
+	}
+	if s.MaxExchangeBytes != DefaultHybridAuthMaxExchangeBytes {
+		t.Fatalf("hybrid authenticated default = %d", s.MaxExchangeBytes)
+	}
+	if _, err := s.Set("udpAuthMode", "encryption-only"); err != nil {
+		t.Fatal(err)
+	}
+	if s.MaxExchangeBytes != DefaultMaxExchangeBytes {
+		t.Fatalf("hybrid encryption-only default = %d", s.MaxExchangeBytes)
+	}
+	if _, err := s.Set("udpAuthMaxExchangeBytes", "20000"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Set("udpAuthMode", "authenticated"); err != nil {
+		t.Fatal(err)
+	}
+	if s.MaxExchangeBytes != 20000 {
+		t.Fatalf("explicit exchange limit was overwritten: %d", s.MaxExchangeBytes)
+	}
+
+	beforeProfile := NewSettings(RoleSender)
+	if _, err := beforeProfile.Set("udpAuthMaxExchangeBytes", "16000"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beforeProfile.Set("udpAuthCryptoProfile", "hybrid-experimental"); err != nil {
+		t.Fatal(err)
+	}
+	if beforeProfile.MaxExchangeBytes != 16000 {
+		t.Fatalf("explicit limit set before profile was overwritten: %d", beforeProfile.MaxExchangeBytes)
+	}
+}
+
 func TestEncryptionOnlySettings(t *testing.T) {
 	for _, tc := range []struct {
 		role   Role

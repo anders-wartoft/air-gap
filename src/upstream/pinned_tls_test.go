@@ -2,11 +2,13 @@ package upstream
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/pem"
 	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"sitia.nu/airgap/src/internal/pinnedtest"
@@ -68,7 +70,7 @@ func TestHybridTLSConfigurationAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &TCPAdapter{tlsConfig: &tls.Config{}}
-	adapter.SetTLSReloadParams(caPath, "", "", "", "", "", true)
+	adapter.SetTLSReloadParams(caPath, "", "", "", "", "", true, false)
 	if err := adapter.ReloadTLSConfig(); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +82,57 @@ func TestHybridTLSConfigurationAndReload(t *testing.T) {
 	}
 	if _, err := ReadParameters(path, DefaultConfiguration()); err == nil {
 		t.Fatal("invalid hybrid policy accepted")
+	}
+}
+
+func TestMLDSAPeerConfigurationAndReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upstream.properties")
+	if err := os.WriteFile(path, []byte("tcpTLSRequireMLDSAPeer=true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := ReadParameters(path, DefaultConfiguration())
+	if err != nil || !c.tcpTLSRequireMLDSAPeer {
+		t.Fatalf("property not applied: %v", err)
+	}
+	t.Setenv("AIRGAP_UPSTREAM_TCP_TLS_REQUIRE_MLDSA_PEER", "false")
+	c = overrideConfiguration(c)
+	if c.tcpTLSRequireMLDSAPeer {
+		t.Fatal("environment did not override property")
+	}
+	c = parseCommandLineOverrides([]string{"--tcpTLSRequireMLDSAPeer=true"}, c)
+	c.transport = "tcp"
+	if !c.tcpTLSRequireMLDSAPeer || c.validateTLSMode() == nil {
+		t.Fatal("ML-DSA peer policy must reject plaintext")
+	}
+	c.tcpTLSEnabled = true
+	c.tcpTLSAuthMode = "pinned"
+	if c.validateTLSMode() == nil {
+		t.Fatal("ML-DSA peer policy must reject pinned mode")
+	}
+	c.tcpTLSAuthMode = "ca"
+	c.tcpTLSCipherSuites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+	if c.validateTLSMode() == nil {
+		t.Fatal("ML-DSA peer policy must reject TLS 1.2")
+	}
+	fixture := httptest.NewTLSServer(nil)
+	der := fixture.TLS.Certificates[0].Certificate[0]
+	fixture.Close()
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &TCPAdapter{tlsConfig: &tls.Config{}}
+	adapter.SetTLSReloadParams(caPath, "", "", "", "", "", false, true)
+	if err := adapter.ReloadTLSConfig(); err != nil {
+		t.Fatal(err)
+	}
+	err = adapter.tlsConfig.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}})
+	if err == nil || !strings.Contains(err.Error(), "must use ML-DSA") {
+		t.Fatalf("reload lost ML-DSA policy: %v", err)
 	}
 }
 

@@ -784,6 +784,7 @@ func mainWithKafka(build string, kafkaAdapter KafkaClient) {
 	// Make sure we have everything we need in the config
 	config = checkConfiguration(config)
 	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
+	kafka.SetRequireMLDSAPeer(config.kafkaTLSRequireMLDSAPeer)
 	// Set the log file name
 	if config.logFileName != "" {
 		Logger.Info(logging.Event(logging.EventConfigApplied,

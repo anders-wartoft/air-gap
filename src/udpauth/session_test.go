@@ -475,6 +475,58 @@ func TestExchangeRepeatAndKeyIDCollision(t *testing.T) {
 	}
 }
 
+func TestExchangeMerkleProofRejectsPoisoningFragments(t *testing.T) {
+	w := newWorld(t)
+	s := w.sender(func(c *SenderConfig) { c.PayloadSize = 300 })
+	r := w.receiver()
+	exchange := s.Tick()
+	if len(exchange) < 2 {
+		t.Fatalf("expected a fragmented key exchange, got %d fragments", len(exchange))
+	}
+	first, err := DecodeExchangeFragment(exchange[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	forgedData := append([]byte(nil), first.Data...)
+	forgedData[0] ^= 1
+	if _, err := r.Handle(encodeExchangeFragment(PacketExchange, ExchangeVersion, first.KeyID,
+		first.Root, first.Index, first.Count, first.Proof, forgedData)); err == nil ||
+		!strings.Contains(err.Error(), "Merkle proof mismatch") {
+		t.Fatalf("conflicting fragment with copied commitment/proof = %v", err)
+	}
+	if _, err := r.Handle(encodeExchangeFragment(PacketExchange, ExchangeVersion, first.KeyID,
+		first.Root, first.Index, first.Count+1, first.Proof, first.Data)); err == nil {
+		t.Fatal("fragment with altered count was accepted")
+	}
+	for _, datagram := range exchange {
+		if _, err := r.Handle(datagram); err != nil {
+			t.Fatalf("valid exchange was disrupted by a forged fragment: %v", err)
+		}
+	}
+	if got := r.Stats().ExchangesAccepted; got != 1 {
+		t.Fatalf("accepted exchanges = %d, want 1", got)
+	}
+}
+
+func TestExchangeMerkleRootTamperingRejected(t *testing.T) {
+	w := newWorld(t)
+	s := w.sender(func(c *SenderConfig) { c.PayloadSize = 300 })
+	r := w.receiver()
+	exchange := s.Tick()
+	if len(exchange) < 2 {
+		t.Fatalf("expected a fragmented key exchange, got %d fragments", len(exchange))
+	}
+	corrupt := append([]byte(nil), exchange[0]...)
+	corrupt[22] ^= 1
+	if _, err := r.Handle(corrupt); err == nil {
+		t.Fatal("exchange fragment with a modified Merkle root was accepted")
+	}
+	if stats := r.Stats(); stats.ExchangesAccepted != 0 || stats.ExchangesRejected == 0 {
+		t.Fatalf("Merkle root mismatch stats = %+v", stats)
+	}
+}
+
 func TestTrafficKeyExpiryAndGrace(t *testing.T) {
 	w := newWorld(t)
 	s := w.sender(func(c *SenderConfig) { c.MaxKeyAge = time.Minute })
@@ -544,6 +596,42 @@ func TestPreannounceDelaysUseOfNewKey(t *testing.T) {
 	}
 	if got := deliver(t, r, dgs); len(got) != 1 {
 		t.Fatal("data after preannouncement must work")
+	}
+}
+
+func TestKeyLimitCannotBypassPreannouncement(t *testing.T) {
+	w := newWorld(t)
+	s, r := w.sender(func(c *SenderConfig) {
+		c.Preannounce = 10 * time.Second
+		c.MaxDatagramsPerKey = 4
+	}), w.receiver()
+	handshake(t, s, r)
+	w.clock.Advance(10 * time.Second)
+	deliver(t, r, s.Tick())
+
+	for i := 0; i < 2; i++ {
+		if _, err := s.Encode("t_0_1", []byte("x"), false); err != nil {
+			t.Fatalf("encode before rotation preparation: %v", err)
+		}
+	}
+	w.clock.Advance(time.Second)
+	nextExchange := s.Tick()
+	if len(nextExchange) == 0 {
+		t.Fatal("sender did not prepare a replacement key based on usage rate")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := s.Encode("t_0_1", []byte("x"), false); err != nil {
+			t.Fatalf("current key should remain usable during preannouncement: %v", err)
+		}
+	}
+	if _, err := s.Encode("t_0_1", []byte("x"), false); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("sender used the replacement before preannouncement elapsed: %v", err)
+	}
+
+	w.clock.Advance(10 * time.Second)
+	deliver(t, r, s.Tick())
+	if _, err := s.Encode("t_0_1", []byte("x"), false); err != nil {
+		t.Fatalf("sender did not switch after preannouncement: %v", err)
 	}
 }
 
@@ -813,19 +901,28 @@ func TestIncompleteExchangeLimit(t *testing.T) {
 	if len(a) < 2 || len(b) < 2 {
 		t.Fatal("expected fragmented exchanges")
 	}
-	r.Handle(a[0])
-	r.Handle(b[0])
+	if _, err := r.Handle(a[0]); err != nil {
+		t.Fatal(err)
+	}
+	w.clock.Advance(time.Second)
+	if _, err := r.Handle(b[0]); err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range b[1:] {
-		r.Handle(d)
-	}
-	if r.Stats().ExchangesAccepted != 0 {
-		t.Fatal("second incomplete exchange must be dropped at the limit")
-	}
-	for _, d := range a[1:] {
-		r.Handle(d)
+		if _, err := r.Handle(d); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if r.Stats().ExchangesAccepted != 1 {
-		t.Fatal("first exchange must complete")
+		t.Fatal("new exchange must be admitted by evicting the oldest incomplete exchange")
+	}
+	for _, d := range a {
+		if _, err := r.Handle(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Stats().ExchangesAccepted != 2 {
+		t.Fatal("legitimate retransmission must be admitted after cache eviction")
 	}
 }
 

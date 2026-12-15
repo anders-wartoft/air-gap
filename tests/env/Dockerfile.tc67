@@ -1,0 +1,7 @@
+ARG JDK_IMAGE=eclipse-temurin:27-jdk
+ARG KAFKA_IMAGE=confluentinc/confluent-local:7.6.1
+FROM ${JDK_IMAGE} AS jdk
+FROM ${KAFKA_IMAGE}
+COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH=/opt/java/openjdk/bin:$PATH

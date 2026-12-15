@@ -1,6 +1,7 @@
 package udpauth
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,8 +27,10 @@ const (
 	PacketStatus       = 3
 	PacketBaseExchange = 4
 
+	ExchangeVersion            = 3
+	HybridExchangeVersion      = 4
 	HeaderSize                 = 6
-	ExchangeFragmentHeaderSize = HeaderSize + 16 + 2 + 2 + 2
+	ExchangeFragmentHeaderSize = HeaderSize + 16 + sha256.Size + 2 + 2 + 2
 	DataHeaderSize             = HeaderSize + 16 + 4 + 2 + 2 + 2
 	StatusHeaderSize           = HeaderSize + 1 + 1 + 1 + 2
 	TagSize                    = 16
@@ -64,10 +67,14 @@ func header(packetType byte) []byte {
 
 // checkHeader validates the common header and returns the packet type.
 func checkHeader(d []byte) (byte, error) {
+	return checkHeaderVersion(d, Version)
+}
+
+func checkHeaderVersion(d []byte, version byte) (byte, error) {
 	if len(d) < HeaderSize || [4]byte(d[:4]) != magic {
 		return 0, ErrNotAGAU
 	}
-	if d[4] != Version {
+	if d[4] != version {
 		return 0, ErrVersion
 	}
 	return d[5], nil
@@ -187,21 +194,28 @@ func DecodeStatus(d []byte) (Status, error) {
 // ExchangeFragment is one fragment of an assembled key exchange.
 type ExchangeFragment struct {
 	KeyID [16]byte
+	Root  [32]byte
 	Index uint16
 	Count uint16
+	Proof [][32]byte
 	Data  []byte
 }
 
-func EncodeExchangeFragment(id [16]byte, index, count uint16, data []byte) []byte {
-	return encodeExchangeFragment(PacketExchange, id, index, count, data)
+func EncodeExchangeFragment(id [16]byte, root [32]byte, index, count uint16, proof [][32]byte, data []byte) []byte {
+	return encodeExchangeFragment(PacketExchange, ExchangeVersion, id, root, index, count, proof, data)
 }
 
-func encodeExchangeFragment(packetType byte, id [16]byte, index, count uint16, data []byte) []byte {
+func encodeExchangeFragment(packetType, version byte, id [16]byte, root [32]byte, index, count uint16, proof [][32]byte, data []byte) []byte {
 	d := header(packetType)
+	d[4] = version
 	d = append(d, id[:]...)
+	d = append(d, root[:]...)
 	d = binary.BigEndian.AppendUint16(d, index)
 	d = binary.BigEndian.AppendUint16(d, count)
 	d = binary.BigEndian.AppendUint16(d, uint16(len(data)))
+	for _, sibling := range proof {
+		d = append(d, sibling[:]...)
+	}
 	return append(d, data...)
 }
 
@@ -210,7 +224,11 @@ func DecodeExchangeFragment(d []byte) (ExchangeFragment, error) {
 }
 
 func decodeExchangeFragment(d []byte, packetType byte) (ExchangeFragment, error) {
-	t, err := checkHeader(d)
+	return decodeExchangeFragmentVersion(d, packetType, ExchangeVersion)
+}
+
+func decodeExchangeFragmentVersion(d []byte, packetType, version byte) (ExchangeFragment, error) {
+	t, err := checkHeaderVersion(d, version)
 	if err != nil {
 		return ExchangeFragment{}, err
 	}
@@ -219,14 +237,120 @@ func decodeExchangeFragment(d []byte, packetType byte) (ExchangeFragment, error)
 	}
 	var f ExchangeFragment
 	copy(f.KeyID[:], d[6:22])
-	f.Index = binary.BigEndian.Uint16(d[22:24])
-	f.Count = binary.BigEndian.Uint16(d[24:26])
-	n := int(binary.BigEndian.Uint16(d[26:28]))
-	if f.Count == 0 || f.Index >= f.Count || n == 0 || len(d) != ExchangeFragmentHeaderSize+n {
+	copy(f.Root[:], d[22:54])
+	f.Index = binary.BigEndian.Uint16(d[54:56])
+	f.Count = binary.BigEndian.Uint16(d[56:58])
+	n := int(binary.BigEndian.Uint16(d[58:60]))
+	if f.Count == 0 || f.Index >= f.Count || n == 0 {
 		return ExchangeFragment{}, fmt.Errorf("%w: exchange fragment framing", ErrMalformed)
 	}
-	f.Data = d[ExchangeFragmentHeaderSize:]
+	proofCount := exchangeMerkleDepth(f.Count)
+	dataOffset := ExchangeFragmentHeaderSize + proofCount*sha256.Size
+	if len(d) != dataOffset+n {
+		return ExchangeFragment{}, fmt.Errorf("%w: exchange fragment framing", ErrMalformed)
+	}
+	f.Proof = make([][32]byte, proofCount)
+	for i := range f.Proof {
+		copy(f.Proof[i][:], d[ExchangeFragmentHeaderSize+i*sha256.Size:ExchangeFragmentHeaderSize+(i+1)*sha256.Size])
+	}
+	f.Data = d[dataOffset:]
 	return f, nil
+}
+
+func exchangeMerkleDepth(count uint16) int {
+	depth, width := 0, 1
+	for width < int(count) {
+		width <<= 1
+		depth++
+	}
+	return depth
+}
+
+func exchangeMerkleLeaf(index, count uint16, data []byte) [32]byte {
+	h := sha256.New()
+	var prefix [7]byte
+	prefix[0] = 0
+	binary.BigEndian.PutUint16(prefix[1:3], index)
+	binary.BigEndian.PutUint16(prefix[3:5], count)
+	binary.BigEndian.PutUint16(prefix[5:7], uint16(len(data)))
+	_, _ = h.Write(prefix[:])
+	_, _ = h.Write(data)
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	return digest
+}
+
+func exchangeMerklePadding(index, count uint16) [32]byte {
+	var input [5]byte
+	input[0] = 2
+	binary.BigEndian.PutUint16(input[1:3], count)
+	binary.BigEndian.PutUint16(input[3:5], index)
+	return sha256.Sum256(input[:])
+}
+
+func exchangeMerkleParent(left, right [32]byte) [32]byte {
+	var input [1 + 2*sha256.Size]byte
+	input[0] = 1
+	copy(input[1:1+sha256.Size], left[:])
+	copy(input[1+sha256.Size:], right[:])
+	return sha256.Sum256(input[:])
+}
+
+func buildExchangeMerkle(chunks [][]byte) ([32]byte, [][][32]byte, error) {
+	if len(chunks) == 0 || len(chunks) > 0xffff {
+		return [32]byte{}, nil, errors.New("exchange fragment count is out of range")
+	}
+	count := uint16(len(chunks))
+	width := 1
+	for width < len(chunks) {
+		width <<= 1
+	}
+	levels := make([][][32]byte, 1, exchangeMerkleDepth(count)+1)
+	levels[0] = make([][32]byte, width)
+	for i, chunk := range chunks {
+		if len(chunk) == 0 || len(chunk) > 0xffff {
+			return [32]byte{}, nil, errors.New("exchange fragment length is out of range")
+		}
+		levels[0][i] = exchangeMerkleLeaf(uint16(i), count, chunk)
+	}
+	for i := len(chunks); i < width; i++ {
+		levels[0][i] = exchangeMerklePadding(uint16(i), count)
+	}
+	for len(levels[len(levels)-1]) > 1 {
+		current := levels[len(levels)-1]
+		parent := make([][32]byte, len(current)/2)
+		for i := range parent {
+			parent[i] = exchangeMerkleParent(current[i*2], current[i*2+1])
+		}
+		levels = append(levels, parent)
+	}
+	proofs := make([][][32]byte, len(chunks))
+	for i := range chunks {
+		proofs[i] = make([][32]byte, len(levels)-1)
+		index := i
+		for level := 0; level < len(levels)-1; level++ {
+			proofs[i][level] = levels[level][index^1]
+			index >>= 1
+		}
+	}
+	return levels[len(levels)-1][0], proofs, nil
+}
+
+func verifyExchangeFragment(f ExchangeFragment) bool {
+	if f.Count == 0 || f.Index >= f.Count || len(f.Proof) != exchangeMerkleDepth(f.Count) {
+		return false
+	}
+	digest := exchangeMerkleLeaf(f.Index, f.Count, f.Data)
+	index := f.Index
+	for _, sibling := range f.Proof {
+		if index&1 == 0 {
+			digest = exchangeMerkleParent(digest, sibling)
+		} else {
+			digest = exchangeMerkleParent(sibling, digest)
+		}
+		index >>= 1
+	}
+	return digest == f.Root
 }
 
 // Exchange is an assembled traffic-key exchange.
@@ -334,7 +458,11 @@ func EncodeDataHeader(id [16]byte, counter uint32, index, count, ctLen uint16) [
 
 // DecodeData parses a data datagram and returns its header and ciphertext.
 func DecodeData(d []byte) (DataHeader, []byte, error) {
-	t, err := checkHeader(d)
+	return decodeDataVersion(d, Version)
+}
+
+func decodeDataVersion(d []byte, version byte) (DataHeader, []byte, error) {
+	t, err := checkHeaderVersion(d, version)
 	if err != nil {
 		return DataHeader{}, nil, err
 	}

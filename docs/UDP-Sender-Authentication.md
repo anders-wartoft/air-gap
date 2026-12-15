@@ -1,6 +1,135 @@
 # UDP sender authentication: draft specification
 
+## Experimental hybrid profile
+
+**Not security-reviewed; do not use in production.** Set
+`udpAuthCryptoProfile=hybrid-experimental` on every sender and receiver.
+This opts into a separate hybrid profile: HPKE Base with
+MLKEM768-X25519, HKDF-SHA-256 and AES-256-GCM. Authenticated mode signs the
+complete key exchange with ML-DSA-65; encryption-only mode does not sign it.
+Classical profiles remain the default. Data and exchange packets use separate
+profile-specific versions; a classical/hybrid mismatch is rejected, and
+exchange mismatches produce an explicit profile warning. X-Wing follows an
+evolving IETF draft, so this experimental format may change.
+
+This profile does not prevent UDP replay or protect STATUS packets.
+Deduplication only mitigates duplicate events within its configured history;
+replays can still consume resources. A classical CA chain is a classical trust
+dependency, and compromise of a static recipient private key can expose
+recorded exchanges and traffic. A receiver possessing a traffic key can also
+create valid data packets. Independent security review and interoperability
+testing are still required.
+
+The hybrid exchange includes a 16-byte random traffic-key ID and the
+recipient-key fingerprint; it does not carry a separately assigned
+recipient-key ID. The current implementation configures one raw recipient key
+at a time. Overlapping recipient-key rotation is a blocking production gate,
+not an operator-managed procedure. See the [design's exchange sizing
+section](UDP-Authentication-and-Encryption-Design.md#exchange-sizing) for
+message sizes, fragment overhead, and profile-specific
+`udpAuthMaxExchangeBytes` defaults. Both endpoints must permit the complete
+exchange and the downstream aggregate `udpAuthExchangeReassemblyMaxBytes`
+must accommodate concurrent exchanges.
+
+Classical exchange fragments use version 3 and hybrid exchange fragments use
+version 4; the fragment carries a Merkle root and a proof path so each fragment
+is checked before reassembly. A forged fragment that copies the visible root
+but changes data is rejected without disturbing the legitimate exchange.
+Untrusted roots can still create junk assemblies, so the receiver bounds
+reassembly and evicts the oldest incomplete entry when its entry limit is
+reached. Continuous flooding can still cause denial of service.
+This changes the exchange wire format for classical and hybrid profiles, so
+upgrade all participating components together. Classical data remains
+version 1 and hybrid data remains version 2. A profile mismatch is reported
+explicitly. Traffic keys are preannounced: by default, the sender retransmits
+the same exchange every 5 seconds for a 10-second period before using the new
+key. This provides no acknowledgement that downstream received it. The sender
+prepares keys early based on estimated remaining usage, and pauses with
+`ErrNotReady` rather than switching early if the current key reaches its hard
+usage limit before preannouncement finishes.
+Exchange timestamps use Unix seconds. Downstream accepts a creation time up
+to `udpAuthFutureToleranceSeconds` (default 300 seconds) ahead of its clock
+and rejects farther-future exchanges without installing the key. It allows
+`udpAuthExpiryGraceSeconds` (default 300 seconds) after expiry. Keep both
+systems' clocks synchronized; certificate validity checks apply separately.
+Hybrid CA trust mode emits a startup warning: post-quantum authentication
+requires the complete chain and trust anchor to use ML-DSA-65. Prefer pin mode
+unless the full chain is verified as post-quantum.
+
+Generate a recipient key on downstream using the packaged
+`airgap-udp-hybrid-keygen`:
+
+```sh
+airgap-udp-hybrid-keygen -private /etc/airgap/recipient.key -public /etc/airgap/recipient.pub
+```
+
+The command refuses to overwrite existing files; it creates the private key
+with mode 0600. These are unencrypted, project-specific PEM encodings, not
+PKCS#8 or SubjectPublicKeyInfo. Restrict access to the private key, retain it
+only on downstream, and securely provision and independently verify the
+public-key file on upstream and resend. For an identical PEM copy, compare
+`shasum -a 256 /etc/airgap/recipient.pub` over an independently trusted
+channel. Key formats and fingerprints may change before approval.
+
+### Creating an ML-DSA-65 sender certificate
+
+Use OpenSSL 3.5 or later with ML-DSA enabled. macOS's system LibreSSL does not
+provide ML-DSA; verify the selected OpenSSL before generating keys:
+
+```sh
+openssl version
+openssl list -public-key-algorithms | grep -i ML-DSA-65
+openssl genpkey -algorithm ML-DSA-65 -out upstream.key
+openssl req -new -x509 -key upstream.key -out upstream.crt -days 30 \
+  -subj '/CN=upstream' \
+  -addext 'basicConstraints=critical,CA:FALSE' \
+  -addext 'keyUsage=critical,digitalSignature'
+chmod 0600 upstream.key
+```
+
+This self-signed example is for pin-mode testing: install `upstream.crt` in
+downstream's sender trust directory and add its exact subject DN to the
+allowlist. For CA mode, use a CA and certificate profile that support
+ML-DSA-65, and verify interoperability with the deployed Go version. Keep CA
+trust separate from sender identity; a classical CA remains a classical trust
+dependency.
+
+Common settings for upstream, resend and downstream:
+
+```properties
+udpAuthEnabled=true
+udpAuthCryptoProfile=hybrid-experimental
+udpAuthImportEnabled=false
+```
+
+Upstream and resend set `udpAuthRecipientPublicKeyFile` to their local copy;
+downstream sets `udpAuthRecipientPrivateKeyFile` to its private key. Do not
+set recipient certificate or recipient DN options. Choose the same
+`udpAuthMode` on all participants. In `authenticated` mode, additionally:
+
+- Give each sender an ML-DSA-65 certificate with `digitalSignature` key usage
+  and its matching PKCS#8 private key, as `*.crt` and `*.key` in
+  `udpAuthIdentityDir`; configure its exact `udpAuthSenderDN`. The private key
+  may be encrypted with the existing password-file option.
+- Configure downstream `udpAuthSenderTrustMode` as `pin` or `ca`, provide
+  `udpAuthSenderTrustDir`, and configure `udpAuthSenderAllowlistFile` with
+  each permitted sender DN, including in CA mode. Pin mode trusts exact
+  sender leaves; CA mode verifies chains and optionally configured CRLs.
+  Sender certificates must be currently valid; expiry exceptions are rejected.
+- Automatic staged imports are not supported. Provision files directly,
+  then use SIGHUP or the periodic reload. Raw recipient keys do not provide
+  overlapping rotation: coordinate sender and receiver updates and expect
+  possible loss while they differ.
+
+In `encryption-only` mode omit sender identity and trust settings. Anyone
+with the recipient public key can inject encrypted events. Use the existing
+exchange and reassembly limits to bound pre-authentication work; large
+signatures and certificates require multiple datagrams.
+
 ## Encryption-only mode
+
+The following certificate and key instructions describe the default
+`udpAuthCryptoProfile=classical`, not the experimental hybrid profile.
 
 Set `udpAuthEnabled=true` and `udpAuthMode=encryption-only` on upstream,
 resend and downstream. This mode encrypts event datagrams using HPKE Base
@@ -96,7 +225,10 @@ New certificate files and key replacements are checked at
 `udpAuthDirectoryCheckSeconds` intervals or on SIGHUP. Configure the same mode
 on all participants. Encryption-only senders share the receiver's
 `udpAuthMaxKeysPerSender` limit because they have no authenticated identities.
-Post-quantum UDP support is not implemented; it is tracked separately in REQ-65.
+The experimental hybrid UDP profile and its Docker testcase TC-65 exist, but
+production approval remains pending under the
+[REQ-65](../tests/docs/REQUIREMENTS.md#req-65--post-quantum-cryptographic-support)
+umbrella and UDP requirements REQ-57.05, REQ-57.08 and REQ-57.09.
 
 Status: authenticated UDP (`udpAuth*` settings, `airgap-cert-subject`) and the
 `airgap-configure` utility are implemented and covered by unit tests and
@@ -379,7 +511,7 @@ until they have been decided.
 - Kafka deduplication is the chosen mitigation for replays. It is not UDP
   replay prevention, and its protection depends on deploying and configuring
   deduplication. Replayed packets and key exchanges may consume resources.
-- Generate a fresh random 128-bit identifier for each fresh traffic key,
+- Generate a fresh random 128-bit traffic-key ID for each new traffic key,
   including after a process restart. Do not persist a monotonic key epoch.
   Use a 32-bit per-key packet counter starting at zero and rotate before it is
   exhausted.
@@ -395,12 +527,14 @@ until they have been decided.
   `udpAuthMaxKeyAgeSeconds` is reached; its default is 3,600 seconds.
 - Fragment data before encryption and authenticate each data datagram before
   admitting it to the reassembly cache. Bind the complete routing and framing
-  metadata, including the session's authenticated sender DN, key ID,
-  counter, message type, Kafka identity, fragment number, and fragment count.
+  metadata, including the traffic key's authenticated sender DN, traffic-key
+  ID, counter, message type, Kafka identity, fragment number, and fragment
+  count.
   Encrypt the Kafka identity inside every authenticated fragment. Look up
-  the session using its visible 128-bit key ID; the sender DN is bound to the
-  session established by the key exchange and need not be repeated in every
-  data packet. Unauthenticated STATUS is an explicit exception.
+  the traffic key using its visible 128-bit traffic-key ID; the sender DN is
+  bound to the traffic key established by the key exchange and need not be
+  repeated in every data packet. Unauthenticated STATUS is an explicit
+  exception.
 - Reserve a consecutive packet-counter range for each complete transmission
   and derive its reassembly ID from the first counter. Never mix fragments
   from different transmissions. If the range would exceed a key limit, rotate
@@ -476,20 +610,25 @@ until they have been decided.
   eliminate loss because delivery is not acknowledged. Reject a configuration
   whose preannouncement interval is at least the traffic-key lifetime. Zero
   disables preannouncement; still send the initial exchange before sending data
-  with the new key. The exchange repeat interval must be positive.
+  with the new key. The sender prepares keys early based on estimated remaining
+  usage and never switches before the preannouncement period ends. If a hard
+  usage limit is reached first, data pauses with `ErrNotReady`. The exchange
+  repeat interval must be positive.
 - Allow key exchanges to be fragmented. Reassemble them in a bounded,
   short-lived pre-authentication cache, then validate the certificate and
-  HPKE exchange. The configurable maximum assembled exchange size defaults
-  to 16,384 bytes, including the certificate chain. At most 128 incomplete
-  exchanges are held by default; this limit is configurable and excess
-  exchanges are dropped with a rate-limited warning. Incomplete exchanges
+  HPKE exchange. The configurable maximum assembled exchange size uses the
+  [profile-specific default](UDP-Authentication-and-Encryption-Design.md#exchange-sizing),
+  including the certificate chain. At most 128 incomplete
+  exchanges are held by default; this limit is configurable. When full, the
+  oldest incomplete exchange is evicted to admit a new one, subject to the
+  aggregate memory limit. Incomplete exchanges
   expire 30 seconds after the first fragment by default; the lifetime is
   configurable, and duplicates do not extend it. The configurable total
   pre-authentication reassembly budget defaults to 4 MiB, including fragment
   bookkeeping. The configurable fragment limit defaults to 256 per exchange.
   New fragments are dropped when the budget is exhausted. Upstream also
-  enforces a configurable assembled-exchange limit defaulting to 16,384 bytes;
-  operators must configure compatible limits. The sender reports an error if
+  enforces a configurable assembled-exchange limit using the same
+  profile-specific default; operators must configure compatible limits. The sender reports an error if
   the exchange exceeds that limit or cannot fit within the MTU and fragment
   limit. An attacker can still exhaust these limits and cause denial of service.
 - Include authenticated traffic-key creation and expiry times in the key
@@ -596,7 +735,7 @@ upstream and resend; receiver settings apply to downstream.
 | --- | --- | --- |
 | `udpAuthMaxDatagramsPerKey` | Sender | 16,777,216 |
 | `udpAuthMaxBytesPerKey` | Sender, plaintext plus associated data | 68,719,476,736 |
-| `udpAuthMaxExchangeBytes` | Sender and receiver, per assembled exchange | 16,384 |
+| `udpAuthMaxExchangeBytes` | Sender and receiver, per assembled exchange | See [profile-specific default](UDP-Authentication-and-Encryption-Design.md#exchange-sizing) |
 | `udpAuthMaxExchangeFragments` | Sender and receiver, per exchange | 256 |
 | `udpAuthMaxIncompleteExchanges` | Receiver | 128 |
 | `udpAuthExchangeReassemblyTimeoutSeconds` | Receiver | 30 |
@@ -619,20 +758,31 @@ All multibyte integers in this format use network byte order.
 | Bytes | Field | Value |
 | --- | --- | --- |
 | 4 | Magic | ASCII `AGAU` |
-| 1 | Version | `1` |
-| 1 | Packet type | `1` data, `2` key-exchange fragment, `3` STATUS |
+| 1 | Version | `1` classical data/STATUS, `2` hybrid data, `3` classical exchange, `4` hybrid exchange |
+| 1 | Packet type | `1` data, `2` signed exchange fragment, `3` STATUS, `4` unsigned exchange fragment |
 
-For a key-exchange fragment (type `2`), the common header is followed by:
+For a key-exchange fragment (type `2` or `4`), the version-3 classical or
+version-4 hybrid common header is followed by:
 
 | Bytes | Field |
 | --- | --- |
 | 16 | Traffic-key ID |
+| 32 | Merkle root |
 | 2 | Zero-based fragment index |
 | 2 | Fragment count |
-| 2 | Fragment length |
-| Variable | Fragment bytes |
+| 2 | Fragment data length |
+| `ceil(log2(count)) * 32` | Merkle sibling hashes, leaf to root |
+| Variable | Fragment data (the length field excludes the proof) |
 
-Reassemble fragments in index order. The assembled exchange has these fields:
+All fragments in one exchange must agree on version, type, traffic-key ID,
+root, and fragment count. Verify each proof before retaining its fragment.
+Leaves and internal nodes use the domain-separated SHA-256 formulas in the
+[design proposal](UDP-Authentication-and-Encryption-Design.md#candidate-wire-format-for-review).
+Reassemble in index order and verify the resulting root before parsing the
+exchange. A mismatched classical/hybrid exchange version is rejected with a
+profile-mismatch warning. The version-3/4 envelopes are incompatible with
+earlier receivers; update all participants together. The assembled exchange
+has these fields:
 
 | Bytes | Field |
 | --- | --- |
@@ -748,6 +898,11 @@ file readable only by the service account. All encrypted identity keys in that
 component's directory must use this passphrase.
 
 ## Draft: staged rotation without an intentional interruption
+
+This overlap procedure applies to the classical certificate-based recipient
+profile only. It is not supported by the experimental hybrid profile's single
+raw recipient-key files; see [Experimental hybrid profile](#experimental-hybrid-profile)
+for its manual, non-overlapping rotation procedure.
 
 The same trust-overlap approach used for pinned TLS can be used for UDP, but
 without a return channel it cannot guarantee uninterrupted delivery. UDP can
@@ -1213,12 +1368,16 @@ missing required fields. Only successful profiles provide recommendations; a
 result is complete only when all profiles for all selected topics succeed.
 Continue accepting valid version-1 files, including its `udp: null` form.
 
-## Open decisions
+## Remaining pre-production gates
 
-- Remaining configuration and calibration invalid-input behavior.
-- Calibration trial attribution and helper control details, including safe
-  operation when other consumers share the configured group.
-- Cryptographic review of the proposed per-key traffic limits before production.
+- Independent cryptographic and security review of the protocol and proposed
+  per-key traffic limits. The hybrid profile remains experimental and must not
+  be used in production before this review.
+- Deployment validation with representative Kafka groups and hardware,
+  including calibration while other consumers are active and behavior during
+  production-scale rebalances. The implementation and isolated Docker tests
+  define and exercise calibration attribution and helper control behavior, but
+  do not replace site validation.
 
 ## Required validation
 

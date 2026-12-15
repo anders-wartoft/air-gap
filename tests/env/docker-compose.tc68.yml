@@ -1,0 +1,17 @@
+services:
+  kafka:
+    entrypoint: ["/bin/bash", "-c", "/etc/confluent/docker/configure && /etc/confluent/docker/ensure && exec kafka-server-start /etc/kafka/kafka.properties"]
+    environment:
+      CLASSPATH: /etc/kafka/pq/*
+      KAFKA_SSL_PROVIDER: BCJSSE
+      KAFKA_SSL_KEYSTORE_TYPE: BCPKCS12
+      KAFKA_SSL_KEYMANAGER_ALGORITHM: X.509
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_SSL_TRUSTSTORE_FILENAME: truststore.p12
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: store-password
+      KAFKA_OPTS: "-Djava.security.properties=/etc/kafka/pq/java.security -Djdk.tls.namedGroups=X25519MLKEM768 -Djdk.tls.server.SignatureSchemes=mldsa65,ecdsa_secp256r1_sha256,rsa_pss_rsae_sha256 -Djdk.tls.client.SignatureSchemes=mldsa65,ecdsa_secp256r1_sha256,rsa_pss_rsae_sha256"
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}/providers:/etc/kafka/pq:ro,z
+  tests:
+    environment:
+      AIRGAP_TC68_RUN: "1"

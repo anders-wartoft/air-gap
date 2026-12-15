@@ -5,6 +5,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
+	stdhpke "crypto/hpke"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
@@ -22,6 +24,7 @@ import (
 // ReceiverConfig configures downstream authenticated UDP.
 type ReceiverConfig struct {
 	EncryptionOnly          bool
+	HybridExperimental      bool
 	RecipientPrivateKeyFile string
 	RecipientDN             DN
 	IdentityDir             string
@@ -56,6 +59,9 @@ type ReceiverConfig struct {
 
 func (c *ReceiverConfig) validate() error {
 	var errs []error
+	if c.HybridExperimental && c.RecipientPrivateKeyFile == "" {
+		errs = append(errs, errors.New("hybrid-experimental requires a recipient private key file"))
+	}
 	if c.RecipientPrivateKeyFile == "" && c.RecipientDN.IsZero() {
 		errs = append(errs, errors.New("udpAuthRecipientDN is required"))
 	}
@@ -64,6 +70,12 @@ func (c *ReceiverConfig) validate() error {
 	}
 	if !c.EncryptionOnly && c.SenderTrustDir == "" {
 		errs = append(errs, errors.New("udpAuthSenderTrustDir is required"))
+	}
+	if c.HybridExperimental && !c.EncryptionOnly && c.AllowlistFile == "" {
+		errs = append(errs, errors.New("udpAuthSenderAllowlistFile is required for hybrid-experimental"))
+	}
+	if c.HybridExperimental && !c.EncryptionOnly && c.SenderMaxExpired != 0 {
+		errs = append(errs, errors.New("hybrid-experimental does not allow expired sender certificates"))
 	}
 	switch {
 	case c.EncryptionOnly:
@@ -125,11 +137,12 @@ type Stats struct {
 }
 
 type recipientPair struct {
-	fp   [32]byte
-	cert *x509.Certificate
-	key  *ecdsa.PrivateKey
-	sk   []byte
-	path string
+	fp            [32]byte
+	cert          *x509.Certificate
+	key           *ecdsa.PrivateKey
+	sk            []byte
+	hybridPrivate stdhpke.PrivateKey
+	path          string
 }
 
 type rkey struct {
@@ -151,6 +164,14 @@ type pendingExchange struct {
 	size     int
 	started  time.Time
 	poisoned bool
+}
+
+const exchangeFragmentMemoryOverhead = 96
+
+type exchangeAssemblyKey struct {
+	id    [16]byte
+	root  [32]byte
+	count uint16
 }
 
 type msgKey struct {
@@ -178,7 +199,7 @@ type Receiver struct {
 	allowlist  []DN
 	cas        []*x509.Certificate
 	crls       []*x509.RevocationList
-	exchanges  map[[16]byte]*pendingExchange
+	exchanges  map[exchangeAssemblyKey]*pendingExchange
 	exBytes    int
 	messages   map[msgKey]*pendingMessage
 	msgSeq     uint64
@@ -206,11 +227,17 @@ func NewReceiver(cfg ReceiverConfig) (*Receiver, error) {
 	r := &Receiver{
 		cfg:        cfg,
 		recipients: map[[32]byte]*recipientPair{},
-		exchanges:  map[[16]byte]*pendingExchange{},
+		exchanges:  map[exchangeAssemblyKey]*pendingExchange{},
 		messages:   map[msgKey]*pendingMessage{},
 		keys:       map[[16]byte]*rkey{},
 		tokens:     cfg.StatusBurstDatagrams,
 		tokenTime:  cfg.Now(),
+	}
+	if cfg.HybridExperimental {
+		r.report(SeverityWarning, CategorySecurity, "hybrid UDP is experimental and has not been security-reviewed; do not use for production")
+		if !cfg.EncryptionOnly && cfg.TrustMode == TrustCA {
+			r.report(SeverityWarning, CategorySecurity, "hybrid UDP with CA sender trust is post-quantum authenticated only when the complete certificate chain and trust anchor use ML-DSA-65; classical CA chains remain vulnerable to quantum certificate forgery; prefer pin mode unless the full chain is verified as post-quantum")
+		}
 	}
 	if err := r.Reload(); err != nil {
 		r.report(SeverityError, CategoryCertificate, err.Error())
@@ -272,11 +299,21 @@ func (r *Receiver) Reload() error {
 	case r.cfg.TrustMode == TrustCA:
 		cas, ws, err := loadCAs(r.cfg.SenderTrustDir)
 		warn(ws)
+		var allow []DN
+		if err == nil && r.cfg.HybridExperimental {
+			allow, err = LoadAllowlist(r.cfg.AllowlistFile)
+		}
 		if err != nil {
+			if r.cfg.HybridExperimental {
+				r.trustOK, r.cas, r.allowlist = false, nil, nil
+			}
 			errs = append(errs, fmt.Errorf("sender trust: %w", err))
 		} else {
 			r.cas = cas
 			r.trustOK = true
+			if r.cfg.HybridExperimental {
+				r.allowlist = allow
+			}
 		}
 		if r.cfg.CRLDir != "" {
 			crls, ws, err := loadCRLs(r.cfg.CRLDir)
@@ -308,6 +345,19 @@ func (r *Receiver) Reload() error {
 }
 
 func (r *Receiver) reloadRecipientsLocked(warn func([]string)) error {
+	if r.cfg.HybridExperimental {
+		key, err := loadPQPrivate(r.cfg.RecipientPrivateKeyFile)
+		if err != nil {
+			r.recipients = map[[32]byte]*recipientPair{}
+			return fmt.Errorf("hybrid recipient private key: %w", err)
+		}
+		if w := permissionWarning(r.cfg.RecipientPrivateKeyFile); w != "" {
+			warn([]string{w})
+		}
+		fp := pqFingerprint(key.PublicKey())
+		r.recipients = map[[32]byte]*recipientPair{fp: {fp: fp, hybridPrivate: key, path: r.cfg.RecipientPrivateKeyFile}}
+		return nil
+	}
 	if r.cfg.RecipientPrivateKeyFile != "" {
 		key, err := loadIdentityPrivateKey(r.cfg.RecipientPrivateKeyFile, r.cfg.IdentityKeyPasswordFile)
 		if err != nil {
@@ -370,9 +420,15 @@ func (r *Receiver) trustLocked(chain []*x509.Certificate, caTime, now time.Time,
 		return DN{}, errors.New("sender trust is not available")
 	}
 	leaf := chain[0]
+	if r.cfg.HybridExperimental && (now.Before(leaf.NotBefore) || now.After(leaf.NotAfter)) {
+		return DN{}, errors.New("sender certificate is not currently valid")
+	}
 	dn, err := DNFromCertificate(leaf)
 	if err != nil {
 		return DN{}, fmt.Errorf("sender subject: %w", err)
+	}
+	if r.cfg.HybridExperimental && !containsDN(r.allowlist, dn) {
+		return DN{}, fmt.Errorf("sender %q is not in the allowlist", dn.String())
 	}
 	switch r.cfg.TrustMode {
 	case TrustPin:
@@ -398,11 +454,37 @@ func (r *Receiver) trustLocked(chain []*x509.Certificate, caTime, now time.Time,
 
 // Handle processes one datagram. d may be borrowed; it is not retained.
 func (r *Receiver) Handle(d []byte) (Result, error) {
-	t, err := checkHeader(d)
-	if err != nil {
+	version := byte(Version)
+	if r.cfg.HybridExperimental {
+		version = pqVersion
+	}
+	if len(d) < HeaderSize || [4]byte(d[:4]) != magic {
+		return Result{}, ErrNotAGAU
+	}
+	packetType := d[5]
+	switch packetType {
+	case PacketExchange, PacketBaseExchange:
+		expectedExchangeVersion := byte(ExchangeVersion)
+		expectedProfile, receivedProfile := "classical", "hybrid-experimental"
+		if r.cfg.HybridExperimental {
+			expectedExchangeVersion = HybridExchangeVersion
+			expectedProfile, receivedProfile = receivedProfile, expectedProfile
+		}
+		if d[4] != expectedExchangeVersion {
+			if (r.cfg.HybridExperimental && d[4] == ExchangeVersion) ||
+				(!r.cfg.HybridExperimental && d[4] == HybridExchangeVersion) {
+				return Result{}, r.rejectExchangeProfileMismatch(expectedProfile, receivedProfile)
+			}
+			return Result{}, ErrVersion
+		}
+		version = expectedExchangeVersion
+	case PacketStatus:
+		version = Version
+	}
+	if _, err := checkHeaderVersion(d, version); err != nil {
 		return Result{}, err
 	}
-	switch t {
+	switch packetType {
 	case PacketStatus:
 		if !r.takeStatusToken() {
 			r.statusDropped.Add(1)
@@ -429,6 +511,13 @@ func (r *Receiver) Handle(d []byte) (Result, error) {
 	return Result{}, ErrUnknownPacket
 }
 
+func (r *Receiver) rejectExchangeProfileMismatch(expected, received string) error {
+	err := fmt.Errorf("profile mismatch: expected %s, received %s", expected, received)
+	r.exRejected.Add(1)
+	r.report(SeverityWarning, CategorySecurity, "rejected key exchange: "+err.Error())
+	return err
+}
+
 func (r *Receiver) takeStatusToken() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -452,60 +541,68 @@ func (r *Receiver) handleExchange(d []byte) error {
 	if r.cfg.EncryptionOnly {
 		packetType = PacketBaseExchange
 	}
-	f, err := decodeExchangeFragment(d, packetType)
+	version := byte(ExchangeVersion)
+	if r.cfg.HybridExperimental {
+		version = HybridExchangeVersion
+	}
+	f, err := decodeExchangeFragmentVersion(d, packetType, version)
 	if err != nil {
 		return err
 	}
 	if int(f.Count) > r.cfg.MaxExchangeFragments {
-		r.exRejected.Add(1)
-		return fmt.Errorf("key exchange has %d fragments, above limit %d", f.Count, r.cfg.MaxExchangeFragments)
+		return r.rejectExchangeFragment(fmt.Errorf("key exchange has %d fragments, above limit %d", f.Count, r.cfg.MaxExchangeFragments))
+	}
+	if !verifyExchangeFragment(f) {
+		return r.rejectExchangeFragment(fmt.Errorf("%w: exchange fragment Merkle proof mismatch", ErrMalformed))
 	}
 	if f.Count == 1 {
 		return r.processExchange(f.KeyID, append([]byte(nil), f.Data...))
 	}
 	r.mu.Lock()
 	now := r.cfg.Now()
-	for id, p := range r.exchanges {
+	for key, p := range r.exchanges {
 		if now.Sub(p.started) > r.cfg.ExchangeReassemblyTimeout {
-			r.dropExchangeLocked(id)
+			r.dropExchangeLocked(key)
 		}
 	}
-	p := r.exchanges[f.KeyID]
+	key := exchangeAssemblyKey{id: f.KeyID, root: f.Root, count: f.Count}
+	p := r.exchanges[key]
 	if p == nil {
-		if len(r.exchanges) >= r.cfg.MaxIncompleteExchanges {
+		cost := len(f.Data) + exchangeFragmentMemoryOverhead
+		if cost > r.cfg.ExchangeReassemblyMaxBytes {
 			r.mu.Unlock()
-			return errors.New("too many incomplete key exchanges")
+			return errors.New("key-exchange fragment exceeds udpAuthExchangeReassemblyMaxBytes")
+		}
+		if len(r.exchanges) >= r.cfg.MaxIncompleteExchanges {
+			oldestKey, oldest := r.oldestExchangeLocked()
+			if oldest != nil && r.exBytes-oldest.size-exchangeFragmentMemoryOverhead*len(oldest.frags)+cost <= r.cfg.ExchangeReassemblyMaxBytes {
+				r.dropExchangeLocked(oldestKey)
+			} else {
+				r.mu.Unlock()
+				return errors.New("key-exchange reassembly memory limit reached")
+			}
+		} else if r.exBytes+cost > r.cfg.ExchangeReassemblyMaxBytes {
+			r.mu.Unlock()
+			return errors.New("key-exchange reassembly memory limit reached")
 		}
 		p = &pendingExchange{count: f.Count, frags: map[uint16][]byte{}, started: now}
-		r.exchanges[f.KeyID] = p
-	}
-	if p.count != f.Count {
-		r.dropExchangeLocked(f.KeyID)
-		r.mu.Unlock()
-		return fmt.Errorf("%w: inconsistent exchange fragment count", ErrMalformed)
+		r.exchanges[key] = p
 	}
 	if old, ok := p.frags[f.Index]; ok {
 		same := bytes.Equal(old, f.Data)
-		if !same {
-			r.dropExchangeLocked(f.KeyID)
-		}
 		r.mu.Unlock()
 		if !same {
-			return fmt.Errorf("%w: conflicting exchange fragment", ErrMalformed)
+			return r.rejectExchangeFragment(fmt.Errorf("%w: conflicting exchange fragment", ErrMalformed))
 		}
 		return nil
 	}
-	cost := len(f.Data) + 64
+	cost := len(f.Data) + exchangeFragmentMemoryOverhead
 	if p.size+len(f.Data) > r.cfg.MaxExchangeBytes {
-		r.dropExchangeLocked(f.KeyID)
+		r.dropExchangeLocked(key)
 		r.mu.Unlock()
-		r.exRejected.Add(1)
-		return errors.New("key exchange exceeds udpAuthMaxExchangeBytes")
+		return r.rejectExchangeFragment(errors.New("key exchange exceeds udpAuthMaxExchangeBytes"))
 	}
 	if r.exBytes+cost > r.cfg.ExchangeReassemblyMaxBytes {
-		if len(p.frags) == 0 {
-			r.dropExchangeLocked(f.KeyID)
-		}
 		r.mu.Unlock()
 		return errors.New("key-exchange reassembly memory limit reached")
 	}
@@ -520,16 +617,41 @@ func (r *Receiver) handleExchange(d []byte) error {
 	for i := uint16(0); i < p.count; i++ {
 		m = append(m, p.frags[i]...)
 	}
-	r.dropExchangeLocked(f.KeyID)
+	chunks := make([][]byte, p.count)
+	for i := range chunks {
+		chunks[i] = p.frags[uint16(i)]
+	}
+	root, _, err := buildExchangeMerkle(chunks)
+	r.dropExchangeLocked(key)
 	r.mu.Unlock()
+	if err != nil || root != f.Root {
+		return r.rejectExchangeFragment(fmt.Errorf("%w: assembled exchange Merkle root mismatch", ErrMalformed))
+	}
 	return r.processExchange(f.KeyID, m)
 }
 
-func (r *Receiver) dropExchangeLocked(id [16]byte) {
-	if p, ok := r.exchanges[id]; ok {
-		r.exBytes -= p.size + 64*len(p.frags)
-		delete(r.exchanges, id)
+func (r *Receiver) oldestExchangeLocked() (exchangeAssemblyKey, *pendingExchange) {
+	var oldestKey exchangeAssemblyKey
+	var oldest *pendingExchange
+	for key, pending := range r.exchanges {
+		if oldest == nil || pending.started.Before(oldest.started) {
+			oldestKey, oldest = key, pending
+		}
 	}
+	return oldestKey, oldest
+}
+
+func (r *Receiver) dropExchangeLocked(key exchangeAssemblyKey) {
+	if p, ok := r.exchanges[key]; ok {
+		r.exBytes -= p.size + exchangeFragmentMemoryOverhead*len(p.frags)
+		delete(r.exchanges, key)
+	}
+}
+
+func (r *Receiver) rejectExchangeFragment(err error) error {
+	r.exRejected.Add(1)
+	r.report(SeverityWarning, CategorySecurity, "rejected key-exchange fragment: "+err.Error())
+	return err
 }
 
 func (r *Receiver) processExchange(fragID [16]byte, m []byte) error {
@@ -551,7 +673,15 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 	if len(m) > r.cfg.MaxExchangeBytes {
 		return errors.New("key exchange exceeds udpAuthMaxExchangeBytes")
 	}
-	ex, err := parseExchange(m, r.cfg.EncryptionOnly)
+	var ex Exchange
+	var pqex pqExchange
+	var err error
+	if r.cfg.HybridExperimental {
+		pqex, err = parsePQExchange(m, r.cfg.EncryptionOnly)
+		ex = pqex.Exchange
+	} else {
+		ex, err = parseExchange(m, r.cfg.EncryptionOnly)
+	}
 	if err != nil {
 		return err
 	}
@@ -592,8 +722,15 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 	}
 	if !r.cfg.EncryptionOnly {
 		leaf := chain[0]
-		if err := CheckLeafUsage(leaf); err != nil {
+		checkUsage := CheckLeafUsage
+		if r.cfg.HybridExperimental {
+			checkUsage = checkPQLeafUsage
+		}
+		if err := checkUsage(leaf); err != nil {
 			return fmt.Errorf("sender certificate: %w", err)
+		}
+		if r.cfg.HybridExperimental && Fingerprint(leaf) != pqex.SenderFP {
+			return errors.New("sender certificate fingerprint mismatch")
 		}
 		if leaf.NotBefore.After(created) || leaf.NotBefore.After(now) {
 			return errors.New("sender certificate is not yet valid")
@@ -621,22 +758,41 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 		return err
 	}
 
-	var opener hpke.Opener
 	packetType := byte(PacketExchange)
 	if r.cfg.EncryptionOnly {
 		packetType = PacketBaseExchange
-		opener, err = openBase(recip.sk, ex.Enc)
-	} else {
-		pkS, keyErr := ecdhPublic(chain[0])
-		if keyErr != nil {
-			return keyErr
+	}
+	var traffic []byte
+	if r.cfg.HybridExperimental {
+		if !r.cfg.EncryptionOnly {
+			pub := chain[0].PublicKey.(*mldsa.PublicKey)
+			signed := append(pqHeader(packetType), m[:len(m)-len(pqex.Signature)]...)
+			if err := mldsa.Verify(pub, signed, pqex.Signature, &mldsa.Options{Context: pqContext}); err != nil {
+				return errors.New("hybrid exchange signature verification failed")
+			}
 		}
-		opener, err = openAuth(recip.sk, pkS, ex.Enc, hpkeInfo)
+		opener, setupErr := stdhpke.NewRecipient(ex.Enc, recip.hybridPrivate, stdhpke.HKDFSHA256(), stdhpke.AES256GCM(), pqInfo(r.cfg.EncryptionOnly))
+		if setupErr != nil {
+			return fmt.Errorf("HPKE setup: %w", setupErr)
+		}
+		prefix := m[:len(m)-len(pqex.Signature)-exchangeCTSize]
+		traffic, err = opener.Open(append(pqHeader(packetType), prefix...), ex.Ciphertext)
+	} else {
+		var opener hpke.Opener
+		if r.cfg.EncryptionOnly {
+			opener, err = openBase(recip.sk, ex.Enc)
+		} else {
+			pkS, keyErr := ecdhPublic(chain[0])
+			if keyErr != nil {
+				return keyErr
+			}
+			opener, err = openAuth(recip.sk, pkS, ex.Enc, hpkeInfo)
+		}
+		if err != nil {
+			return fmt.Errorf("HPKE setup: %w", err)
+		}
+		traffic, err = opener.Open(ex.Ciphertext, exchangeAADFor(packetType, m))
 	}
-	if err != nil {
-		return fmt.Errorf("HPKE setup: %w", err)
-	}
-	traffic, err := opener.Open(ex.Ciphertext, exchangeAADFor(packetType, m))
 	if err != nil {
 		return errors.New("key exchange authentication failed")
 	}
@@ -657,11 +813,16 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 		k.recipNotAfter = recip.cert.NotAfter
 	}
 
-	if r.cfg.EncryptionOnly {
+	if r.cfg.EncryptionOnly || r.cfg.HybridExperimental {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.recipients[ex.RecipientFP] == nil {
+		if r.recipients[ex.RecipientFP] != recip {
 			return errors.New("recipient key changed while processing exchange")
+		}
+		if r.cfg.HybridExperimental && !r.cfg.EncryptionOnly {
+			if _, err := r.trustLocked(chain, now, r.cfg.Now(), false); err != nil {
+				return fmt.Errorf("sender trust changed while processing exchange: %w", err)
+			}
 		}
 	}
 	r.keysMu.Lock()
@@ -693,7 +854,11 @@ func (r *Receiver) acceptExchange(fragID [16]byte, m []byte) error {
 }
 
 func (r *Receiver) handleData(d []byte) (Result, error) {
-	h, ct, err := DecodeData(d)
+	version := byte(Version)
+	if r.cfg.HybridExperimental {
+		version = pqVersion
+	}
+	h, ct, err := decodeDataVersion(d, version)
 	if err != nil {
 		return Result{}, err
 	}
@@ -711,6 +876,11 @@ func (r *Receiver) handleData(d []byte) (Result, error) {
 	if r.cfg.Now().After(k.expires.Add(r.cfg.ExpiryGrace)) {
 		r.droppedNoKey.Add(1)
 		return Result{}, errors.New("traffic key has expired")
+	}
+	if r.cfg.HybridExperimental && !r.cfg.EncryptionOnly &&
+		(r.cfg.Now().Before(k.chain[0].NotBefore) || r.cfg.Now().After(k.chain[0].NotAfter)) {
+		r.dataRejected.Add(1)
+		return Result{}, errors.New("sender certificate is not currently valid")
 	}
 	if !k.recipNotAfter.IsZero() && r.cfg.Now().After(k.recipNotAfter) {
 		r.droppedNoKey.Add(1)

@@ -12,6 +12,11 @@
     <log4j2.version>2.25.5</log4j2.version>
   </properties>
   <dependencies>
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bctls-jdk18on</artifactId>
+      <version>1.87</version>
+    </dependency>
     <!-- SLF4J API -->
     <dependency>
       <groupId>org.slf4j</groupId>

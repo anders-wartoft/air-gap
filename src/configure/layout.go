@@ -14,7 +14,7 @@ type settingSection struct {
 
 const (
 	ackKeys      = "tcpAckMode tcpAckMaxInFlight tcpAckTimeoutMs tcpAckFlushIntervalMs"
-	kafkaTLSKeys = "certFile keyFile keyPasswordFile caFile kafkaTLSRequireHybridKeyExchange"
+	kafkaTLSKeys = "certFile keyFile keyPasswordFile caFile kafkaTLSRequireHybridKeyExchange kafkaTLSRequireMLDSAPeer"
 	filterKeys   = "inputFilterRules inputFilterDefaultAction inputFilterTimeout"
 )
 
@@ -31,7 +31,7 @@ func outputSections(c *Component) []settingSection {
 				"udpPacingDatagramsPerSecond udpPacingBytesPerSecond udpPacingBurstDatagrams " +
 				"compressWhenLengthExceeds maxNrMessages"},
 			{"TCP and TLS", ackKeys + " tcpRetryInterval tcpShutdownTimeoutMs tcpRetryTimes tcpRetryErrorLevel " +
-				"tcpTLSEnabled tcpTLSAuthMode tcpTLSRequireHybridKeyExchange tcpTLSRotationEnabled tcpTLSPinIdleSeconds tcpTLSTrustedKeysDir " +
+				"tcpTLSEnabled tcpTLSAuthMode tcpTLSRequireHybridKeyExchange tcpTLSRequireMLDSAPeer tcpTLSRotationEnabled tcpTLSPinIdleSeconds tcpTLSTrustedKeysDir " +
 				"tcpTLSCertFile tcpTLSKeyFile tcpTLSKeyPasswordFile tcpTLSCAFile tcpTLSServerCNRegex tcpTLSCipherSuites"},
 			{"Kafka", "bootstrapServers topic groupID topicTranslations kafkaFetchDefaultBytes kafkaMaxMessageBytes " +
 				"kafkaChannelBufferSize kafkaMaxProcessingTimeMs kafkaDelayedReadBuffer kafkaRetryInterval"},
@@ -51,7 +51,7 @@ func outputSections(c *Component) []settingSection {
 			{"Transport", "transport nic targetIP targetPort mtu maximumDecompressSize maxNrMessages enableRxqOvfl"},
 			{"TCP and TLS", ackKeys + " tcpShutdownTimeoutMs maxTCPConnections tcpTLSCertFile tcpTLSKeyFile " +
 				"tcpTLSKeyPasswordFile tcpTLSCAFile tcpTLSClientAuth tcpTLSClientCNRegex tcpTLSAuthMode " +
-				"tcpTLSRequireHybridKeyExchange tcpTLSAutomaticRotation tcpTLSPinIdleSeconds tcpTLSTrustedKeysDir tcpTLSCipherSuites"},
+				"tcpTLSRequireHybridKeyExchange tcpTLSRequireMLDSAPeer tcpTLSAutomaticRotation tcpTLSPinIdleSeconds tcpTLSTrustedKeysDir tcpTLSCipherSuites"},
 			{"Kafka", "bootstrapServers clientId topicTranslations rawTopicPrefix rawDefaultPartitions " +
 				"batchSize kafkaRetryInterval producerCompression internalTopic"},
 			{"Kafka TLS", kafkaTLSKeys},

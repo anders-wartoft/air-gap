@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kversion"
 	"sitia.nu/airgap/src/internal/envoverride"
 	"sitia.nu/airgap/src/internal/tlspolicy"
+	"sitia.nu/airgap/src/logging"
 )
 
 type hybridPolicy struct {
@@ -55,6 +57,48 @@ func HybridKeyExchangeFromEnvironment(required bool, componentEnv string) (bool,
 	return required, nil
 }
 
+var (
+	requireMLDSAPeer atomic.Pointer[bool]
+	mldsaWarning     sync.Once
+)
+
+// SetRequireMLDSAPeer sets the effective broker ML-DSA leaf policy before
+// clients are created. Without it, FranzClientOptions falls back to the
+// AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER environment variable.
+func SetRequireMLDSAPeer(required bool) {
+	requireMLDSAPeer.Store(&required)
+}
+
+func ParseMLDSAPeer(value string) (bool, error) {
+	if value != "true" && value != "false" {
+		return false, fmt.Errorf("kafkaTLSRequireMLDSAPeer must be true or false")
+	}
+	return value == "true", nil
+}
+
+// MLDSAPeerFromEnvironment applies the global then component override, in
+// the same order as HybridKeyExchangeFromEnvironment.
+func MLDSAPeerFromEnvironment(required bool, componentEnv string) (bool, error) {
+	const global = "AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER"
+	if value, ok := os.LookupEnv(global); ok {
+		parsed, err := ParseMLDSAPeer(value)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", global, err)
+		}
+		required = parsed
+	}
+	const suffix = "KAFKA_TLS_REQUIRE_MLDSA_PEER"
+	prefix := strings.TrimSuffix(componentEnv, suffix)
+	if value, ok := envoverride.Lookup(prefix, suffix); ok {
+		parsed, err := ParseMLDSAPeer(value)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", componentEnv, err)
+		}
+		required = parsed
+	}
+	return required, nil
+}
+
 type ConsumerSettings struct {
 	ConfirmDelivery func(context.Context, *kgo.Record) error
 	DeliveryWindow  int
@@ -73,10 +117,23 @@ type ConsumerSettings struct {
 
 func FranzClientOptions(brokers, clientID string) ([]kgo.Opt, error) {
 	hybrid := false
+	pqPeer := false
+	if configured := requireMLDSAPeer.Load(); configured != nil {
+		pqPeer = *configured
+	} else if value, ok := os.LookupEnv("AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER"); ok {
+		var err error
+		pqPeer, err = ParseMLDSAPeer(value)
+		if err != nil {
+			return nil, fmt.Errorf("AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER: %w", err)
+		}
+	}
 	if configured := requireHybridKeyExchange.Load(); configured != nil {
 		hybrid = configured.required
 		if hybrid && !configured.tlsConfigured {
 			return nil, fmt.Errorf("kafkaTLSRequireHybridKeyExchange requires Kafka TLS configuration")
+		}
+		if pqPeer && !configured.tlsConfigured {
+			return nil, fmt.Errorf("kafkaTLSRequireMLDSAPeer requires Kafka TLS configuration")
 		}
 	} else if value, ok := os.LookupEnv("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"); ok {
 		var err error
@@ -87,6 +144,9 @@ func FranzClientOptions(brokers, clientID string) ([]kgo.Opt, error) {
 	}
 	if hybrid && tlsConfigParameters == nil {
 		return nil, fmt.Errorf("kafkaTLSRequireHybridKeyExchange requires Kafka TLS configuration")
+	}
+	if pqPeer && tlsConfigParameters == nil {
+		return nil, fmt.Errorf("kafkaTLSRequireMLDSAPeer requires Kafka TLS configuration")
 	}
 	versions := kversion.FromString(version)
 	if versions == nil {
@@ -104,6 +164,12 @@ func FranzClientOptions(brokers, clientID string) ([]kgo.Opt, error) {
 		}
 		if hybrid {
 			tlspolicy.RequireHybridKeyExchange(tlsConfig)
+		}
+		if pqPeer {
+			tlspolicy.RequireMLDSAPeer(tlsConfig)
+			mldsaWarning.Do(func() {
+				logging.Logger.Warn(logging.Event(logging.EventConfigApplied), "Kafka ML-DSA peer policy does not require post-quantum CA signatures or key exchange")
+			})
 		}
 		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
 	}

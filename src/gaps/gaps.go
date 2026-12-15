@@ -435,6 +435,7 @@ func Main(BuildNumber string) {
 	configuration = checkConfiguration(configuration)
 	config = configuration
 	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
+	kafka.SetRequireMLDSAPeer(config.kafkaTLSRequireMLDSAPeer)
 
 	if config.logFileName != "" {
 		if err := Logger.SetLogFile(config.logFileName); err != nil {

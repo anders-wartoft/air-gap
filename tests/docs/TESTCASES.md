@@ -6941,7 +6941,9 @@ testcases. TC-59 itself does not use UDP pacing.
 After a successful batch, its TCP table is repeated after `chain OK`, alongside
 TC-54's unpaced/fixed/calibrated UDP table and TC-60's fixed and calibrated
 authenticated UDP benchmark rows when those testcases also ran and passed.
-If TC-60 passes without TC-54, its results are printed as a separate two-row table.
+TC-65 adds calibrated experimental hybrid UDP rows, and TC-66 adds a separate
+hybrid TLS/ML-DSA TCP table. If TC-54 did not pass, the available UDP results
+are printed in their own table.
 The repeated results are appended to `overview.log` as well.
 
 For an ACK-mode-only comparison, match confirmed poll/buffer overrides to
@@ -7116,4 +7118,79 @@ Checks:
 5. Confirm startup warnings describe unauthenticated senders and replay, and
    existing plaintext and authenticated UDP regression tests still pass.
 
-Post-quantum/hybrid tests are separate future work under draft REQ-65.
+Post-quantum/hybrid tests are covered separately by TC-65.
+
+## TC-65 — Experimental hybrid UDP
+
+* Covers the experimental UDP profile under draft REQ-65; this does not meet
+  the production approval or replay-prevention requirements.
+* Run `bash tests/env/run-testcase.sh 65` or
+  `bash tests/env/tc65-udp-hybrid-test.sh`.
+* The isolated Docker test runs upstream, downstream, Kafka and resend with
+  both encryption-only and ML-DSA-65 authenticated modes. It checks initial
+  delivery and resend delivery.
+* Each mode also runs a calibrated throughput profile using the same plaintext
+  UDP calibration, load generator, 20-second warmup, 60-second measurement,
+  20 ms downstream process stall and zero-loss/socket-drop gates as TC-60.
+  The recommendation is not calibrated specifically for hybrid encryption;
+  a lossy profile fails rather than falling back. `TC60_BENCH_DURATION` may
+  shorten the measured interval for fixture validation. Result summaries and
+  standalone calibration logs are retained in the printed `tc65-results.*`
+  directory.
+* This is not an independent interoperability or security review.
+* Run `go test -race ./src/udpauth ./src/configure ./src/cmd/airgap-udp-hybrid-keygen ./src/internal/udpauthrt`
+  for protocol, provisioning, configuration and lifecycle tests.
+
+## TC-66 — Hybrid TLS and ML-DSA mutual authentication throughput
+
+* Covers the hybrid TCP TLS profile under draft REQ-65.
+* Run `bash tests/env/run-testcase.sh 66` or
+  `bash tests/env/tc66-pq-tls-throughput-test.sh`.
+* Uses TC-59's legacy and confirmed ACK workload and settings, including
+  its calibrated Kafka/ACK profile when supplied by a batch. Both endpoints
+  require X25519MLKEM768 key exchange and ML-DSA peer leaf certificates;
+  short-lived ML-DSA-65 CA and client/server certificates are generated for
+  the test. This measures upstream-to-downstream mutual TLS, not Kafka TLS
+  or Java interoperability.
+* Default warmup and measurement are 20 and 300 seconds per profile;
+  `TC52_WARMUP` and `TC52_DURATION` may shorten these for fixture validation.
+  The comparison and per-profile summaries are retained in `tc66.*`.
+  Successful batch runs repeat the table after `chain OK`.
+
+## TC-67 — Hybrid Kafka TLS end-to-end
+
+* Covers Kafka hybrid key exchange under draft REQ-65.
+* Run `bash tests/env/run-testcase.sh 67` or
+  `bash tests/env/tc67-pq-kafka-test.sh`. Requires Docker, Go, Maven, OpenSSL,
+  keytool, and an image of JDK 27 with SunJSSE X25519MLKEM768 support. The
+  default image is `eclipse-temurin:27-jdk`; `TC67_JDK_IMAGE` overrides it.
+* The isolated test builds current upstream, downstream and dedup artifacts
+  and runs them against a Kafka broker using JDK 27. Its sole advertised client
+  listener uses TLS 1.3 and is restricted to X25519MLKEM768. The test verifies
+  a hybrid handshake and rejects a classical-only handshake. Both Go clients
+  and Java dedup explicitly require hybrid key exchange.
+* Five records travel from the source topic through upstream, downstream and
+  dedup. A duplicate is inserted into the raw topic before a sentinel record;
+  the clean topic must contain each event exactly once.
+* This tests one local single-broker configuration, not deployed broker or
+  CA interoperability. Kafka certificate authentication is classical RSA;
+  this test does not enable Java's ML-DSA peer requirement. The broker controller
+  listener and upstream-to-downstream TCP link are plaintext inside the
+  isolated test network, so this is not a fully post-quantum deployment.
+
+## TC-68 — Hybrid Kafka and TCP TLS with ML-DSA end-to-end
+
+* Run `bash tests/env/run-testcase.sh 68` or
+  `bash tests/env/tc68-pq-e2e-test.sh`. Requires Docker, Go, Maven, OpenSSL,
+  keytool and the JDK 27 Docker image used by TC-67.
+* The Kafka broker uses BCJSSE, requires hybrid TLS and client certificates,
+  and presents an ML-DSA-65 leaf. Upstream, downstream and Java dedup require
+  hybrid exchange and ML-DSA broker authentication. Java also presents an
+  ML-DSA client certificate. The test checks the negotiated group and broker
+  leaf, and rejects classical-only key exchange and an absent client certificate.
+* The upstream-to-downstream TCP connection separately requires hybrid TLS
+  and ML-DSA mutual authentication. The test verifies delivery through Kafka,
+  both air-gap components and dedup, including duplicate removal.
+* The test uses an ephemeral classical CA and a plaintext controller listener;
+  it does not demonstrate a fully post-quantum trust chain, UDP protection,
+  external CA or deployed broker compatibility, or independent security review.

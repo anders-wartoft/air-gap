@@ -11,6 +11,14 @@ import (
 )
 
 func (c TransferConfiguration) validateTLSMode() error {
+	if c.tcpTLSRequireMLDSAPeer {
+		if c.transport != "tcp" || !c.tcpTLSEnabled || c.tcpTLSAuthMode == "pinned" {
+			return fmt.Errorf("tcpTLSRequireMLDSAPeer requires CA-mode TCP TLS")
+		}
+		if err := tlspolicy.ValidateMLDSAVersion(c.tcpTLSCipherSuites); err != nil {
+			return err
+		}
+	}
 	if err := tlspolicy.ValidateHybridKeyExchange(c.tcpTLSRequireHybridKeyExchange, c.transport, c.tcpTLSEnabled, c.tcpTLSCipherSuites); err != nil {
 		return err
 	}
@@ -49,6 +57,9 @@ func (c TransferConfiguration) BuildTLSConfig() (*tls.Config, error) {
 		c.tcpTLSKeyPasswordFile, c.tcpTLSCipherSuites, c.tcpTLSServerCNRegex)
 	if err == nil && c.tcpTLSRequireHybridKeyExchange {
 		tlspolicy.RequireHybridKeyExchange(cfg)
+	}
+	if err == nil && c.tcpTLSRequireMLDSAPeer {
+		tlspolicy.RequireMLDSAPeer(cfg)
 	}
 	return cfg, err
 }

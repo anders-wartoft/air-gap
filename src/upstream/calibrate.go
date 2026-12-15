@@ -106,6 +106,7 @@ func calibrate(ctx context.Context, args []string, diagnostics io.Writer) error 
 	}
 	config = conf
 	kafka.SetRequireHybridKeyExchange(conf.kafkaTLSRequireHybridKeyExchange, conf.certFile != "" && conf.keyFile != "" && conf.caFile != "")
+	kafka.SetRequireMLDSAPeer(conf.kafkaTLSRequireMLDSAPeer)
 	logConfiguration(conf)
 	if conf.source != "kafka" {
 		return errors.New("calibration requires source=kafka")

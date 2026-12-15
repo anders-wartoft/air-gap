@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
@@ -24,12 +25,14 @@ import (
 const (
 	checkpointDomain = "airgap-log-checkpoint-v1"
 	signatureAlg     = "Ed25519"
+	mlDSA65Alg       = "ML-DSA-65"
 )
 
 type logSigner struct {
 	certificate    *x509.Certificate
 	certificatePEM string
 	signer         crypto.Signer
+	signatureAlg   string
 	signerID       string
 	keyID          string
 }
@@ -125,9 +128,18 @@ func loadLogSigner(certPath, keyPath, signerID, requiredEKU string) (*logSigner,
 		}
 	}
 
-	publicKey, ok := privateKey.Public().(ed25519.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("log-signing certificate must use an Ed25519 key")
+	publicKey := privateKey.Public()
+	var algorithm string
+	switch key := publicKey.(type) {
+	case ed25519.PublicKey:
+		algorithm = signatureAlg
+	case *mldsa.PublicKey:
+		if key.Parameters() != mldsa.MLDSA65() {
+			return nil, fmt.Errorf("log-signing certificate must use ML-DSA-65 or Ed25519")
+		}
+		algorithm = mlDSA65Alg
+	default:
+		return nil, fmt.Errorf("log-signing certificate must use ML-DSA-65 or Ed25519")
 	}
 	derPublicKey, err := x509.MarshalPKIXPublicKey(publicKey)
 	if err != nil {
@@ -139,6 +151,7 @@ func loadLogSigner(certPath, keyPath, signerID, requiredEKU string) (*logSigner,
 		certificate:    certificate,
 		certificatePEM: string(certificatePEM),
 		signer:         privateKey,
+		signatureAlg:   algorithm,
 		signerID:       signerID,
 		keyID:          "sha256:" + hex.EncodeToString(keyFingerprint[:]),
 	}, nil
@@ -161,7 +174,7 @@ func parseSigningMaterial(certificatePEM, keyPEM []byte) (*x509.Certificate, cry
 	privateKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
 		if _, rsaErr := x509.ParsePKCS1PrivateKey(keyBlock.Bytes); rsaErr == nil {
-			return nil, nil, fmt.Errorf("log-signing-key must contain an Ed25519 PKCS#8 key, got RSA")
+			return nil, nil, fmt.Errorf("log-signing-key must contain an ML-DSA-65 or Ed25519 PKCS#8 key, got RSA")
 		} else {
 			return nil, nil, fmt.Errorf("parse log-signing-key PKCS#8: %w", err)
 		}
@@ -336,7 +349,7 @@ func (s *integrityState) signAnchor(anchorAttrs, stamped []Attr) ([]Attr, error)
 	statement := buildCheckpointStatement(checkpointStatementFields{
 		version:          integrityVersion,
 		hashAlgorithm:    s.algorithm.name,
-		signatureAlg:     signatureAlg,
+		signatureAlg:     s.signer.signatureAlg,
 		signerID:         s.signer.signerID,
 		keyID:            s.signer.keyID,
 		runID:            runID,
@@ -362,7 +375,7 @@ func (s *integrityState) signAnchor(anchorAttrs, stamped []Attr) ([]Attr, error)
 	return []Attr{
 		{Key: AttrCheckpointHash, Value: hex.EncodeToString(checkpointHash)},
 		{Key: AttrSignature, Value: base64.StdEncoding.EncodeToString(signature)},
-		{Key: AttrSignatureAlg, Value: signatureAlg},
+		{Key: AttrSignatureAlg, Value: s.signer.signatureAlg},
 		{Key: AttrSignerID, Value: s.signer.signerID},
 		{Key: AttrKeyID, Value: s.signer.keyID},
 		{Key: AttrCertificateSerial, Value: s.signer.certificate.SerialNumber.String()},

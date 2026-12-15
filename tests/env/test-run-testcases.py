@@ -87,8 +87,11 @@ class BatchRunnerTests(unittest.TestCase):
             '  case "$1" in\n'
             f"    59) cat <<'TABLE'\n{TCP_TABLE}\nTABLE\n;;\n"
             f"    54) cat <<'TABLE'\n{UDP_TABLE}\nTABLE\n;;\n"
+            f"    66) cat <<'TABLE'\n{TCP_TABLE}\nTABLE\n;;\n"
             '    60) printf "%s\\n" "TC60_UDP_PERF|fixed|8,000|1,200|0|0" '
             '"TC60_UDP_PERF|calibrated|16,000|900|0|0";;\n'
+            '    65) printf "%s\\n" "TC65_UDP_PERF|encryption-only|12,000|800|0|0" '
+            '"TC65_UDP_PERF|authenticated|11,000|900|0|0";;\n'
             '  esac\n'
             'fi\n'
             'if [[ "$1" == 3 && "${STUB_TC3_GAP:-}" == 1 ]]; then\n'
@@ -116,19 +119,22 @@ class BatchRunnerTests(unittest.TestCase):
         )
 
     def test_successful_batch_reprints_throughput_tables_after_chain_ok(self):
-        for number in (54, 59, 60):
+        for number in (54, 59, 60, 65, 66):
             shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
-        result = self.run_batch("--log-dir", "logs", "54,59,60")
+        result = self.run_batch("--log-dir", "logs", "54,59,60,65,66")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         final = result.stdout.split("chain OK\n", 1)[1]
         self.assertIn(TCP_TABLE, final)
         self.assertIn(UDP_TABLE, final)
-        self.assertEqual(final.count("| TCP ACK mode |"), 1)
+        self.assertEqual(final.count("| TCP ACK mode |"), 2)
         self.assertEqual(final.count("| UDP pacing |"), 1)
         self.assertLess(final.index(TCP_TABLE), final.index(UDP_TABLE))
         self.assertIn("injected downstream stall", final)
         self.assertIn("| On (fixed + authenticated + encrypted, TC-60) | 8,000 | 1,200 | 0 | 0 |", final)
         self.assertIn("| On (calibrated + authenticated + encrypted, TC-60) | 16,000 | 900 | 0 | 0 |", final)
+        self.assertIn("Hybrid TLS + ML-DSA mutual authentication throughput (TC-66)", final)
+        self.assertIn("| On (calibrated + encrypted, hybrid experimental, TC-65) | 12,000 | 800 | 0 | 0 |", final)
+        self.assertIn("| On (calibrated + authenticated + encrypted, hybrid experimental, TC-65) | 11,000 | 900 | 0 | 0 |", final)
         overview = (self.root / "logs/overview.log").read_text()
         self.assertTrue(overview.endswith(final.lstrip()), overview)
 
@@ -141,6 +147,42 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertIn("| On (fixed + authenticated + encrypted, TC-60) | 8,000 | 1,200 | 0 | 0 |", final)
         self.assertIn("| On (calibrated + authenticated + encrypted, TC-60) | 16,000 | 900 | 0 | 0 |", final)
         self.assertIn("preflight", (self.runner / "pacing-calls").read_text())
+
+    def test_hybrid_udp_profiles_have_their_own_table(self):
+        shutil.copy2(HERE / "testcases/65.env", self.runner / "testcases/65.env")
+        result = self.run_batch("65")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        final = result.stdout.split("chain OK\n", 1)[1]
+        self.assertIn("Experimental hybrid UDP throughput (TC-65)", final)
+        self.assertEqual(final.count("| UDP pacing |"), 1)
+        self.assertIn("calibrated + encrypted, hybrid experimental", final)
+        self.assertIn("calibrated + authenticated + encrypted, hybrid experimental", final)
+
+    def test_classical_and_hybrid_udp_share_table_without_tc54(self):
+        for number in (60, 65):
+            shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
+        result = self.run_batch("60,65")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        final = result.stdout.split("chain OK\n", 1)[1]
+        self.assertEqual(final.count("| UDP pacing |"), 1)
+        self.assertIn("calibrated + authenticated + encrypted, TC-60", final)
+        self.assertIn("calibrated + encrypted, hybrid experimental, TC-65", final)
+
+    def test_invalid_hybrid_profile_rows_fail_before_chain_ok(self):
+        shutil.copy2(HERE / "testcases/65.env", self.runner / "testcases/65.env")
+        encrypted = "TC65_UDP_PERF|encryption-only|12000|800|0|0"
+        authenticated = "TC65_UDP_PERF|authenticated|11000|900|0|0"
+        for rows in ([encrypted], [encrypted, encrypted], [encrypted, authenticated + "|extra"],
+                     [encrypted, authenticated.replace("11000", "bad")]):
+            with self.subTest(rows=rows):
+                (self.runner / "run-testcase.sh").write_text(
+                    "#!/usr/bin/env bash\nprintf '%s\\n' " +
+                    " ".join(f"'{row}'" for row in rows) + "\n"
+                )
+                result = self.run_batch("65")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertNotIn("chain OK", result.stdout)
+                self.assertIn("TC-65 UDP performance", result.stderr)
 
     def test_invalid_authenticated_profile_rows_fail_before_chain_ok(self):
         shutil.copy2(HERE / "testcases/60.env", self.runner / "testcases/60.env")
@@ -178,7 +220,7 @@ class BatchRunnerTests(unittest.TestCase):
         self.assertNotIn("| UDP pacing |", overview)
 
     def test_missing_comparison_table_fails_before_chain_ok(self):
-        for number in (54, 59):
+        for number in (54, 59, 66):
             with self.subTest(number=number):
                 shutil.copy2(HERE / f"testcases/{number}.env", self.runner / f"testcases/{number}.env")
                 self.environment["STUB_NO_THROUGHPUT"] = str(number)

@@ -412,7 +412,9 @@ public class PartitionDedupApp {
                         .with("airgap.config.source", k), "Injected Kafka property from env {} -> {}={}", k, propName, displayVal);
             }
         }
-        HybridSslEngineFactory.configurePolicy(props, System.getenv("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"));
+        HybridSslEngineFactory.configurePolicy(props, System.getenv("AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"),
+                System.getenv("AIRGAP_JAVA_KAFKA_REQUIRE_MLDSA_PEER"),
+                System.getenv("AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY"));
         configureStaticMembership(props, INSTANCE_ID);
 
         validateRuntimeConfiguration();

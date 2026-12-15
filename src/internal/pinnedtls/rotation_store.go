@@ -2,6 +2,8 @@ package pinnedtls
 
 import (
 	"bytes"
+	"crypto/mldsa"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -191,6 +193,24 @@ func (m *Manager) CommitRotation(message RotationMessage, dir string, automatic 
 	old, ok := m.active.pins[message.Old]
 	if !ok || old.Peer != message.Peer {
 		return fmt.Errorf("old key no longer authorized")
+	}
+	oldBlock, _ := pem.Decode([]byte(old.PublicKey))
+	newBlock, _ := pem.Decode([]byte(entry.PublicKey))
+	if oldBlock == nil || newBlock == nil {
+		return fmt.Errorf("invalid rotation public key encoding")
+	}
+	oldKey, err := x509.ParsePKIXPublicKey(oldBlock.Bytes)
+	if err != nil {
+		return fmt.Errorf("invalid old rotation key: %w", err)
+	}
+	newKey, err := x509.ParsePKIXPublicKey(newBlock.Bytes)
+	if err != nil {
+		return fmt.Errorf("invalid new rotation key: %w", err)
+	}
+	if _, oldPQ := oldKey.(*mldsa.PublicKey); oldPQ {
+		if _, newPQ := newKey.(*mldsa.PublicKey); !newPQ {
+			return fmt.Errorf("ML-DSA rotation cannot authorize a classical replacement")
+		}
 	}
 	records, err := readRecords(dir)
 	if err != nil {

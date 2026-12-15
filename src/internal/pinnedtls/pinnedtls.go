@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -40,11 +41,17 @@ func Fingerprint(spki []byte) string {
 }
 
 func ValidatePublicKey(key any) error {
-	public, ok := key.(*ecdsa.PublicKey)
-	if !ok || public.Curve != elliptic.P256() || !public.Curve.IsOnCurve(public.X, public.Y) {
-		return fmt.Errorf("pinned TLS requires an ECDSA P-256 public key")
+	switch public := key.(type) {
+	case *ecdsa.PublicKey:
+		if public != nil && public.Curve == elliptic.P256() && public.Curve.IsOnCurve(public.X, public.Y) {
+			return nil
+		}
+	case *mldsa.PublicKey:
+		if public != nil && public.Parameters() == mldsa.MLDSA65() {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("pinned TLS requires an ECDSA P-256 or ML-DSA-65 public key")
 }
 
 func readFile(path string, private bool) ([]byte, error) {

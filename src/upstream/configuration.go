@@ -45,6 +45,7 @@ type TransferConfiguration struct {
 	caFile                              string           // CA file to use for TLS
 	keyPasswordFile                     string           // File containing the password to decrypt the key file
 	kafkaTLSRequireHybridKeyExchange    bool
+	kafkaTLSRequireMLDSAPeer            bool
 	deliverFilter                       string                   // filter configuration
 	topicTranslations                   string                   // topic translations in JSON format
 	translations                        map[string]string        // map from input topic to output topic (derived from topicTranslations)
@@ -75,6 +76,7 @@ type TransferConfiguration struct {
 	tcpTLSServerCNRegex                 string // regex matched against server certificate CN; allows IP-based connections and load-balanced setups
 	tcpTLSCipherSuites                  string // TLS protocol policy: empty or "TLS1.3" = TLS 1.3 only; comma-separated TLS 1.2 cipher names = TLS 1.2 with those suites
 	tcpTLSRequireHybridKeyExchange      bool   // require X25519MLKEM768 for TCP TLS
+	tcpTLSRequireMLDSAPeer              bool
 	tcpTLSAuthMode                      string // TCP peer authentication mode: "ca" (default, CA-issued certificates) or "pinned" (exact SHA-256 public-key fingerprints, no CA)
 	tcpTLSTrustedKeysDir                string // directory with JSON trust entries for pinned mode; holds the public keys of the downstream servers we accept
 	tcpTLSRotationEnabled               bool   // allow acknowledged client identity rotation in pinned mode (default false: never switch identity without an explicit config change)
@@ -406,6 +408,11 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 			if err != nil {
 				return result, err
 			}
+		case "kafkaTLSRequireMLDSAPeer":
+			result.kafkaTLSRequireMLDSAPeer, err = kafka.ParseMLDSAPeer(value)
+			if err != nil {
+				return result, err
+			}
 		case "deliverFilter":
 			result.deliverFilter = value
 			Logger.Debugf(configApplied("deliverFilter", value), "deliverFilter: %s", value)
@@ -637,6 +644,11 @@ func ReadParameters(fileName string, result TransferConfiguration) (TransferConf
 				return result, fmt.Errorf("invalid tcpTLSRequireHybridKeyExchange; expected true or false")
 			}
 			result.tcpTLSRequireHybridKeyExchange = value == "true"
+		case "tcpTLSRequireMLDSAPeer":
+			if value != "true" && value != "false" {
+				return result, fmt.Errorf("invalid tcpTLSRequireMLDSAPeer; expected true or false")
+			}
+			result.tcpTLSRequireMLDSAPeer = value == "true"
 		case "tcpTLSAuthMode":
 			result.tcpTLSAuthMode = value
 		case "tcpTLSTrustedKeysDir":
@@ -681,6 +693,11 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", nil), err)
 	}
 	config.kafkaTLSRequireHybridKeyExchange = hybrid
+	mldsaPeer, err := kafka.MLDSAPeerFromEnvironment(config.kafkaTLSRequireMLDSAPeer, prefix+"KAFKA_TLS_REQUIRE_MLDSA_PEER")
+	if err != nil {
+		Logger.Fatal(configInvalid("kafkaTLSRequireMLDSAPeer", nil), err)
+	}
+	config.kafkaTLSRequireMLDSAPeer = mldsaPeer
 
 	Logger.Info(logging.Event(logging.EventConfigOverride,
 		logging.Str("airgap.config.source", "environment"),
@@ -999,6 +1016,12 @@ func overrideConfiguration(config TransferConfiguration) TransferConfiguration {
 		}
 		config.tcpTLSRequireHybridKeyExchange = v == "true"
 	}
+	if v, ok := envoverride.Lookup(prefix, "TCP_TLS_REQUIRE_MLDSA_PEER"); ok {
+		if v != "true" && v != "false" {
+			Logger.Fatal(configInvalid("tcpTLSRequireMLDSAPeer", v), "invalid TCP_TLS_REQUIRE_MLDSA_PEER; expected true or false")
+		}
+		config.tcpTLSRequireMLDSAPeer = v == "true"
+	}
 	if v, present := os.LookupEnv(prefix + "TCP_TLS_AUTH_MODE"); present {
 		config.tcpTLSAuthMode = v
 	}
@@ -1170,6 +1193,12 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				Logger.Fatal(configInvalid("kafkaTLSRequireHybridKeyExchange", value), err)
 			}
 			config.kafkaTLSRequireHybridKeyExchange = parsed
+		case "kafkaTLSRequireMLDSAPeer":
+			parsed, err := kafka.ParseMLDSAPeer(value)
+			if err != nil {
+				Logger.Fatal(configInvalid("kafkaTLSRequireMLDSAPeer", value), err)
+			}
+			config.kafkaTLSRequireMLDSAPeer = parsed
 		case "keyPasswordFile":
 			config.keyPasswordFile = value
 		case "source":
@@ -1346,6 +1375,11 @@ func parseCommandLineOverrides(args []string, config TransferConfiguration) Tran
 				Logger.Fatal(configInvalid("tcpTLSRequireHybridKeyExchange", value), "invalid --tcpTLSRequireHybridKeyExchange; expected true or false")
 			}
 			config.tcpTLSRequireHybridKeyExchange = value == "true"
+		case "tcpTLSRequireMLDSAPeer":
+			if value != "true" && value != "false" {
+				Logger.Fatal(configInvalid("tcpTLSRequireMLDSAPeer", value), "invalid --tcpTLSRequireMLDSAPeer; expected true or false")
+			}
+			config.tcpTLSRequireMLDSAPeer = value == "true"
 		case "tcpTLSAuthMode":
 			config.tcpTLSAuthMode = value
 		case "tcpTLSTrustedKeysDir":
@@ -1716,6 +1750,10 @@ func logConfiguration(config TransferConfiguration) {
 		Logger.Infof(configApplied("tcpTLSEnabled", config.tcpTLSEnabled), "  tcpTLSEnabled: %t", config.tcpTLSEnabled)
 		Logger.Infof(configApplied("tcpTLSAuthMode", config.tcpTLSAuthMode), "  tcpTLSAuthMode: %s", config.tcpTLSAuthMode)
 		Logger.Infof(configApplied("tcpTLSRequireHybridKeyExchange", config.tcpTLSRequireHybridKeyExchange), "  tcpTLSRequireHybridKeyExchange: %t", config.tcpTLSRequireHybridKeyExchange)
+		Logger.Infof(configApplied("tcpTLSRequireMLDSAPeer", config.tcpTLSRequireMLDSAPeer), "  tcpTLSRequireMLDSAPeer: %t", config.tcpTLSRequireMLDSAPeer)
+		if config.tcpTLSRequireMLDSAPeer {
+			Logger.Warn(logging.Event(logging.EventConfigApplied), "ML-DSA peer policy does not require post-quantum CA signatures or key exchange")
+		}
 		Logger.Infof(configApplied("tcpTLSRotationEnabled", config.tcpTLSRotationEnabled), "  tcpTLSRotationEnabled: %t", config.tcpTLSRotationEnabled)
 		Logger.Infof(configApplied("tcpTLSPinIdleSeconds", config.tcpTLSPinIdleSeconds), "  tcpTLSPinIdleSeconds: %d", config.tcpTLSPinIdleSeconds)
 		Logger.Infof(configApplied("tcpTLSTrustedKeysDir", config.tcpTLSTrustedKeysDir), "  tcpTLSTrustedKeysDir: %s", config.tcpTLSTrustedKeysDir)
@@ -1751,6 +1789,7 @@ func logConfiguration(config TransferConfiguration) {
 	Logger.Info(configApplied("keyPasswordFile", "[set]"), "  keyPasswordFile: [set]")
 	Logger.Infof(configApplied("caFile", config.caFile), "  caFile: %s", config.caFile)
 	Logger.Infof(configApplied("kafkaTLSRequireHybridKeyExchange", config.kafkaTLSRequireHybridKeyExchange), "  kafkaTLSRequireHybridKeyExchange: %t", config.kafkaTLSRequireHybridKeyExchange)
+	Logger.Infof(configApplied("kafkaTLSRequireMLDSAPeer", config.kafkaTLSRequireMLDSAPeer), "  kafkaTLSRequireMLDSAPeer: %t", config.kafkaTLSRequireMLDSAPeer)
 	Logger.Info(logging.Event(logging.EventConfigLoad), "  Delivery and selection:")
 	Logger.Infof(configApplied("from", config.from), "  from: %s", config.from)
 	Logger.Infof(configApplied("eps", config.eps), "  eps: %f", config.eps)

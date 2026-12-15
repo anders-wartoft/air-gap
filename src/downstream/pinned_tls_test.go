@@ -66,6 +66,35 @@ func TestHybridTLSConfigurationPrecedenceAndValidation(t *testing.T) {
 	}
 }
 
+func TestMLDSAPeerConfigurationPrecedenceAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "downstream.properties")
+	if err := os.WriteFile(path, []byte("tcpTLSRequireMLDSAPeer=true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := readConfigurationFile(path, defaultConfiguration(), true)
+	if err != nil || !c.tcpTLSRequireMLDSAPeer {
+		t.Fatalf("property not applied: %v", err)
+	}
+	t.Setenv("AIRGAP_DOWNSTREAM_TCP_TLS_REQUIRE_MLDSA_PEER", "false")
+	c = overrideConfiguration(c)
+	if c.tcpTLSRequireMLDSAPeer {
+		t.Fatal("environment did not override property")
+	}
+	c = parseCommandLineOverrides([]string{"--tcpTLSRequireMLDSAPeer=true"}, c)
+	c.transport, c.tcpTLSCertFile, c.tcpTLSAuthMode = "tcp", "server.crt", "ca"
+	if !c.tcpTLSRequireMLDSAPeer || c.validateTLSMode() == nil {
+		t.Fatal("ML-DSA peer policy must require authenticated clients")
+	}
+	c.tcpTLSClientAuth, c.tcpTLSCAFile = "require", "ca.crt"
+	if err := c.validateTLSMode(); err != nil {
+		t.Fatalf("valid ML-DSA peer configuration rejected: %v", err)
+	}
+	c.tcpTLSAuthMode = "pinned"
+	if c.validateTLSMode() == nil {
+		t.Fatal("ML-DSA peer policy must reject pinned mode")
+	}
+}
+
 func TestPinnedHybridPolicySurvivesReload(t *testing.T) {
 	dir, trust := t.TempDir(), t.TempDir()
 	_, err := pinnedtls.GenerateCommand([]string{"--generate-tls-key", "--tls-key-output-dir=" + dir, "--tls-key-name=identity", "--tls-key-role=server"}, "server", io.Discard)

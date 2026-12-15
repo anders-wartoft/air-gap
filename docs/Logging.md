@@ -198,7 +198,7 @@ of:
   records;
 - the `airgap-log-checkpoint-v1` signed-checkpoint encoding;
 - the Version 1 integrity attributes listed below; and
-- optional Ed25519 signatures over the checkpoint hash.
+- optional Ed25519 or ML-DSA-65 signatures over the checkpoint hash.
 
 Version 1 is identified cryptographically by its domain-separation strings and
 the literal `v1` in the signed checkpoint statement. A verifier must reject an
@@ -226,7 +226,7 @@ must never reinterpret a Version 1 record using another version's rules.
 |---|---|---|---|
 | hash | *PREFIX*_LOG_HASH | none | `none`, `SHA256`, `SHA384`, `SHA512`, `SHA3-256`, `SHA3-384`, `SHA3-512` |
 | hash-chain | *PREFIX*_LOG_HASH_CHAIN | 0 | Records per anchor. `0` disables chaining |
-| log-signing-cert | *PREFIX*_LOG_SIGNING_CERT | none | PEM certificate for the dedicated Ed25519 log-signing key |
+| log-signing-cert | *PREFIX*_LOG_SIGNING_CERT | none | PEM certificate for a dedicated Ed25519 or ML-DSA-65 log-signing key |
 | log-signing-key | *PREFIX*_LOG_SIGNING_KEY | none | PEM PKCS#8 private key matching `log-signing-cert` |
 | log-signer-id | *PREFIX*_LOG_SIGNER_ID | certificate URI SAN | Stable machine or signing-service identity |
 | log-signing-eku | *PREFIX*_LOG_SIGNING_EKU | none | Optional custom EKU OID required on the certificate |
@@ -243,7 +243,9 @@ log-signer-id=urn:airgap:node:site-a:stream-017
 ```
 
 Signing is enabled only when both signing files are configured. The certificate
-must be a dedicated Ed25519 certificate with `digitalSignature` key usage.
+must be a dedicated Ed25519 or ML-DSA-65 certificate with `digitalSignature`
+key usage. The certificate key selects the signature algorithm; existing
+Ed25519 configurations remain supported.
 `log-signing-eku` can require an organization-specific extended-key-usage OID.
 Exactly one URI SAN is required. If `log-signer-id` is omitted, that URI is
 used as the signer identity; if it is configured, it must exactly match the
@@ -258,7 +260,7 @@ OTLP semantic layout but does not yet emit hash-chain or signature attributes.
 The service does not need to issue its own certificate. An organization CA can
 issue an Ed25519 leaf certificate with `digitalSignature`, exactly one URI SAN
 for the signer identity, and the optional EKU required by local policy. A
-typical CA request starts with a locally generated PKCS#8 key and CSR:
+typical Ed25519 CA request starts with a locally generated PKCS#8 key and CSR:
 
 ```sh
 openssl genpkey -algorithm ED25519 -out log-signing.key
@@ -269,6 +271,12 @@ openssl req -new \
   -addext 'subjectAltName=URI:urn:airgap:node:site-a:stream-017' \
   -addext 'keyUsage=digitalSignature'
 ```
+
+For ML-DSA-65, generate a matching PKCS#8 key and certificate using a CA and
+tooling that support ML-DSA-65. Install updated verifiers before switching:
+older verifiers only understand Ed25519. A classical CA signature or
+classically signed key-rotation announcement remains classically authenticated,
+even when the new log key uses ML-DSA.
 
 After the CA returns `log-signing.crt`, install the files with restrictive
 ownership and update the service configuration atomically:
@@ -583,8 +591,8 @@ the record shape is non-standard and any OTLP consumer can read it.
 | airgap.log.anchor.to | int | Last sequence number the anchor covers, which is the anchor itself. Anchor records only |
 | airgap.log.chain.length | int | Configured records per anchor. Anchor records only |
 | airgap.log.checkpoint.hash | string | Hash of the canonical signed checkpoint statement |
-| airgap.log.signature | string | Base64 Ed25519 signature over the checkpoint hash |
-| airgap.log.signature.alg | string | Signature algorithm, currently `Ed25519` |
+| airgap.log.signature | string | Base64 signature over the checkpoint hash |
+| airgap.log.signature.alg | string | `Ed25519` or `ML-DSA-65` |
 | airgap.log.signer.id | string | Configured or certificate-derived signer identity |
 | airgap.log.key.id | string | `sha256:` fingerprint of DER SubjectPublicKeyInfo |
 | airgap.log.certificate.serial | string | Signing certificate serial number |
@@ -870,7 +878,7 @@ an anchor proves that, which is the subject of the next section.
 
 ### Version 1 signed checkpoints
 
-Dedicated certificate loading and Ed25519 signatures on Version 1 anchor
+Dedicated certificate loading and Ed25519 or ML-DSA-65 signatures on Version 1 anchor
 records are implemented. The body hash covers only the body, while every
 Version 1 chain step additionally binds `timeUnixNano`, `severityNumber`, and
 `severityText`. A signed anchor therefore proves the body, original event
@@ -912,13 +920,17 @@ inside the signed bytes, altering the attribute cannot persuade a verifier to
 apply different rules undetected: the checkpoint hash, and therefore the
 signature, no longer matches.
 
-The configured hash algorithm hashes this statement. Ed25519 signs the raw
-checkpoint-hash bytes:
+The configured hash algorithm hashes this statement. The selected algorithm
+signs the raw checkpoint-hash bytes:
 
 ```text
 checkpointHash = H(checkpointStatementV1)
-signature      = Ed25519.sign(privateKey, checkpointHash)
+signature      = Sign(privateKey, checkpointHash)
 ```
+
+The signature does not strengthen the hash chain against hash collisions.
+For ML-DSA deployments, use `SHA384`, `SHA512`, `SHA3-384` or `SHA3-512`
+when a larger collision-security margin is desired.
 
 ### Public Version 1 test vector
 
@@ -1253,7 +1265,7 @@ python3 tests/env/verify_integrity_report.py \
 ```
 
 The pinned `cryptography` and `pyOpenSSL` dependencies perform public-key
-parsing, PKIX CA-path validation at the event time, and Ed25519 verification
+parsing, PKIX CA-path validation at the event time, and Ed25519 or ML-DSA-65 verification
 inside the Python process. The report script does not create temporary key
 files or invoke the `openssl` executable.
 
@@ -1399,7 +1411,7 @@ jq -r '.hits.hits[]._source["event.original"]' \
    implemented Version 1 anchor format:
 
 ```sh
-python3 -m pip install cryptography
+python3 -m pip install -r tests/env/requirements-integrity-report.txt
 python3 tests/env/verify_signed_anchor.py window.ndjson trusted-log-keys.json
 ```
 

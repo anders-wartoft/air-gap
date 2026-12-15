@@ -50,8 +50,9 @@ Responses return on the same TLS connection. A dedicated old-key TLS connection
 avoids races between application traffic and control responses.
 
 Rotation IDs are SHA-256 of domain-separated old/new SPKI fingerprints,
-stable across retries. The request supplies new DER SPKI (Base64), peer,
-nonce, and ECDSA P-256 ASN.1 signature (Base64). Signed bytes are Go JSON
+stable across retries. The request supplies new DER SPKI (Base64), peer, nonce, and a signature
+(Base64). P-256 keys use ECDSA ASN.1 signatures; ML-DSA-65 keys use ML-DSA
+signatures. The key type is determined by the supplied SPKI. Signed bytes are Go JSON
 encoding of the fixed wire struct in declared field order with signature
 empty, prefixed with `airgap/pinned-rotation/v1\n`. The signature covers all
 other fields. TLS authenticates the old key; signature proves the new key.
@@ -62,6 +63,10 @@ JSON field order for signing is `version`, `kind`, `id`, `old`, `new`,
 `version` is integer 1, all others are strings, and `proof` is empty when
 signing. JSON string escaping uses `encoding/json.Marshal`, including its
 HTML escaping. No independent remote permission field exists.
+The SHA-256 digest of these bytes is signed. An ML-DSA old identity cannot
+authorize a classical replacement. A classical old identity can authorize an
+ML-DSA replacement, but that transition is authenticated by the classical
+old identity. The ML-DSA extension is not independently security-reviewed.
 `id` is lowercase hex SHA-256 of
 `airgap/pinned-rotation/id/v1\n<old>\n<new>`.
 `old`/`new` use canonical `SHA256:` padded Base64 SPKI fingerprints.

@@ -17,6 +17,10 @@ For resend of lost events that gap-detection identifies, a back channel must be 
 
 1. **Clone and build:**
 
+The Go components require Go 1.27.0 or later and suggest Go 1.27.3. With
+`GOTOOLCHAIN=auto`, Go 1.21 and later can download the suggested toolchain if
+it is not already available; offline builds need it installed beforehand.
+
 ```bash
 git clone https://github.com/anders-wartoft/air-gap.git
 cd air-gap
@@ -890,6 +894,18 @@ compatibility, for example that downstream accepts the fragment count and
 key-exchange size upstream can produce, and that dedup's `RAW_TOPICS` cover
 the topics downstream writes. It asks again for any setting that fails a
 check.
+
+The tool warns, but still writes the selected values, when configured
+post-quantum key-exchange profiles differ between Kafka, TCP or UDP, or when
+TCP ML-DSA peer requirements differ. Such differences may be intentional for
+testing, but mismatched peers may not communicate. Two cases are errors that
+must be fixed before writing: a `udpAuthCryptoProfile` that differs between
+upstream, resend and downstream (classical and hybrid UDP cannot communicate;
+loaded configurations that disagree must choose one profile explicitly), and
+dedup `AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY=true` combined with an explicitly
+disabled individual PQ policy, which dedup refuses at startup. Checks use
+the configuration files, not runtime environment overrides, broker policies
+or certificate contents.
 
 After shared questions, component questions follow the order upstream, resend,
 downstream, create, and dedup. If configuration or saved-file validation fails,

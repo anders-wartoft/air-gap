@@ -29,6 +29,11 @@ except ImportError as exc:
         "tests/env/requirements-integrity-report.txt"
     ) from exc
 
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+except ImportError:
+    mldsa = None
+
 SUPPORTED_VERSIONS = {"v1"}
 CHAIN_DOMAINS = {"v1": b"airgap-log-chain-v1"}
 HASH_ALGORITHMS = {
@@ -234,20 +239,34 @@ def load_credentials(path: str) -> Dict[str, Any]:
     )
 
 
-def load_ed25519_public_key(public_key_pem: str) -> ed25519.Ed25519PublicKey:
+def signing_key_algorithm(public_key: Any) -> str:
+    if isinstance(public_key, ed25519.Ed25519PublicKey):
+        return "Ed25519"
+    if mldsa is not None and isinstance(public_key, mldsa.MLDSA65PublicKey):
+        return "ML-DSA-65"
+    raise VerificationFailure("signing public key must use Ed25519 or ML-DSA-65")
+
+
+def load_signing_public_key(public_key_pem: str) -> Any:
     try:
         public_key = serialization.load_pem_public_key(
             public_key_pem.encode("utf-8")
         )
     except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
         raise VerificationFailure(f"invalid trusted public key: {exc}") from exc
+    signing_key_algorithm(public_key)
+    return public_key
+
+
+def load_ed25519_public_key(public_key_pem: str) -> ed25519.Ed25519PublicKey:
+    public_key = load_signing_public_key(public_key_pem)
     if not isinstance(public_key, ed25519.Ed25519PublicKey):
         raise VerificationFailure("trusted public key is not Ed25519")
     return public_key
 
 
 def public_key_der(public_key_pem: str) -> bytes:
-    return load_ed25519_public_key(public_key_pem).public_bytes(
+    return load_signing_public_key(public_key_pem).public_bytes(
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
@@ -274,10 +293,12 @@ def load_trust_registry(path: str) -> Dict[str, TrustedKey]:
         public_key_pem = str(entry.get("public_key_pem", ""))
         if entry.get("status") not in {"active", "retired"}:
             raise VerificationFailure(f"trusted key {key_id!r} is not active or retired")
-        if algorithm != "Ed25519":
-            raise VerificationFailure(f"trusted key {key_id!r} is not Ed25519")
         if not key_id or not signer_id or not public_key_pem:
             raise VerificationFailure("trust registry key entry is incomplete")
+        if algorithm == "ML-DSA-65" and mldsa is None:
+            raise VerificationFailure("ML-DSA-65 verification requires a newer cryptography package")
+        if signing_key_algorithm(load_signing_public_key(public_key_pem)) != algorithm:
+            raise VerificationFailure(f"trusted key {key_id!r} does not match algorithm {algorithm!r}")
         if public_key_id(public_key_pem) != key_id:
             raise VerificationFailure(
                 f"trusted key ID does not match its public key: {key_id}"
@@ -401,8 +422,7 @@ def certificate_public_key(
             "announced signing certificate does not allow digitalSignature"
         )
     public_key = certificate.public_key()
-    if not isinstance(public_key, ed25519.Ed25519PublicKey):
-        raise VerificationFailure("announced signing certificate is not Ed25519")
+    signing_key_algorithm(public_key)
     public_key_pem = public_key.public_bytes(
         serialization.Encoding.PEM,
         serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -795,10 +815,12 @@ def build_checkpoint_statement(result: EventResult) -> bytes:
     version, _ = declared_version(attrs)
     algorithm = str(value_of(attrs, "airgap.log.hash.alg"))
     signature_algorithm = str(value_of(attrs, "airgap.log.signature.alg"))
-    if signature_algorithm != "Ed25519":
+    if signature_algorithm not in {"Ed25519", "ML-DSA-65"}:
         raise VerificationFailure(
             f"unsupported signature algorithm: {signature_algorithm}"
         )
+    if signature_algorithm == "ML-DSA-65" and mldsa is None:
+        raise VerificationFailure("ML-DSA-65 verification requires a newer cryptography package")
     statement = b"airgap-log-checkpoint-v1\x00"
     statement += frame_text(version)
     statement += frame_text(algorithm)
@@ -842,7 +864,16 @@ def verify_checkpoint_signature(result: EventResult, trusted: TrustedKey) -> Non
         )
     except ValueError as exc:
         raise VerificationFailure("airgap.log.signature is not valid Base64") from exc
-    verify_ed25519(trusted.public_key_pem, checkpoint, signature)
+    public_key = load_signing_public_key(trusted.public_key_pem)
+    signature_algorithm = str(value_of(attrs, "airgap.log.signature.alg"))
+    if signing_key_algorithm(public_key) != signature_algorithm:
+        raise VerificationFailure("checkpoint signature algorithm does not match trusted key")
+    try:
+        public_key.verify(signature, checkpoint)
+    except InvalidSignature as exc:
+        raise VerificationFailure(f"{signature_algorithm} signature verification failed") from exc
+    except UnsupportedAlgorithm as exc:
+        raise VerificationFailure(f"{signature_algorithm} verification is unavailable: {exc}") from exc
 
 
 def verify_signature(
@@ -896,7 +927,7 @@ def verify_signature(
                     f"{event_time.isoformat()}"
                 )
         verify_checkpoint_signature(result, trusted)
-        result.check("signature", True, "verified (Ed25519)")
+        result.check("signature", True, f"verified ({value_of(attributes, 'airgap.log.signature.alg')})")
         if (
             trusted.certificate_not_after is not None
             and datetime.now(timezone.utc) > trusted.certificate_not_after

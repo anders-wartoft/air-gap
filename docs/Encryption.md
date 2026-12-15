@@ -45,12 +45,31 @@ still provide classical authentication, not post-quantum authentication.
 This setting does not affect Kafka TLS or UDP; verify each deployment and peer
 independently.
 
+### ML-DSA peer authentication
+
+Go 1.27 supports ML-DSA TLS 1.3 certificates in CA mode. Provision ML-DSA
+leaf certificates and PKCS#8 keys using compatible CA tooling. To require the
+downstream leaf to use ML-DSA, set `tcpTLSRequireMLDSAPeer=true` on upstream.
+To require the upstream leaf to use ML-DSA, set the same option on downstream,
+configure `tcpTLSClientAuth=require` and `tcpTLSCAFile`, and provide an upstream
+client certificate and key. The equivalent environment variables are
+`AIRGAP_UPSTREAM_TCP_TLS_REQUIRE_MLDSA_PEER` and
+`AIRGAP_DOWNSTREAM_TCP_TLS_REQUIRE_MLDSA_PEER`. The default is `false`.
+
+The policy rejects missing or classical peer certificates and preserves normal
+CA verification. It requires TLS 1.3 and CA mode; pinned TLS cannot use this
+setting, but can use explicitly provisioned ML-DSA-65 pins as described below. Enable
+`tcpTLSRequireHybridKeyExchange=true` separately to require hybrid key
+exchange. A classical CA can issue the ML-DSA leaf, but the CA chain remains
+classically authenticated; this is not fully post-quantum authentication.
+Test actual CA and peer interoperability before deployment.
+
 ### Pinned Public-Key TLS (initial implementation)
 
 Set `tcpTLSAuthMode=pinned` to authorize exact peer public keys without a CA.
 The default remains `ca`; the certificate instructions below describe that
-existing mode. Pinned mode requires mutual authentication, ECDSA P-256
-identity keys, and TLS 1.3. Public pins are SHA-256 fingerprints of DER SPKI,
+existing mode. Pinned mode requires mutual authentication, ECDSA P-256 or
+ML-DSA-65 identity keys, and TLS 1.3. Public pins are SHA-256 fingerprints of DER SPKI,
 not hashes of certificate files. TLS proves possession of the private key;
 copying a public key or certificate alone cannot authenticate a peer.
 
@@ -71,6 +90,14 @@ and `receiver-2`. Each set produces `.key` (unencrypted PKCS#8 PEM, mode
 fingerprints and, when requested, trust-entry paths; it never prints private
 key material. Names contain 1-64 ASCII letters/digits, dots, underscores, or
 hyphens, and cannot start with a dot.
+
+To generate an ML-DSA-65 identity, add `--tls-key-algorithm=mldsa65` to the
+generation command. The default is `p256`. Both peers need a compatible
+implementation; older Airgap versions reject ML-DSA pins. Provision only
+ML-DSA pins when classical peer authentication must not be accepted, and
+enable `tcpTLSRequireHybridKeyExchange` separately on both peers. A mixed
+trust directory also authorizes its classical pins. This profile and the
+extended rotation protocol have not had an independent security review.
 
 Numbering automatically continues after the highest existing matching
 keyset file in either output directory. Run the command again with the same
@@ -342,6 +369,8 @@ For exact wire fields, file formats, limits, recovery/reconciliation rules,
 and environment/CLI names see [PinnedRotation.md](./PinnedRotation.md).
 Old-key compromise can authorize its replacement under automatic policy;
 this is not independent compromise recovery. Retire old pins explicitly.
+An ML-DSA identity cannot automatically authorize a classical replacement.
+Classical-to-ML-DSA rotation is still authenticated by the old classical key.
 
 **Current limitations:** Trust-entry expiry, measured performance acceptance,
 and the exhaustive crash/fault/logging/concurrency matrix remain pending.

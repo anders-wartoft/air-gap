@@ -85,6 +85,7 @@ func calibrateHelper(ctx context.Context, args []string, diagnostics io.Writer) 
 	conf = checkConfiguration(conf)
 	config = conf
 	kafka.SetRequireHybridKeyExchange(conf.kafkaTLSRequireHybridKeyExchange, conf.certFile != "" && conf.keyFile != "" && conf.caFile != "")
+	kafka.SetRequireMLDSAPeer(conf.kafkaTLSRequireMLDSAPeer)
 	logConfiguration(conf)
 	if conf.certFile != "" || conf.keyFile != "" || conf.caFile != "" {
 		if _, err := kafka.SetTLSConfigParameters(conf.certFile, conf.keyFile, conf.caFile, conf.keyPasswordFile); err != nil {

@@ -201,6 +201,7 @@ type TCPAdapter struct {
 	tlsKeyPasswordFile          string
 	tlsCipherSuites             string
 	tlsRequireHybridKeyExchange bool
+	tlsRequireMLDSAPeer         bool
 	tlsServerCNRegex            string
 }
 
@@ -481,13 +482,14 @@ func newTCPAdapter(address string, tlsConfig *tls.Config, manager *pinnedtls.Man
 
 // SetTLSReloadParams stores the TLS configuration parameters so the certificate
 // can be reloaded on SIGHUP without restarting the process.
-func (t *TCPAdapter) SetTLSReloadParams(caFile, certFile, keyFile, keyPasswordFile, cipherSuites, serverCNRegex string, requireHybrid bool) {
+func (t *TCPAdapter) SetTLSReloadParams(caFile, certFile, keyFile, keyPasswordFile, cipherSuites, serverCNRegex string, requireHybrid, requireMLDSA bool) {
 	t.tlsCAFile = caFile
 	t.tlsCertFile = certFile
 	t.tlsKeyFile = keyFile
 	t.tlsKeyPasswordFile = keyPasswordFile
 	t.tlsCipherSuites = cipherSuites
 	t.tlsRequireHybridKeyExchange = requireHybrid
+	t.tlsRequireMLDSAPeer = requireMLDSA
 	t.tlsServerCNRegex = serverCNRegex
 }
 
@@ -572,6 +574,9 @@ func (t *TCPAdapter) ReloadTLSConfig() error {
 	}
 	if t.tlsRequireHybridKeyExchange {
 		tlspolicy.RequireHybridKeyExchange(newCfg)
+	}
+	if t.tlsRequireMLDSAPeer {
+		tlspolicy.RequireMLDSAPeer(newCfg)
 	}
 	Logger.Debug(reload, "[TLS upstream] ReloadTLSConfig: new TLS config built successfully")
 

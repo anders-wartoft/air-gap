@@ -2,9 +2,9 @@
 # Go Binary Builds
 # ============================================================================
 
-.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps airgap-cert-subject airgap-configure FORCE
+.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps airgap-cert-subject airgap-configure airgap-udp-hybrid-keygen FORCE
 
-GO_BINARIES := upstream downstream create resend gaps airgap-cert-subject airgap-configure
+GO_BINARIES := upstream downstream create resend gaps airgap-cert-subject airgap-configure airgap-udp-hybrid-keygen
 GO_BUILD_DIR := $(LINUX_AMD64_DIR)
 
 # Increment build number once per build
@@ -31,6 +31,7 @@ build-go-linux-arm64: .build-number-incremented src/version/version.go
 	@GOOS=linux GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(LINUX_ARM64_DIR)/gaps ./src/cmd/gaps
 	@GOOS=linux GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(LINUX_ARM64_DIR)/airgap-cert-subject ./src/cmd/airgap-cert-subject
 	@GOOS=linux GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(LINUX_ARM64_DIR)/airgap-configure ./src/cmd/airgap-configure
+	@GOOS=linux GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(LINUX_ARM64_DIR)/airgap-udp-hybrid-keygen ./src/cmd/airgap-udp-hybrid-keygen
 	@echo "✅ Go binaries built (Linux ARM64)"
 
 build-go-mac-arm64: .build-number-incremented src/version/version.go
@@ -43,6 +44,7 @@ build-go-mac-arm64: .build-number-incremented src/version/version.go
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/gaps ./src/cmd/gaps
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/airgap-cert-subject ./src/cmd/airgap-cert-subject
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/airgap-configure ./src/cmd/airgap-configure
+	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/airgap-udp-hybrid-keygen ./src/cmd/airgap-udp-hybrid-keygen
 	@echo "✅ Go binaries built (macOS ARM64)"
 
 # Generate version file
@@ -111,3 +113,10 @@ airgap-configure: src/version/version.go .build-number-incremented
 		-ldflags '$(BUILD_LDFLAGS)' \
 		-o $(GO_BUILD_DIR)/airgap-configure \
 		./src/cmd/airgap-configure
+
+airgap-udp-hybrid-keygen: src/version/version.go .build-number-incremented
+	@mkdir -p $(GO_BUILD_DIR)
+	GOOS=$(GOOS) GOARCH=$(GOARCH) go build \
+		-ldflags '$(BUILD_LDFLAGS)' \
+		-o $(GO_BUILD_DIR)/airgap-udp-hybrid-keygen \
+		./src/cmd/airgap-udp-hybrid-keygen

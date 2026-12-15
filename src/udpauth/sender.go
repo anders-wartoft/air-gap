@@ -31,6 +31,7 @@ type ReportFunc func(Severity, Category, string)
 // SenderConfig configures an authenticated sender (upstream or resend).
 type SenderConfig struct {
 	EncryptionOnly          bool
+	HybridExperimental      bool
 	RecipientPublicKeyFile  string
 	SenderDN                DN
 	RecipientDN             DN
@@ -53,6 +54,10 @@ type SenderConfig struct {
 
 func (c *SenderConfig) validate() error {
 	switch {
+	case c.HybridExperimental && c.RecipientPublicKeyFile == "":
+		return errors.New("hybrid-experimental requires a recipient public key file")
+	case c.HybridExperimental && !c.EncryptionOnly && c.SenderMaxExpired != 0:
+		return errors.New("hybrid-experimental does not allow expired sender certificates")
 	case !c.EncryptionOnly && c.SenderDN.IsZero():
 		return errors.New("sender DN is required")
 	case c.RecipientPublicKeyFile == "" && c.RecipientDN.IsZero():
@@ -75,7 +80,7 @@ func (c *SenderConfig) validate() error {
 		return fmt.Errorf("bytes per key must be between 1 and %d", uint64(DefaultMaxBytesPerKey))
 	case c.MaxExchangeBytes <= 0 || c.MaxExchangeFragments <= 0 || c.MaxExchangeFragments > 65535:
 		return errors.New("exchange limits must be positive")
-	case c.PayloadSize < DataOverhead+1 || c.PayloadSize < ExchangeFragmentHeaderSize+1 || c.PayloadSize < StatusHeaderSize+1:
+	case c.PayloadSize < DataOverhead+1 || c.PayloadSize < ExchangeFragmentHeaderSize+sha256.Size+1 || c.PayloadSize < StatusHeaderSize+1:
 		return fmt.Errorf("payload size %d is too small for authenticated UDP", c.PayloadSize)
 	}
 	return nil
@@ -142,6 +147,9 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 		return nil, err
 	}
 	s := &Sender{cfg: cfg}
+	if cfg.HybridExperimental {
+		cfg.Report(SeverityWarning, CategorySecurity, "hybrid UDP is experimental and has not been security-reviewed; do not use for production")
+	}
 	s.Reload()
 	return s, nil
 }
@@ -152,10 +160,20 @@ func (s *Sender) Reload() error {
 	var idWarn, rWarn []string
 	var idErr, rErr error
 	if !s.cfg.EncryptionOnly {
-		ids, idWarn, idErr = loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
+		if s.cfg.HybridExperimental {
+			ids, idWarn, idErr = loadPQIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
+		} else {
+			ids, idWarn, idErr = loadIdentities(s.cfg.IdentityDir, s.cfg.SenderDN, s.cfg.IdentityKeyPasswordFile)
+		}
 	}
 	var recips []candidate
-	if s.cfg.RecipientPublicKeyFile != "" {
+	if s.cfg.HybridExperimental {
+		pub, err := loadPQPublic(s.cfg.RecipientPublicKeyFile)
+		rErr = err
+		if err == nil {
+			recips = []candidate{{fp: pqFingerprint(pub), hybridPublic: pub, path: s.cfg.RecipientPublicKeyFile}}
+		}
+	} else if s.cfg.RecipientPublicKeyFile != "" {
 		var pub *ecdsa.PublicKey
 		var fp [32]byte
 		pub, fp, rErr = loadRawPublicKey(s.cfg.RecipientPublicKeyFile)
@@ -235,7 +253,7 @@ func (s *Sender) permittedLocked(k *sendKey, now time.Time) bool {
 		}
 	}
 	for _, c := range s.recipients {
-		if c.fp == k.recipFP && (c.rawPublic != nil || (!now.Before(c.chain[0].NotBefore) && expiryAllowed(c.chain[0].NotAfter, now, s.cfg.RecipientMaxExpired))) {
+		if c.fp == k.recipFP && (c.rawPublic != nil || c.hybridPublic != nil || (!now.Before(c.chain[0].NotBefore) && expiryAllowed(c.chain[0].NotAfter, now, s.cfg.RecipientMaxExpired))) {
 			rOK = true
 		}
 	}
@@ -300,14 +318,32 @@ func (s *Sender) needNextLocked(now time.Time, desiredS, desiredR [32]byte) bool
 	if k == nil || k.senderFP != desiredS || k.recipFP != desiredR {
 		return true
 	}
-	start := k.expires.Add(-2 * s.cfg.Preannounce)
-	if start.Before(k.created) {
-		start = k.created
-	}
-	if !now.Before(start) {
+	window := 2 * s.cfg.Preannounce
+	if !now.Before(k.expires.Add(-window)) {
 		return true
 	}
-	return k.counter*4 >= k.maxDgrams*3 || k.bytes >= k.maxBytes/4*3
+	if k.counter*4 >= k.maxDgrams*3 || k.bytes >= k.maxBytes/4*3 {
+		return true
+	}
+	elapsed := now.Sub(k.created)
+	datagramsLeft := estimatedUsageTime(k.counter, k.maxDgrams, elapsed)
+	bytesLeft := estimatedUsageTime(k.bytes, k.maxBytes, elapsed)
+	return min(datagramsLeft, bytesLeft) <= window
+}
+
+func estimatedUsageTime(used, limit uint64, elapsed time.Duration) time.Duration {
+	const maxDuration = time.Duration(1<<63 - 1)
+	if used == 0 || elapsed <= 0 {
+		return maxDuration
+	}
+	if used >= limit {
+		return 0
+	}
+	estimate := float64(elapsed) * float64(limit-used) / float64(used)
+	if estimate >= float64(maxDuration) {
+		return maxDuration
+	}
+	return time.Duration(estimate)
 }
 
 func randomID() [16]byte {
@@ -334,80 +370,115 @@ func (s *Sender) buildKeyLocked(id [16]byte, sel selection, now time.Time) (*sen
 	if _, err := rand.Read(traffic); err != nil {
 		return nil, err
 	}
-	var pkR []byte
-	var err error
-	if sel.recip.rawPublic != nil {
-		key, keyErr := sel.recip.rawPublic.ECDH()
-		err = keyErr
-		if err == nil {
-			pkR = key.Bytes()
-		}
-	} else {
-		pkR, err = ecdhPublic(sel.recip.chain[0])
-	}
-	if err != nil {
-		return nil, err
-	}
-	kem, _, _ := Suite.Params()
-	pk, err := kem.Scheme().UnmarshalBinaryPublicKey(pkR)
-	if err != nil {
-		return nil, err
-	}
-	info := hpkeInfo
+	var m []byte
 	packetType := byte(PacketExchange)
 	if s.cfg.EncryptionOnly {
-		info = hpkeBaseInfo
 		packetType = PacketBaseExchange
 	}
-	hs, err := Suite.NewSender(pk, info)
-	if err != nil {
-		return nil, err
-	}
-	var enc []byte
-	var sealer hpke.Sealer
-	if s.cfg.EncryptionOnly {
-		enc, sealer, err = hs.Setup(rand.Reader)
+	if s.cfg.HybridExperimental {
+		var err error
+		m, err = s.buildPQExchange(id, sel, created, expires, traffic, packetType)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		skS, keyErr := ecdhPrivate(sel.identity.Key)
-		if keyErr != nil {
-			return nil, keyErr
+		var pkR []byte
+		var err error
+		if sel.recip.rawPublic != nil {
+			key, keyErr := sel.recip.rawPublic.ECDH()
+			err = keyErr
+			if err == nil {
+				pkR = key.Bytes()
+			}
+		} else {
+			pkR, err = ecdhPublic(sel.recip.chain[0])
 		}
-		sk, keyErr := kem.Scheme().UnmarshalBinaryPrivateKey(skS)
-		if keyErr != nil {
-			return nil, keyErr
+		if err != nil {
+			return nil, err
 		}
-		enc, sealer, err = hs.SetupAuth(rand.Reader, sk)
-	}
-	if err != nil {
-		return nil, err
-	}
-	ex := Exchange{KeyID: id, RecipientFP: sel.recip.fp, Created: uint64(created.Unix()), Expires: uint64(expires.Unix()), Enc: enc, Ciphertext: make([]byte, exchangeCTSize)}
-	if sel.identity != nil {
-		for _, c := range sel.identity.Chain {
-			ex.Certs = append(ex.Certs, c.Raw)
+		kem, _, _ := Suite.Params()
+		pk, err := kem.Scheme().UnmarshalBinaryPublicKey(pkR)
+		if err != nil {
+			return nil, err
 		}
+		info := hpkeInfo
+		if s.cfg.EncryptionOnly {
+			info = hpkeBaseInfo
+		}
+		hs, err := Suite.NewSender(pk, info)
+		if err != nil {
+			return nil, err
+		}
+		var enc []byte
+		var sealer hpke.Sealer
+		if s.cfg.EncryptionOnly {
+			enc, sealer, err = hs.Setup(rand.Reader)
+		} else {
+			skS, keyErr := ecdhPrivate(sel.identity.Key)
+			if keyErr != nil {
+				return nil, keyErr
+			}
+			sk, keyErr := kem.Scheme().UnmarshalBinaryPrivateKey(skS)
+			if keyErr != nil {
+				return nil, keyErr
+			}
+			enc, sealer, err = hs.SetupAuth(rand.Reader, sk)
+		}
+		if err != nil {
+			return nil, err
+		}
+		ex := Exchange{KeyID: id, RecipientFP: sel.recip.fp, Created: uint64(created.Unix()), Expires: uint64(expires.Unix()), Enc: enc, Ciphertext: make([]byte, exchangeCTSize)}
+		if sel.identity != nil {
+			for _, c := range sel.identity.Chain {
+				ex.Certs = append(ex.Certs, c.Raw)
+			}
+		}
+		m = ex.Marshal()
+		ct, err := sealer.Seal(traffic, exchangeAADFor(packetType, m))
+		if err != nil {
+			return nil, err
+		}
+		copy(m[len(m)-exchangeCTSize:], ct)
 	}
-	m := ex.Marshal()
-	ct, err := sealer.Seal(traffic, exchangeAADFor(packetType, m))
-	if err != nil {
-		return nil, err
-	}
-	copy(m[len(m)-exchangeCTSize:], ct)
 	if len(m) > s.cfg.MaxExchangeBytes {
 		return nil, fmt.Errorf("key exchange of %d bytes exceeds udpAuthMaxExchangeBytes %d", len(m), s.cfg.MaxExchangeBytes)
 	}
-	per := s.cfg.PayloadSize - ExchangeFragmentHeaderSize
-	count := (len(m) + per - 1) / per
-	if count > s.cfg.MaxExchangeFragments {
-		return nil, fmt.Errorf("key exchange needs %d fragments, above udpAuthMaxExchangeFragments %d", count, s.cfg.MaxExchangeFragments)
+	count := 1
+	var per int
+	for {
+		if count > s.cfg.MaxExchangeFragments || count > 0xffff {
+			return nil, fmt.Errorf("key exchange needs %d fragments, above udpAuthMaxExchangeFragments %d", count, s.cfg.MaxExchangeFragments)
+		}
+		per = s.cfg.PayloadSize - ExchangeFragmentHeaderSize - exchangeMerkleDepth(uint16(count))*sha256.Size
+		if per < 1 {
+			return nil, fmt.Errorf("payload size %d cannot fit a key-exchange fragment and its Merkle proof", s.cfg.PayloadSize)
+		}
+		needed := (len(m) + per - 1) / per
+		if needed == count {
+			break
+		}
+		count = needed
 	}
-	var frags [][]byte
+	chunks := make([][]byte, count)
 	for i := 0; i < count; i++ {
 		end := (i + 1) * per
 		if end > len(m) {
 			end = len(m)
 		}
-		frags = append(frags, encodeExchangeFragment(packetType, id, uint16(i), uint16(count), m[i*per:end]))
+		chunks[i] = m[i*per : end]
+	}
+	root, proofs, err := buildExchangeMerkle(chunks)
+	if err != nil {
+		return nil, err
+	}
+	version := byte(ExchangeVersion)
+	if s.cfg.HybridExperimental {
+		version = HybridExchangeVersion
+	}
+	var frags [][]byte
+	for i := range chunks {
+		frag := encodeExchangeFragment(packetType, version, id, root, uint16(i), uint16(count), proofs[i], chunks[i])
+		frags = append(frags, frag)
 	}
 	block, err := aes.NewCipher(traffic)
 	if err != nil {
@@ -483,7 +554,7 @@ func (s *Sender) Encode(id string, payload []byte, compressed bool) ([][]byte, e
 	}
 	s.mu.Lock()
 	now := s.cfg.Now()
-	if s.cfg.EncryptionOnly {
+	if s.cfg.EncryptionOnly || s.cfg.HybridExperimental {
 		s.retireLocked(now)
 	}
 	k := s.current
@@ -492,7 +563,8 @@ func (s *Sender) Encode(id string, payload []byte, compressed bool) ([][]byte, e
 		return nil, ErrNotReady
 	}
 	if !k.fits(now, uint64(n), total) {
-		if s.next != nil && s.next.fits(now, uint64(n), total) && !s.next.firstSent.IsZero() {
+		if s.next != nil && s.next.fits(now, uint64(n), total) && !s.next.firstSent.IsZero() &&
+			now.Sub(s.next.firstSent) >= s.cfg.Preannounce {
 			s.current, s.next = s.next, nil
 			k = s.current
 		} else {
@@ -523,9 +595,10 @@ func (s *Sender) Encode(id string, payload []byte, compressed bool) ([][]byte, e
 		pt = append(pt, frag...)
 		counter := base + uint32(i)
 		hdr := EncodeDataHeader(k.id, counter, uint16(i), uint16(n), uint16(len(pt)+TagSize))
+		if s.cfg.HybridExperimental {
+			hdr[4] = pqVersion
+		}
 		out[i] = k.aead.Seal(hdr, dataNonce(counter), pt, append([]byte(nil), hdr...))
 	}
 	return out, nil
 }
-
-func exchangeHash(m []byte) [32]byte { return sha256.Sum256(m) }

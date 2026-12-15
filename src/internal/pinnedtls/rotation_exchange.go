@@ -1,7 +1,6 @@
 package pinnedtls
 
 import (
-	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -101,11 +100,7 @@ func RequestRotation(conn *tls.Conn, oldConfig *tls.Config, candidate *Snapshot)
 	request := challenge
 	request.Kind = "request"
 	request.Public = base64.StdEncoding.EncodeToString(candidate.config.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
-	key, ok := candidate.config.Certificates[0].PrivateKey.(*ecdsa.PrivateKey)
-	if !ok {
-		return begin.ID, fmt.Errorf("unsupported rotation private key")
-	}
-	if err := SignRotation(&request, key); err != nil {
+	if err := SignRotation(&request, candidate.config.Certificates[0].PrivateKey); err != nil {
 		return begin.ID, err
 	}
 	if err := WriteRotation(conn, request); err != nil {

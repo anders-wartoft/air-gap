@@ -83,6 +83,9 @@ func Check(v Values) []Issue {
 			if sh.Name == "gapTopic" {
 				name = "gap topic"
 			}
+			if sh.Name == "udpAuthCryptoProfile" {
+				name = "UDP crypto profile"
+			}
 			add(false, fmt.Sprintf("%s must be the same everywhere: %s", name, strings.Join(parts, ", ")), refs...)
 		}
 	}
@@ -122,8 +125,24 @@ func Check(v Values) []Issue {
 		}
 	}
 
+	udpProfilesMatch := true
+	profileSeen := false
+	profileHybrid := false
+	for _, name := range []string{"upstream", "downstream", "resend"} {
+		if !strings.EqualFold(v[name]["udpAuthEnabled"], "true") ||
+			!refActive(v, Ref{name, "udpAuthCryptoProfile"}) {
+			continue
+		}
+		hybrid := strings.EqualFold(v[name]["udpAuthCryptoProfile"], "hybrid-experimental")
+		if profileSeen && hybrid != profileHybrid {
+			udpProfilesMatch = false
+			break
+		}
+		profileSeen, profileHybrid = true, hybrid
+	}
 	receiver := Ref{"downstream", "udpAuthMaxExchangeBytes"}
-	if refActive(v, Ref{"downstream", "udpAuthEnabled"}) && strings.EqualFold(down["udpAuthEnabled"], "true") {
+	if udpProfilesMatch && refActive(v, Ref{"downstream", "udpAuthEnabled"}) &&
+		strings.EqualFold(down["udpAuthEnabled"], "true") {
 		limit, err := strconv.Atoi(down[receiver.Key])
 		for _, sender := range []string{"upstream", "resend"} {
 			r := Ref{sender, "udpAuthMaxExchangeBytes"}
@@ -137,7 +156,74 @@ func Check(v Values) []Issue {
 	}
 
 	issues = append(issues, checkDedupTopics(v)...)
+	issues = append(issues, checkPQConsistency(v)...)
 	return issues
+}
+
+func checkPQConsistency(v Values) []Issue {
+	type profile struct {
+		ref Ref
+		pq  bool
+	}
+	var profiles []profile
+	var issues []Issue
+	add := func(ref Ref, value bool) { profiles = append(profiles, profile{ref, value}) }
+	up, down := v["upstream"], v["downstream"]
+	if strings.EqualFold(up["transport"], "tcp") {
+		if strings.EqualFold(up["tcpTLSEnabled"], "true") {
+			add(Ref{"upstream", "tcpTLSRequireHybridKeyExchange"}, strings.EqualFold(up["tcpTLSRequireHybridKeyExchange"], "true"))
+		}
+		if down["tcpTLSCertFile"] != "" {
+			add(Ref{"downstream", "tcpTLSRequireHybridKeyExchange"}, strings.EqualFold(down["tcpTLSRequireHybridKeyExchange"], "true"))
+		}
+		if strings.EqualFold(up["tcpTLSEnabled"], "true") && down["tcpTLSCertFile"] != "" &&
+			refActive(v, Ref{"upstream", "tcpTLSRequireMLDSAPeer"}) && refActive(v, Ref{"downstream", "tcpTLSRequireMLDSAPeer"}) &&
+			!strings.EqualFold(up["tcpTLSRequireMLDSAPeer"], down["tcpTLSRequireMLDSAPeer"]) {
+			issues = append(issues, Issue{Warning: true, Refs: []Ref{{"upstream", "tcpTLSRequireMLDSAPeer"}, {"downstream", "tcpTLSRequireMLDSAPeer"}},
+				Message: "post-quantum authentication requirements differ between upstream and downstream TCP TLS; verify each peer's certificate"})
+		}
+	} else if strings.EqualFold(up["transport"], "udp") {
+		for _, name := range []string{"upstream", "downstream", "resend"} {
+			if strings.EqualFold(v[name]["udpAuthEnabled"], "true") && refActive(v, Ref{name, "udpAuthCryptoProfile"}) {
+				add(Ref{name, "udpAuthCryptoProfile"}, strings.EqualFold(v[name]["udpAuthCryptoProfile"], "hybrid-experimental"))
+			}
+		}
+	}
+	for _, name := range []string{"upstream", "downstream", "resend", "create"} {
+		if refActive(v, Ref{name, "kafkaTLSRequireHybridKeyExchange"}) && v[name]["caFile"] != "" {
+			add(Ref{name, "kafkaTLSRequireHybridKeyExchange"}, strings.EqualFold(v[name]["kafkaTLSRequireHybridKeyExchange"], "true"))
+		}
+	}
+	dedup := v["dedup"]
+	if strings.EqualFold(dedup["AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY"], "true") {
+		for _, key := range []string{"AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE", "AIRGAP_JAVA_KAFKA_REQUIRE_MLDSA_PEER"} {
+			if strings.EqualFold(dedup[key], "false") {
+				issues = append(issues, Issue{Refs: []Ref{{"dedup", key}, {"dedup", "AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY"}},
+					Message: "post-quantum dedup settings conflict: " + key + "=false while AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY=true; dedup refuses to start with this combination"})
+			}
+		}
+	}
+	if strings.EqualFold(dedup["KAFKA_SECURITY_PROTOCOL"], "SSL") || strings.EqualFold(dedup["KAFKA_SECURITY_PROTOCOL"], "SASL_SSL") {
+		pq := strings.EqualFold(dedup["AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY"], "true") ||
+			strings.EqualFold(dedup["AIRGAP_KAFKA_REQUIRE_HYBRID_KEY_EXCHANGE"], "true")
+		add(Ref{"dedup", "AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY"}, pq)
+	}
+	if len(profiles) < 2 {
+		return issues
+	}
+	var refs []Ref
+	var parts []string
+	different := false
+	for _, p := range profiles {
+		different = different || p.pq != profiles[0].pq
+		refs = append(refs, p.ref)
+		parts = append(parts, fmt.Sprintf("%s (PQ required/selected=%t)", p.ref, p.pq))
+	}
+	if !different {
+		return issues
+	}
+	return append(issues, Issue{Warning: true, Refs: refs, Message: "post-quantum key-exchange profiles differ across configured connections: " +
+		strings.Join(parts, ", ") + "; this may be intentional, but incompatible peers may not communicate"})
 }
 
 func translations(raw string) map[string]string {

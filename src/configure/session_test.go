@@ -530,6 +530,10 @@ func TestSessionGoBackReevaluatesConditionalQuestions(t *testing.T) {
 			if back {
 				return "", errGoBack
 			}
+		case "shared.udpAuthCryptoProfile":
+			if back {
+				return "", errGoBack
+			}
 		}
 		return s.ask(id, prompt)
 	}

@@ -1,0 +1,51 @@
+services:
+  kafka:
+    image: ${TC67_KAFKA_IMAGE:?TC67_KAFKA_IMAGE is required}
+    hostname: kafka
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: SSL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: SSL://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: SSL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,SSL:SSL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_SSL_KEYSTORE_FILENAME: broker.p12
+      KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: store-password
+      KAFKA_SSL_KEY_CREDENTIALS: store-password
+      KAFKA_SSL_CLIENT_AUTH: none
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/truststore.p12
+      KAFKA_SSL_TRUSTSTORE_PASSWORD: changeit
+      KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
+      KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.3
+      KAFKA_OPTS: -Djdk.tls.namedGroups=X25519MLKEM768
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
+      KAFKA_REST_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_REST_CLIENT_SECURITY_PROTOCOL: SSL
+      KAFKA_REST_CLIENT_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/truststore.p12
+      KAFKA_REST_CLIENT_SSL_TRUSTSTORE_PASSWORD: changeit
+      KAFKA_REST_CLIENT_SSL_TRUSTSTORE_TYPE: PKCS12
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}/certs:/etc/kafka/secrets:ro,z
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/9092'"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+  tests:
+    image: ${TC67_JDK_IMAGE:-eclipse-temurin:27-jdk}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      AIRGAP_TC67_RUN: "1"
+    volumes:
+      - ${TC_WORK:?TC_WORK is required}:/airgap/work:z
+    entrypoint: ["/airgap/work/pqkafka.test", "-test.v", "-test.timeout=300s"]

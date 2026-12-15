@@ -34,10 +34,54 @@ client-prefixed security overrides instead of falling back. Its hybrid
 handshake tests passed on JDK 27; JDK 21 and 25 failed closed. Test the actual
 runtime and broker before deployment.
 
-The hybrid key exchange does not make certificate or TLS handshake
-authentication post-quantum: the current TLS stacks use classical
-authentication. Verify actual broker and TLS-provider compatibility before
-enabling this policy in production.
+The isolated [TC-67](../tests/docs/TESTCASES.md#tc-67--hybrid-kafka-tls-end-to-end)
+test exercises Go upstream and downstream and Java dedup against a Kafka broker
+restricted to hybrid key exchange. It uses classical RSA certificates and
+does not establish interoperability with a deployed broker or CA.
+[TC-68](../tests/docs/TESTCASES.md#tc-68--hybrid-kafka-and-tcp-tls-with-ml-dsa-end-to-end)
+additionally tests ML-DSA Kafka and TCP TLS authentication with a local BCJSSE
+broker; its CA is classical.
+
+The hybrid key exchange does not require post-quantum certificate or TLS
+handshake authentication. Authentication depends on the certificates,
+TLS provider and peer. Verify actual broker and TLS-provider compatibility
+before enabling this policy in production.
+
+## ML-DSA broker authentication
+
+Set `kafkaTLSRequireMLDSAPeer=true` in the properties file of each Go Kafka
+client (upstream, downstream, resend, create or gaps) to require an ML-DSA
+broker leaf certificate and TLS 1.3. It follows the same precedence as
+`kafkaTLSRequireHybridKeyExchange`: the property, then the process-wide
+`AIRGAP_GO_KAFKA_REQUIRE_MLDSA_PEER`, then the component variable
+`AIRGAP_<COMPONENT>_KAFKA_TLS_REQUIRE_MLDSA_PEER` (for example
+`AIRGAP_UPSTREAM_KAFKA_TLS_REQUIRE_MLDSA_PEER=true`), then
+`--kafkaTLSRequireMLDSAPeer` on the command line. The effective value is
+logged at startup, and `airgap-configure` offers the property. Normal CA and hostname validation
+still apply; plaintext and classical broker leaf certificates are rejected.
+The default is `false`. Configure Kafka TLS credentials and a compatible
+broker; the broker controls its own client-certificate requirements.
+
+For Java dedup, `AIRGAP_JAVA_KAFKA_REQUIRE_MLDSA_PEER=true` separately
+requires an ML-DSA broker leaf and TLS 1.3. Set
+`AIRGAP_DEDUP_POST_QUANTUM_FRIENDLY=true` to require both ML-DSA broker
+authentication and hybrid key exchange on configured Kafka TLS connections.
+This flag does not enable TLS on a plaintext connection. Explicitly disabling
+either individual policy while enabling the combined flag is an error.
+
+The Java ML-DSA policies use the bundled Bouncy Castle JSSE provider. Local
+tests passed on JDK 21, 25 and 27; JDK 21 and 25 also completed mutual ML-DSA
+TLS with an independent Go peer. For an ML-DSA client identity use a PKCS#12
+keystore: Kafka's PEM private-key parser does not currently support ML-DSA.
+Normal certificate-chain and hostname validation remain enabled. Test the
+actual broker, runtime, client identity and CA before deployment. BCJSSE may
+warn that it does not support some entries in the JDK's disabled-algorithm
+settings; review provider constraints and startup warnings rather than
+assuming every SunJSSE constraint is enforced.
+
+Neither leaf policy requires PQ signatures on the CA chain. A classical CA
+remains a classical trust dependency. These tests do not establish
+interoperability with a deployed Kafka broker or external CA.
 
 ## TLS
 

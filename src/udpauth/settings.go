@@ -38,6 +38,7 @@ type Settings struct {
 
 	Enabled                 bool
 	Mode                    string
+	CryptoProfile           string
 	RecipientPublicKeyFile  string
 	RecipientPrivateKeyFile string
 	SenderDN                string
@@ -99,6 +100,19 @@ type settingDef struct {
 
 const unbounded = int64(1<<63 - 1)
 
+const (
+	DefaultMaxExchangeBytes           int64 = 16384
+	DefaultHybridAuthMaxExchangeBytes int64 = 32768
+)
+
+// DefaultExchangeBytes returns the profile-specific per-exchange limit.
+func DefaultExchangeBytes(profile, mode string) int64 {
+	if profile == "hybrid-experimental" && mode == "authenticated" {
+		return DefaultHybridAuthMaxExchangeBytes
+	}
+	return DefaultMaxExchangeBytes
+}
+
 func intDef(name string, roles int, min, max int64, f func(*Settings) *int64) settingDef {
 	return settingDef{name: name, roles: roles, kind: kindInt, min: min, max: max, integer: f}
 }
@@ -110,6 +124,7 @@ func strDef(name string, roles int, kind settingKind, f func(*Settings) *string)
 var settingDefs = []settingDef{
 	{name: "udpAuthEnabled", roles: roleBoth, kind: kindBool, boolean: func(s *Settings) *bool { return &s.Enabled }},
 	{name: "udpAuthMode", roles: roleBoth, kind: kindEnum, enum: []string{"authenticated", "encryption-only"}, str: func(s *Settings) *string { return &s.Mode }},
+	{name: "udpAuthCryptoProfile", roles: roleBoth, kind: kindEnum, enum: []string{"classical", "hybrid-experimental"}, str: func(s *Settings) *string { return &s.CryptoProfile }},
 	strDef("udpAuthRecipientPublicKeyFile", roleSender, kindOptionalPath, func(s *Settings) *string { return &s.RecipientPublicKeyFile }),
 	strDef("udpAuthRecipientPrivateKeyFile", roleReceiver, kindOptionalPath, func(s *Settings) *string { return &s.RecipientPrivateKeyFile }),
 	strDef("udpAuthSenderDN", roleSender, kindDN, func(s *Settings) *string { return &s.SenderDN }),
@@ -150,13 +165,14 @@ const maxDurationSeconds = int64(1<<63-1) / int64(time.Second)
 // NewSettings returns the defaults for role.
 func NewSettings(role Role) Settings {
 	return Settings{
-		role: role, explicit: map[string]bool{}, Mode: "authenticated",
+		role: role, explicit: map[string]bool{}, Mode: "authenticated", CryptoProfile: "classical",
 		CRLFailurePolicy: "warn", ImportEnabled: true,
 		SenderMaxExpiredSeconds: -1, RecipientMaxExpiredSeconds: -1,
 		MaxKeyAgeSeconds: 3600, ExpiryGraceSeconds: 300, FutureToleranceSeconds: 300,
 		ExchangeIntervalSeconds: 5, PreannounceSeconds: 10, StatusIntervalSeconds: 60, DirectoryCheckSeconds: 60,
 		MaxDatagramsPerKey: DefaultMaxDatagramsPerKey, MaxBytesPerKey: DefaultMaxBytesPerKey,
-		MaxExchangeBytes: 16384, MaxExchangeFragments: 256, MaxIncompleteExchanges: 128,
+		MaxExchangeBytes:     DefaultExchangeBytes("classical", "authenticated"),
+		MaxExchangeFragments: 256, MaxIncompleteExchanges: 128,
 		ExchangeReassemblyTimeoutSeconds: 30, ExchangeReassemblyMaxBytes: 4 << 20,
 		MaxKeysPerSender: 64, MaxKeysTotal: 4096, StatusDatagramsPerSecond: 100, StatusBurstDatagrams: 200,
 	}
@@ -237,11 +253,21 @@ func (s *Settings) Set(key, value string) (handled bool, err error) {
 	case kindOptionalPath:
 		*d.str(s) = value
 	}
+	if key == "udpAuthMode" || key == "udpAuthCryptoProfile" {
+		s.refreshExchangeBytesDefault()
+	}
 	if s.explicit == nil {
 		s.explicit = map[string]bool{}
 	}
 	s.explicit[key] = true
 	return true, nil
+}
+
+func (s *Settings) refreshExchangeBytesDefault() {
+	if s.explicit["udpAuthMaxExchangeBytes"] {
+		return
+	}
+	s.MaxExchangeBytes = DefaultExchangeBytes(s.CryptoProfile, s.Mode)
 }
 
 // Value returns the current value of key formatted as a property value.
@@ -355,6 +381,59 @@ func (s Settings) Validate() error {
 			errs = append(errs, fmt.Errorf("%s: %v", name, err))
 		}
 	}
+	if s.CryptoProfile != "classical" && s.CryptoProfile != "hybrid-experimental" {
+		return fmt.Errorf("invalid udpAuthCryptoProfile %q", s.CryptoProfile)
+	}
+	if s.CryptoProfile == "hybrid-experimental" {
+		if s.ImportEnabled {
+			errs = append(errs, errors.New("udpAuthImportEnabled must be false for hybrid-experimental; provision keys directly"))
+		}
+		if s.IsExplicit("udpAuthSenderMaxExpiredSeconds") && s.SenderMaxExpiredSeconds != 0 {
+			errs = append(errs, errors.New("hybrid-experimental requires udpAuthSenderMaxExpiredSeconds=0"))
+		}
+		if s.RecipientDN != "" || s.RecipientCertDir != "" {
+			errs = append(errs, errors.New("hybrid-experimental requires raw recipient keys, not recipient certificate settings"))
+		}
+		switch s.role {
+		case RoleSender:
+			require(s.RecipientPublicKeyFile, "udpAuthRecipientPublicKeyFile")
+			if s.PreannounceSeconds >= s.MaxKeyAgeSeconds {
+				errs = append(errs, errors.New("udpAuthPreannounceSeconds must be less than udpAuthMaxKeyAgeSeconds"))
+			}
+			if s.Mode == "authenticated" {
+				dn(s.SenderDN, "udpAuthSenderDN")
+				require(s.IdentityDir, "udpAuthIdentityDir")
+			} else if s.SenderDN != "" || s.IdentityDir != "" {
+				errs = append(errs, errors.New("sender identity settings are not used in encryption-only mode"))
+			}
+		case RoleReceiver:
+			require(s.RecipientPrivateKeyFile, "udpAuthRecipientPrivateKeyFile")
+			if s.IdentityDir != "" {
+				errs = append(errs, errors.New("recipient identity directory is not used with hybrid recipient keys"))
+			}
+			if s.Mode == "authenticated" {
+				require(s.SenderTrustDir, "udpAuthSenderTrustDir")
+				require(s.AllowlistFile, "udpAuthSenderAllowlistFile")
+				switch s.SenderTrustMode {
+				case "pin":
+					for _, k := range []string{"udpAuthCRLDir", "udpAuthCRLFailurePolicy"} {
+						if s.explicit[k] {
+							errs = append(errs, fmt.Errorf("%s is not supported with udpAuthSenderTrustMode=pin", k))
+						}
+					}
+				case "ca":
+				default:
+					errs = append(errs, errors.New("udpAuthSenderTrustMode must be ca or pin"))
+				}
+			} else if s.SenderTrustMode != "" || s.SenderTrustDir != "" || s.AllowlistFile != "" || s.CRLDir != "" {
+				errs = append(errs, errors.New("sender trust settings are not used in encryption-only mode"))
+			}
+		}
+		if s.Mode != "authenticated" && s.Mode != "encryption-only" {
+			errs = append(errs, fmt.Errorf("invalid udpAuthMode %q", s.Mode))
+		}
+		return errors.Join(errs...)
+	}
 	if s.Mode == "encryption-only" {
 		if s.RecipientMaxExpiredSeconds > 0 {
 			errs = append(errs, errors.New("udpAuthRecipientMaxExpiredSeconds cannot permit expired certificates in encryption-only mode"))
@@ -451,11 +530,15 @@ func (s Settings) SenderConfig(payloadSize int) (SenderConfig, error) {
 			return SenderConfig{}, err
 		}
 	}
+	senderMaxExpired := s.SenderMaxExpiredSeconds
+	if s.CryptoProfile == "hybrid-experimental" {
+		senderMaxExpired = 0
+	}
 	return SenderConfig{
-		EncryptionOnly: s.Mode == "encryption-only", RecipientPublicKeyFile: s.RecipientPublicKeyFile,
+		EncryptionOnly: s.Mode == "encryption-only", HybridExperimental: s.CryptoProfile == "hybrid-experimental", RecipientPublicKeyFile: s.RecipientPublicKeyFile,
 		SenderDN: sdn, RecipientDN: rdn, IdentityDir: s.IdentityDir,
 		IdentityKeyPasswordFile: s.IdentityKeyPasswordFile, RecipientCertDir: s.RecipientCertDir,
-		SenderMaxExpired: s.SenderMaxExpiredSeconds, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
+		SenderMaxExpired: senderMaxExpired, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
 		MaxKeyAge: seconds(s.MaxKeyAgeSeconds), Preannounce: seconds(s.PreannounceSeconds),
 		ExchangeInterval:   seconds(s.ExchangeIntervalSeconds),
 		MaxDatagramsPerKey: uint64(s.MaxDatagramsPerKey), MaxBytesPerKey: uint64(s.MaxBytesPerKey),
@@ -488,12 +571,16 @@ func (s Settings) ReceiverConfig() (ReceiverConfig, error) {
 	if err != nil {
 		return ReceiverConfig{}, err
 	}
+	senderMaxExpired := s.SenderMaxExpiredSeconds
+	if s.CryptoProfile == "hybrid-experimental" {
+		senderMaxExpired = 0
+	}
 	return ReceiverConfig{
-		EncryptionOnly: s.Mode == "encryption-only", RecipientPrivateKeyFile: s.RecipientPrivateKeyFile,
+		EncryptionOnly: s.Mode == "encryption-only", HybridExperimental: s.CryptoProfile == "hybrid-experimental", RecipientPrivateKeyFile: s.RecipientPrivateKeyFile,
 		RecipientDN: rdn, IdentityDir: s.IdentityDir, IdentityKeyPasswordFile: s.IdentityKeyPasswordFile,
 		TrustMode: mode, SenderTrustDir: s.SenderTrustDir,
 		AllowlistFile: s.AllowlistFile, CRLDir: s.CRLDir, CRLFailurePolicy: policy,
-		SenderMaxExpired: s.SenderMaxExpiredSeconds, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
+		SenderMaxExpired: senderMaxExpired, RecipientMaxExpired: s.RecipientMaxExpiredSeconds,
 		MaxKeyAge: seconds(s.MaxKeyAgeSeconds), ExpiryGrace: seconds(s.ExpiryGraceSeconds),
 		FutureTolerance:  seconds(s.FutureToleranceSeconds),
 		MaxExchangeBytes: int(s.MaxExchangeBytes), MaxExchangeFragments: int(s.MaxExchangeFragments),
@@ -514,6 +601,9 @@ func (s Settings) Import(now time.Time) (map[string]ImportReport, error) {
 	reports := map[string]ImportReport{}
 	if !s.Enabled || !s.ImportEnabled {
 		return reports, nil
+	}
+	if s.CryptoProfile == "hybrid-experimental" {
+		return reports, errors.New("automatic certificate import is not supported for hybrid-experimental; provision keys and certificates directly")
 	}
 	if s.Mode == "encryption-only" && (s.RecipientPublicKeyFile != "" || s.RecipientPrivateKeyFile != "") {
 		return reports, nil

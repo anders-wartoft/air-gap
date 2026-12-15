@@ -115,6 +115,7 @@ var BuildNumber = "dev"
 func SetConfig(conf TransferConfiguration) {
 	config = conf
 	kafka.SetRequireHybridKeyExchange(config.kafkaTLSRequireHybridKeyExchange, config.certFile != "" && config.keyFile != "" && config.caFile != "")
+	kafka.SetRequireMLDSAPeer(config.kafkaTLSRequireMLDSAPeer)
 }
 
 func translateTopic(input string) string {
@@ -1035,6 +1036,7 @@ func Main(build string) {
 				config.tcpTLSCipherSuites,
 				config.tcpTLSServerCNRegex,
 				config.tcpTLSRequireHybridKeyExchange,
+				config.tcpTLSRequireMLDSAPeer,
 			)
 		}
 		transportAdapter = adapter
