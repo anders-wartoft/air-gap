@@ -901,7 +901,7 @@ by downstream, and delivered to Kafka intact.
 **Chain run (Docker — automated byte-exact round-trip).**
 
 A one-shot `tc7-binary-test` service (profile `tc7-binary-test`,
-image `golang:1.24-alpine`) runs
+image `golang:1.25-alpine`) runs
 [tc7-upload-download-test.sh](../env/bin/tc7-upload-download-test.sh) on
 start. The script:
 
