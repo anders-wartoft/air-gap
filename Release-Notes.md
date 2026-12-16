@@ -1,6 +1,14 @@
 # Release Notes
 
-## 0.1.22-SNAPSHOT
+## 0.1.22
+
+### Security
+
+- Fixed [CVE-2026-116591](https://github.com/advisories/GHSA-fpmh-frq8-7rj8)
+  by updating the Go compression library. Rebuild and distribute the Go
+  binaries to include the fix.
+- Added a [security policy](SECURITY.md) describing supported versions and
+  how to report vulnerabilities.
 
 ### Gap-topic compaction and create memory usage
 
@@ -25,6 +33,12 @@
   writes after the fix. It also checks repair of a delete-only gap topic and
   removal of purged keys by compaction. TC-46 checks existing and new topic
   policies. These tests do not replace a 24-hour production soak.
+
+### Builds
+
+- Go and Java versions are now maintained manually. Package versions default
+  to the Go version and can be overridden with `PKG_VERSION`.
+- TC-7 test tools require Go 1.25.
 
 ## 0.1.21-SNAPSHOT
 

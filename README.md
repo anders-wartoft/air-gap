@@ -1216,8 +1216,9 @@ See <https://fabianlee.org/2022/10/29/golang-running-a-go-binary-as-a-systemd-se
 
 ## Compile
 
-The Go application version is maintained manually in `src/version/version.go`.
-The Makefile builds upstream and downstream using that value.
+The Go application version is maintained manually in `src/version/version.go`;
+the Java version is maintained in `java-streams/pom.xml`. Update both when
+changing the release version.
 
 ## Build System
 
@@ -1225,15 +1226,9 @@ The project uses a modular Makefile-based build system that supports building Go
 
 ### Prerequisites
 
-Package and Java build versions are still derived from the highest locally
-sorted git tag, independently of `src/version/version.go`. Fetch all tags
-before packaging, or set `PKG_VERSION` explicitly to the desired version:
-
-```bash
-git fetch --tags
-```
-
-The build system uses git tags to determine the version for all artifacts (Go binaries, Java JAR, and system packages).
+Package versions default to the manually maintained Go version. Set
+`PKG_VERSION` explicitly to override the package version without changing the
+Go or Java application versions.
 
 ### Quick Build Commands
 

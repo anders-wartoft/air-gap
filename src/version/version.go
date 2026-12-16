@@ -1,3 +1,3 @@
 package version
 
-var GitVersion = "release/0.1.22"
+var GitVersion = "0.1.22"

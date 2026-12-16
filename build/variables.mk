@@ -3,7 +3,6 @@
 # ============================================================================
 
 # Version and Build Info
-GIT_VERSION := $(shell git tag -l --sort=-version:refname | head -1 2>/dev/null || echo 0.0.0)
 GIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 BUILD_NUMBER_FILE := BUILD_NUMBER
 BUILD_NUMBER := $(shell cat $(BUILD_NUMBER_FILE) 2>/dev/null || echo 1)
@@ -11,7 +10,7 @@ NEXT_BUILD_NUMBER := $(shell echo $$(($(BUILD_NUMBER)+1)))
 BUILD_LDFLAGS := -X 'main.BuildNumber=$(NEXT_BUILD_NUMBER)'
 
 # Package Configuration
-PKG_VERSION ?= $(shell echo $(GIT_VERSION) | sed 's/^v//; s/\//-/g')
+PKG_VERSION ?= $(shell sed -n 's/^var GitVersion = "\([^"]*\)"$$/\1/p' src/version/version.go)
 PKG_RELEASE ?= $(NEXT_BUILD_NUMBER)
 GITHUB_SHA := $(GIT_SHA)
 
