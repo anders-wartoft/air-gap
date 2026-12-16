@@ -1216,7 +1216,8 @@ See <https://fabianlee.org/2022/10/29/golang-running-a-go-binary-as-a-systemd-se
 
 ## Compile
 
-There is a Makefile that will get the latest tag from git and save in version.go, then build upstream and downstream.
+The Go application version is maintained manually in `src/version/version.go`.
+The Makefile builds upstream and downstream using that value.
 
 ## Build System
 
@@ -1224,7 +1225,9 @@ The project uses a modular Makefile-based build system that supports building Go
 
 ### Prerequisites
 
-Before building, ensure you have fetched all git tags (required for version detection):
+Package and Java build versions are still derived from the highest locally
+sorted git tag, independently of `src/version/version.go`. Fetch all tags
+before packaging, or set `PKG_VERSION` explicitly to the desired version:
 
 ```bash
 git fetch --tags
@@ -1291,7 +1294,7 @@ To build manually without Make:
 make            # builds both upstream and downstream as well as building the deduplication Java project
 make upstream   # builds only upstream
 make downstream # builds only downstream
-make clean      # removes binaries and version.go, then performs a make
+make clean      # removes build artifacts
 ```
 
 To build manually, change directory to the application you would like to build (./src/upstream, ...).

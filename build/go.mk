@@ -2,7 +2,7 @@
 # Go Binary Builds
 # ============================================================================
 
-.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps FORCE
+.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps
 
 GO_BINARIES := upstream downstream create resend gaps
 GO_BUILD_DIR := $(LINUX_AMD64_DIR)
@@ -40,16 +40,6 @@ build-go-mac-arm64: .build-number-incremented src/version/version.go
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/resend ./src/cmd/resend
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/gaps ./src/cmd/gaps
 	@echo "✅ Go binaries built (macOS ARM64)"
-
-# Generate version file
-src/version/version.go: FORCE
-	@echo "Generating version file..."
-	@mkdir -p src/version
-	@echo 'package version' > $@
-	@echo '' >> $@
-	@echo 'var GitVersion = "$(GIT_VERSION)"' >> $@
-
-FORCE:
 
 # Individual binary targets with explicit rules
 upstream: src/version/version.go .build-number-incremented
