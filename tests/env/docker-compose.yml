@@ -711,7 +711,7 @@ services:
   # ==========================================================================
   tc7-binary-test:
     container_name: ${COMPOSE_PROJECT_NAME:-airgap-testenv}-tc7-binary-test-1
-    image: ${TC7_GO_IMAGE:-docker.io/library/golang:1.24-alpine}
+    image: ${TC7_GO_IMAGE:-docker.io/library/golang:1.25-alpine}
     hostname: tc7-binary-test
     profiles: ["tc7-binary-test"]
     networks:
