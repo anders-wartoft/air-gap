@@ -337,6 +337,10 @@ class BatchRunnerTests(unittest.TestCase):
         path.write_text(json.dumps(document))
         valid = self.run_batch("--load-calibration", "3")
         self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        (self.runner / "testcases/52.env").write_text("TC_RUNNER=stub\n")
+        fast = self.run_batch("--fast", "--load-calibration", "3,52")
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        self.assertIn("Skipped in --fast mode", fast.stdout)
         before = (self.runner / "calls").read_text()
         docker_before = (self.root / "docker.calls").read_text()
         rejected_udp = self.run_batch("--load-calibration", "1")
@@ -432,6 +436,74 @@ class BatchRunnerTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 report = json.loads((self.root / "results.json").read_text())
                 self.assertEqual(report["summary"]["failed"], 0)
+
+    def test_fast_defaults_to_delivery_and_dedup_cases(self):
+        (self.runner / "testcases/09.env").write_text(
+            'TC_RUNNER=stub\nTC_OVERVIEW_PATHS="udp"\n'
+        )
+        completed = self.run_batch("--fast", "--json", "results.json")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "calls").read_text().splitlines(), ["3", "9"])
+        report = json.loads((self.root / "results.json").read_text())
+        self.assertEqual(set(report["results"]), {"TC-3", "TC-9"})
+        self.assertEqual(report["summary"], {"passed": 2, "failed": 0, "skipped": 0})
+
+    def test_fast_skips_other_cases_in_selection_and_reports_reason(self):
+        (self.runner / "testcases/52.env").write_text(
+            'TC_RUNNER=stub\nTC_OVERVIEW_PATHS="udp"\n'
+        )
+        with (self.runner / "testcases/03.env").open("a") as manifest:
+            manifest.write("TC_UDP_CALIBRATION=0\n")
+        completed = self.run_batch(
+            "--fast", "--long", "--json", "results.json", "--junit", "junit.xml",
+            "--log-dir", "logs", "3,16,52",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "calls").read_text().splitlines(), ["3"])
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), ["kafka"])
+        report = json.loads((self.root / "results.json").read_text())
+        self.assertEqual(report["summary"], {"passed": 1, "failed": 0, "skipped": 2})
+        self.assertEqual(report["results"]["TC-52"]["code"], -1)
+        reason = "Skipped in --fast mode (not a smoke testcase)"
+        self.assertEqual(report["results"]["TC-52"]["reason"], reason)
+        self.assertEqual(
+            ET.parse(self.root / "junit.xml").getroot()
+            .find("./testcase[@name='TC-52']/skipped").get("message"),
+            reason,
+        )
+        self.assertIn(reason, completed.stdout)
+        self.assertIn(reason, (self.root / "logs/overview.log").read_text())
+        self.assertIn("Manual performance", report["results"]["TC-16"]["reason"])
+
+    def test_fast_only_other_cases_do_not_start_calibration_or_docker(self):
+        for number in (16, 47, 52, 59, 60, 62, 65, 66):
+            (self.runner / f"testcases/{number:02}.env").write_text("TC_RUNNER=stub\n")
+        completed = self.run_batch("--fast", "--json", "results.json", "16-66")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertFalse((self.runner / "calls").exists())
+        self.assertFalse((self.runner / "calibration-order").exists())
+        self.assertFalse((self.root / "docker.calls").exists())
+        report = json.loads((self.root / "results.json").read_text())
+        self.assertEqual(report["summary"], {"passed": 0, "failed": 0, "skipped": 9})
+        for number in (16, 47, 52, 59, 60, 62, 65, 66):
+            self.assertEqual(
+                report["results"][f"TC-{number}"]["reason"],
+                "Skipped in --fast mode (not a smoke testcase)",
+            )
+
+    def test_fast_save_calibration_runs_even_when_all_cases_are_skipped(self):
+        (self.runner / "testcases/52.env").write_text("TC_RUNNER=stub\n")
+        completed = self.run_batch("--fast", "--save-calibration", "tuning.json", "52")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIsNotNone(json.loads((self.root / "tuning.json").read_text())["udp"])
+        self.assertEqual((self.runner / "calibration-order").read_text().splitlines(), ["kafka", "udp=128,32"])
+        self.assertFalse((self.runner / "calls").exists())
+
+    def test_slow_cases_run_normally_without_fast(self):
+        (self.runner / "testcases/52.env").write_text("TC_RUNNER=stub\n")
+        completed = self.run_batch("52")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.runner / "calls").read_text().splitlines(), ["52"])
 
     def test_junit_only_and_default_selection(self):
         completed = self.run_batch("--junit", "junit.xml")

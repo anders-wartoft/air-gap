@@ -9,7 +9,11 @@
 #   --log-dir DIR  retain per-case logs and live overview.log in DIR
 #   --save-calibration [PATH]  calibrate Kafka/UDP and save (default: calibration.json)
 #   --load-calibration [PATH]  load edited profiles and skip all calibration
-# These options are mutually exclusive; --option=PATH is also supported.
+#   --fast         run only TC-3 and TC-9 (normal delivery and deduplication)
+# --save-calibration and --load-calibration are mutually exclusive;
+# --option=PATH is also supported.
+# Fast mode skips all other selected cases, including explicit IDs. It retains
+# normal calibration; use --load-calibration to reuse a saved calibration.
 # UDP pacing is calibrated once per batch and used as a fallback for UDP
 # upstreams. Explicit settings and manifests with TC_UDP_CALIBRATION=0 win.
 # Kafka poll/buffer parameters are calibrated first, once per batch, and
@@ -34,9 +38,8 @@
 #       *-M      same as '-M'
 #       *        every available testcase
 #
-#   <spec> is OPTIONAL: with no spec at all (just `./run-testcases.sh`, or
-#   `./run-testcases.sh -l`), it defaults to '1-' — every available
-#   testcase from 1 through the highest id.
+#   <spec> is OPTIONAL: with no spec it defaults to '1-' (all available
+#   cases), or '3,9' with --fast.
 #
 #   Spaces are allowed around commas and dashes. Order of ids in the spec
 #   is preserved; duplicates are dropped on first occurrence.
@@ -53,6 +56,7 @@
 #   ./run-testcases.sh
 #   ./run-testcases.sh 1,4-7,9,11,12-
 #   ./run-testcases.sh --long 9,11
+#   ./run-testcases.sh --fast
 #   ./run-testcases.sh '3, 5-8, 11' -- -pause
 #   ./run-testcases.sh -l 5-
 #   ./run-testcases.sh --log-dir ./logs 1,4-7,9
@@ -84,6 +88,7 @@ source "$HERE/lib/kafka-calibration.sh"
 usage() { sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; p; }' "$0"; exit "${1:-1}"; }
 
 LONG=0
+FAST=0
 JSON_REPORT=""
 JUNIT_REPORT=""
 RETAIN_LOGDIR=""
@@ -95,6 +100,7 @@ while (( $# > 0 )); do
     case "$1" in
         -h|--help)   usage 0 ;;
         -l|--long)   LONG=1; shift ;;
+        --fast)      FAST=1; shift ;;
         --save-calibration|--load-calibration|--save-calibration=*|--load-calibration=*)
             option="${1%%=*}"
             if [[ "$1" == *=* ]]; then
@@ -160,11 +166,13 @@ PY
     fi
 fi
 
-# No <spec> given at all (e.g. `./run-testcases.sh` or `./run-testcases.sh
-# -l`) defaults to '1-' — every available testcase, same as if the user
-# had typed the full range explicitly.
+# With no spec, fast mode selects the smoke cases; normal mode selects all.
 if (( ${#POSITIONAL[@]} == 0 )); then
-    POSITIONAL=("1-")
+    if (( FAST )); then
+        POSITIONAL=("3,9")
+    else
+        POSITIONAL=("1-")
+    fi
 fi
 if (( ${#POSITIONAL[@]} > 1 )); then
     echo "run-testcases: extra positional args: ${POSITIONAL[*]:1}" >&2
@@ -283,6 +291,9 @@ printf '─── chain (%d testcase(s)): %s ───\n' "${#IDS[@]}" "${IDS[*]
 if (( LONG )); then
     printf '─── long summary enabled (per-testcase verdict blocks will be reprinted) ───\n'
 fi
+if (( FAST )); then
+    printf '─── fast mode enabled (only TC-3 and TC-9 run) ───\n'
+fi
 if (( ${#EXTRA_ARGS[@]} )); then
     printf '─── forwarding to run-testcase.sh: %s ───\n' "${EXTRA_ARGS[*]}"
 fi
@@ -398,8 +409,24 @@ tc_has_auto_exit() {
     )
 }
 
+tc_is_fast_case() {
+    case "$1" in
+        3|9) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+tc_should_run() {
+    tc_has_auto_exit "$1" || return 1
+    (( FAST == 0 )) || tc_is_fast_case "$1"
+}
+
 tc_skip_reason() {
     local manifest="testcases/$(printf '%02d' "$1").env"
+    if (( FAST )) && tc_has_auto_exit "$1" && ! tc_is_fast_case "$1"; then
+        printf '%s' "Skipped in --fast mode (not a smoke testcase)"
+        return
+    fi
     (
         . "$manifest"
         printf '%s' "${TC_MANUAL_REASON:-No automated completion/verdict configured; run interactively}"
@@ -520,7 +547,7 @@ unset AIRGAP_TEST_UDP_PACING AIRGAP_TEST_NUM_WORKERS AIRGAP_TEST_KAFKA_POLL_SIZE
 unset AIRGAP_TEST_ACK_KAFKA_POLL_SIZE AIRGAP_TEST_ACK_BATCH_SIZE AIRGAP_TEST_TCP_ACK_MODE AIRGAP_TEST_TCP_ACK_MAX_IN_FLIGHT
 require_udp=0
 for id in "${IDS[@]}"; do
-    tc_has_auto_exit "$id" || continue
+    tc_should_run "$id" || continue
     if tc_uses_calibrated_pacing "$id"; then require_udp=1; fi
 done
 if [[ -n "$LOAD_CALIBRATION" ]]; then
@@ -538,7 +565,7 @@ if [[ -n "$SAVE_CALIBRATION" ]]; then
 fi
 
 for id in "${IDS[@]}"; do
-    [[ -n "$SAVE_CALIBRATION" ]] || tc_has_auto_exit "$id" || continue
+    [[ -n "$SAVE_CALIBRATION" ]] || tc_should_run "$id" || continue
     echo "runner: stopping and removing all airgap-tc* containers before the batch"
     overview "  Container cleanup: stopping and removing all airgap-tc* containers"
     if ! containers="$(docker ps -a --filter 'name=^/airgap-tc' --format '{{.ID}} {{.Names}}')"; then
@@ -563,7 +590,7 @@ for id in "${IDS[@]}"; do
 done
 
 for id in "${IDS[@]}"; do
-    [[ -n "$SAVE_CALIBRATION" ]] || tc_has_auto_exit "$id" || continue
+    [[ -n "$SAVE_CALIBRATION" ]] || tc_should_run "$id" || continue
     if [[ -z "$LOAD_CALIBRATION" ]]; then
         calibration_dir="$CASE_LOGDIR/kafka-calibration"
         mkdir -p "$calibration_dir"
@@ -602,7 +629,7 @@ for id in "${IDS[@]}"; do
     break
 done
 for id in "${IDS[@]}"; do
-    if [[ -n "$SAVE_CALIBRATION" ]] || { tc_has_auto_exit "$id" && tc_uses_calibrated_pacing "$id"; }; then
+    if [[ -n "$SAVE_CALIBRATION" ]] || { tc_should_run "$id" && tc_uses_calibrated_pacing "$id"; }; then
         if [[ -n "$LOAD_CALIBRATION" ]]; then
             message="UDP calibration: loaded ($AIRGAP_TEST_UDP_PACING datagrams/s,bytes/s,burst; $AIRGAP_TEST_NUM_WORKERS workers)"
             echo "$message"
@@ -649,11 +676,15 @@ for id in "${IDS[@]}"; do
     title="$(tc_title "$id")"
     caption="testcase $id"
     [[ -z "$title" ]] || caption+=" $title"
-    if ! tc_has_auto_exit "$id"; then
+    if ! tc_should_run "$id"; then
         overview "─── $caption - SKIP ───"
         reason="$(tc_skip_reason "$id")"
         echo "runner: testcase $id skipped: $reason" >&2
-        echo "runner: skipping. Run it interactively with ./run-testcase.sh $id." >&2
+        if (( FAST )) && tc_has_auto_exit "$id" && ! tc_is_fast_case "$id"; then
+            echo "runner: run it without --fast or individually with ./run-testcase.sh $id." >&2
+        else
+            echo "runner: skipping. Run it interactively with ./run-testcase.sh $id." >&2
+        fi
         SKIP+=("$id")
         declare_status "$id" SKIP
         declare_duration "$id" 0

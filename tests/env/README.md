@@ -382,7 +382,22 @@ all available cases. It continues after testcase failures:
 
 # Include TC-16's staged benchmark (automatically resets only TC-16 data).
 ./tests/env/run-testcases.sh --junit artifacts/junit.xml '1-'
+
+# Quicker end-to-end pass; reuse saved calibration to avoid preflight runs.
+./tests/env/run-testcases.sh --fast --load-calibration calibration.json
 ```
+
+`--fast` runs just TC-3 (normal Kafka-to-UDP-to-Kafka delivery) and TC-9
+(delivery and deduplication). With an explicit selection it runs only those
+two cases within the selection; other selected cases are reported as skipped,
+even when named individually. Fast mode is a smoke test, not a replacement
+for the full suite: it does not cover encryption, TLS, resend, performance,
+or most failure scenarios. Run without `--fast` for broader coverage.
+
+Fast mode does not shorten or bypass Kafka/UDP calibration for runnable cases.
+Use `--load-calibration` with a previously saved file to skip calibration; an
+explicit `--save-calibration` still runs calibration even if every selected
+testcase is skipped.
 
 Paths for `--json`, `--junit`, and `--log-dir` are relative to the caller's
 working directory. Either report format, both, or neither can be selected.

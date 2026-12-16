@@ -138,7 +138,8 @@ a graceful-shutdown signal.
 - [ ] Prepare repeatable development-environment benchmarks using realistic
   rates, payload sizes, fragmentation, duplicate rates and one or multiple
   sender flows. Measure throughput, missing IDs, CPU, socket drops, queue
-  pressure and Kafka producer results.
+  pressure and Kafka producer results. TC-60 and TC-65 include UDP throughput
+  tests, but do not establish this complete benchmark coverage.
 - [ ] Compare worker counts on representative Linux hardware before choosing
   a default or claiming that Kafka or the socket layer is the bottleneck.
 
@@ -153,10 +154,20 @@ requires more than a post-quantum key exchange:
 
 - [ ] Complete and independently verify post-quantum TLS authentication for
   TCP and Kafka, including Java, certificate chains and pinned-key rotation.
+- [x] Implement hybrid TLS key exchange and ML-DSA peer authentication for
+  Go TCP and Kafka clients, Java Kafka clients, and pinned TCP identities.
+  These do not establish fully post-quantum authentication: classical CA
+  chains remain classical, and external interoperability and independent
+  security review are outstanding.
 - [ ] Design and implement reviewed post-quantum UDP key establishment and
   sender authentication, including one-way provisioning, rotation,
   revocation, replay handling and larger messages. Use hybrid X25519 and
   ML-KEM-768 for recipient key exchange; retain classical UDP profiles.
+- [x] Implement the opt-in `hybrid-experimental` UDP profile with hybrid
+  MLKEM768-X25519 key exchange and, in authenticated mode, ML-DSA-65 sender
+  signatures. It is experimental and not approved for production: replay prevention,
+  overlapping recipient-key rotation, interoperability and independent
+  security review remain outstanding.
 - [x] Add ML-DSA-65 log checkpoint signing and independent verification,
   while retaining verification of existing Ed25519 signatures.
 - [ ] Review symmetric cryptography, hashes, key derivation and key storage
@@ -171,38 +182,45 @@ requires more than a post-quantum key exchange:
 
 ## UDP sender authentication
 
-- [ ] Implement the interactive configuration utility described in the
+- [x] Implement the interactive configuration utility described in the
   [UDP sender authentication specification](./UDP-Sender-Authentication.md),
   covering upstream, create, resend, downstream, and dedup.
-- [ ] Implement the combined Kafka/UDP calibration and downstream helper
-  described in the same specification, with unit and Docker tests.
-- [ ] Resolve the open choices in the
-  [UDP sender authentication specification](./UDP-Sender-Authentication.md)
-  with the project before implementation.
-- [ ] Verify a library supports the final RFC 9180 and the chosen HPKE mode and
-  suite. Define versioning, key provisioning and rotation, replay handling,
-  nonce uniqueness and persistence across restarts.
-- [ ] Use the upstream certificate's full subject DN as the sender identity.
+- [x] Implement the combined Kafka/UDP calibration and downstream helper
+  described in the same specification, with unit tests and Docker testcase
+  TC-62. Production-scale deployment validation remains outstanding.
+- [ ] Resolve remaining UDP design and operational choices with the project,
+  including the experimental hybrid profile's replay handling and
+  recipient-key rotation.
+- [x] Use Go 1.27 HPKE Base with MLKEM768-X25519 in the experimental hybrid
+  profile and define its versioning, provisioning, rotation, replay and nonce
+  behavior. The hybrid KEM follows an evolving draft; the design and its
+  restart, replay and rotation behavior still need independent review.
+- [x] Use the upstream certificate's full subject DN as the sender identity.
   Downstream uses an explicitly configured CA or pinned-certificate trust
   mode; a DN alone is not proof of identity. Multiple certificates with the
   same subject DN represent the same sender during rotation, so CA issuance
   policy must prevent unrelated senders from receiving the same DN.
   Keep sender identity distinct from `sourceId`.
-- [ ] Automatically select the currently valid upstream certificate with
+- [x] Automatically select the currently valid upstream certificate with
   the latest `notBefore` from a configured directory. Detect newly installed
   certificates and validity changes without restarting. When allowed, use an
   expired certificate with a warning if no valid certificate is available;
   pause if no permitted usable certificate remains. Protect unencrypted
   private-key files using OS permissions and filesystem access controls.
-- [ ] Document that downstream must trust the issuing CA before upstream
+  The experimental hybrid profile does not allow expired sender certificates.
+- [x] Document that downstream must trust the issuing CA before upstream
   rotates: a one-way link cannot confirm that downstream accepted the new key.
   Define how certificate validity and traffic-key overlap interact with
   delayed and reordered datagrams.
-- [ ] Document that Kafka deduplication is the chosen mitigation for replays;
+- [x] Document that Kafka deduplication is the chosen mitigation for replays;
   it does not prevent UDP packet or key-exchange replays.
-- [ ] Test loss and reordering of key exchanges and data, key rotation, replay,
-  restarts and state restoration. A one-way link cannot provide live mutual
+- [x] Test loss and reordering of key exchanges and data, key rotation, replay
+  and restarts with fresh keys. Unit tests and Docker testcases TC-60, TC-62
+  and TC-65 cover parts of this behavior; deployment validation and independent
+  review remain outstanding. A one-way link cannot provide live mutual
   authentication to the sender.
+- [ ] Decide whether state restoration is needed and test it if required.
+  Traffic keys are not restored across restarts; a fresh key is used instead.
 
 ## User manual
 
