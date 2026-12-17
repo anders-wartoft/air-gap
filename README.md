@@ -1712,8 +1712,8 @@ See <https://fabianlee.org/2022/10/29/golang-running-a-go-binary-as-a-systemd-se
 
 ## Compile
 
-The Makefile reads the development version from `java-streams/pom.xml` and
-saves it in `src/version/version.go` before building the Go binaries.
+Maintain the Go version in `src/version/version.go` and the Java version in
+`java-streams/pom.xml` manually. Builds do not rewrite either file.
 
 ## Build System
 
@@ -1721,9 +1721,20 @@ The project uses a modular Makefile-based build system that supports building Go
 
 ### Prerequisites
 
-The Maven project version is the default for all artifacts (Go binaries, Java
-JARs and system packages). Override it explicitly for a release build, for
-example `make all GIT_VERSION=0.2.3`.
+System package versions default to the Go version. Override the package version
+explicitly if needed, for example `make package-all PKG_VERSION=0.2.3`.
+This override does not change the Go or Java application versions.
+
+To warn before commits if the staged Go and Java versions differ, install the
+optional Git hook (check for an existing hook before installing):
+
+```bash
+git rev-parse --git-path hooks/pre-commit
+install -m 755 tests/scripts/check-staged-versions.sh "$(git rev-parse --git-path hooks/pre-commit)"
+```
+
+The hook warns but does not block the commit. It is local to this clone; do not
+overwrite an existing hook without first integrating its checks.
 
 ### Quick Build Commands
 

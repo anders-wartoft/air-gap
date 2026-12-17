@@ -40,6 +40,7 @@ build-deps-dedup: build-java create
 package-%-rpm package-%-deb package-%-apk: build-deps-% nfpm | $(DIST_DIR)
 	$(eval COMPONENT := $*)
 	$(eval FORMAT := $(lastword $(subst -, ,$@)))
+	@test -n "$(PKG_VERSION)" || { echo "Package version is empty; set PKG_VERSION or src/version/version.go" >&2; exit 1; }
 	@echo "📦 Building $(COMPONENT) $(FORMAT)..."
 	@$(RM) $(DIST_DIR)/airgap-$(COMPONENT)*.$(FORMAT)
 	VERSION=$(PKG_VERSION) \

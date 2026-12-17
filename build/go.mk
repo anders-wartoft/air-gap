@@ -2,7 +2,7 @@
 # Go Binary Builds
 # ============================================================================
 
-.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps airgap-cert-subject airgap-configure airgap-udp-hybrid-keygen FORCE
+.PHONY: build-go build-go-all build-go-linux-amd64 build-go-linux-arm64 build-go-mac-arm64 _build-binaries upstream downstream create resend gaps airgap-cert-subject airgap-configure airgap-udp-hybrid-keygen
 
 GO_BINARIES := upstream downstream create resend gaps airgap-cert-subject airgap-configure airgap-udp-hybrid-keygen
 GO_BUILD_DIR := $(LINUX_AMD64_DIR)
@@ -46,16 +46,6 @@ build-go-mac-arm64: .build-number-incremented src/version/version.go
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/airgap-configure ./src/cmd/airgap-configure
 	@GOOS=darwin GOARCH=arm64 go build -ldflags '$(BUILD_LDFLAGS)' -o $(MAC_ARM64_DIR)/airgap-udp-hybrid-keygen ./src/cmd/airgap-udp-hybrid-keygen
 	@echo "✅ Go binaries built (macOS ARM64)"
-
-# Generate version file
-src/version/version.go: FORCE
-	@echo "Generating version file..."
-	@mkdir -p src/version
-	@echo 'package version' > $@
-	@echo '' >> $@
-	@echo 'var GitVersion = "$(GIT_VERSION)"' >> $@
-
-FORCE:
 
 # Individual binary targets with explicit rules
 upstream: src/version/version.go .build-number-incremented
